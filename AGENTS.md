@@ -28,7 +28,13 @@ description: Architecture invariants and anti-regression rules for macmini-remot
   - Gate toolbar ROI badges on persistent `@State roiActive` (never transient render visibility) so centered toolbar controls do not flicker or shift.
   - Only exit `isTwoFinger` when `TouchType.Up` has `event.touches.length <= 1` (or `Cancel`), and invalidate `lastTouchX/Y = -1` during pinch so lifting one finger never causes a pan jump.
 
-## 4. Diagnostics & Git Hygiene
+## 4. Build, Deploy & Diagnostics
+- **Use `Makefile` targets** instead of manually invoking `hvigorw` / `hdc` / `run.sh`:
+  - `make a` (`make app`): build MatePad HAP (`pad-app`).
+  - `make i` (`make install`): auto-detect/reconnect target and install + launch MatePad HAP (supports `P=<port>` for SSH tunnel or `T=<ip:port>`).
+  - `make ai`: build + install + launch MatePad HAP in one command.
+  - `make d` (`make devices`): list `hdc` targets and connection states.
+  - `make server` / `make run-server`: build / launch `mac-server`.
 - When debugging resolution, sharpness, or decoder issues, check live logs and display modes first instead of guessing:
   - Pad decoder logs: `hdc -t <target> shell "hilog -x -T H264Decoder | tail -n 60"`
   - Mac displays: `system_profiler SPDisplaysDataType`

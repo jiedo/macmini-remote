@@ -64,19 +64,15 @@ const QUICK_HOSTS: QuickHostItem[] = [
   { label: '外出', address: '192.168.0.158:8765' }
 ];
 
-const VIBE_SHORTCUTS: ShortcutItem[] = [
-  { label: 'Esc', code: 'escape', modifiers: [] },
-  { label: 'Tab', code: 'tab', modifiers: [] },
-  { label: '⌃C 中断', code: 'c', modifiers: ['ctrl'], accent: true },
+const QUICK_CMD_SHORTCUTS: ShortcutItem[] = [
+  { label: '⌘Space', code: 'space', modifiers: ['cmd'] },
   { label: '⌘K', code: 'k', modifiers: ['cmd'], accent: true },
   { label: '⌘L', code: 'l', modifiers: ['cmd'], accent: true },
-  { label: '⌘C 复制', code: 'c', modifiers: ['cmd'] },
-  { label: '⌘V 粘贴', code: 'v', modifiers: ['cmd'] },
-  { label: '⌘Z 撤销', code: 'z', modifiers: ['cmd'] },
-  { label: '⌘S 保存', code: 's', modifiers: ['cmd'] },
-  { label: '⌘A 全选', code: 'a', modifiers: ['cmd'] },
-  { label: '⌘Space', code: 'space', modifiers: ['cmd'] },
-  { label: 'Enter ↵', code: 'enter', modifiers: [], accent: true }
+  { label: '⌘C', code: 'c', modifiers: ['cmd'] },
+  { label: '⌘V', code: 'v', modifiers: ['cmd'] },
+  { label: '⌘Z', code: 'z', modifiers: ['cmd'] },
+  { label: '⌘S', code: 's', modifiers: ['cmd'] },
+  { label: '⌘A', code: 'a', modifiers: ['cmd'] }
 ];
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
@@ -93,13 +89,12 @@ struct Index {
   @State hasPermissionWarn: boolean = false;
 
   // Navigation & overlay states
-  // Mode: 'remote' | 'screen'
-  @State activeMode: string = 'remote';
   // Active popover: '' | 'connection' | 'audio' | 'settings'
   @State activePopover: string = '';
   @State isImmersive: boolean = false;
   @State hudExpanded: boolean = true;
-  @State showFloatingInput: boolean = false;
+  @State showCommandDock: boolean = false;
+  @State showCmdShortcuts: boolean = false;
 
   // Voice & Audio states
   @State micLockedOn: boolean = false;
@@ -145,8 +140,7 @@ struct Index {
   @State streamFps: number = 4;
   @State streamQuality: number = 0.60;
 
-  // Touchpad & input states
-  @State dragLocked: boolean = false;
+  // Text input states
   @State textInput: string = '';
   @State keyboardFocused: boolean = false;
 
@@ -195,8 +189,6 @@ struct Index {
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
   private lastMouseMoveSent: number = 0;
-  private lastPadMouseX: number = -1;
-  private lastPadMouseY: number = -1;
   private heldMacModifiers: Set<string> = new Set<string>();
   private rawCtrlHeld: boolean = false;
   private rawAltHeld: boolean = false;
@@ -223,7 +215,7 @@ struct Index {
         }
       } else if (slot === ROI_SLOT_A || slot === ROI_SLOT_B) {
         if (slot === this.pendingRoiSlot && generation === this.h264RoiGen
-          && this.roiActive && this.screenScale > 1.05 && this.activeMode === 'screen') {
+          && this.roiActive && this.screenScale > 1.05) {
           // Atomic ping-pong swap: back-buffer is already rendered, promote it without hiding front-buffer first
           this.activeRoiSlot = slot;
         }
@@ -307,9 +299,7 @@ struct Index {
         }
         const screenCountText = this.displays.length > 1 ? ` · ${this.displays.length}块屏幕` : '';
         this.hostSummary = `v${APP_VERSION}↔v${serverVer} · ${this.hostName}${screenCountText} · ${bh}${warn}`;
-        if (this.activeMode === 'screen') {
-          this.syncStreamConfig();
-        }
+        this.syncStreamConfig();
       },
       onVersionMismatch: (message: string) => {
         this.statusText = message;
@@ -349,7 +339,7 @@ struct Index {
         width: number,
         height: number
       ) => {
-        if (!this.roiActive || this.screenScale <= 1.05 || this.activeMode !== 'screen') {
+        if (!this.roiActive || this.screenScale <= 1.05) {
           return;
         }
         const curSlot = this.activeRoiSlot;
@@ -450,7 +440,7 @@ struct Index {
   }
 
   private focusScreenCanvas(): void {
-    if (this.activeMode !== 'screen' || this.activePopover.length > 0 || this.showFloatingInput) {
+    if (this.activePopover.length > 0 || this.keyboardFocused) {
       return;
     }
     try {
@@ -469,12 +459,12 @@ struct Index {
 
   private scheduleHudAutoHide(delayMs: number = 3500): void {
     this.clearHudHideTimer();
-    if (!this.isImmersive || !this.isConnected || this.activePopover.length > 0 || this.showFloatingInput) {
+    if (!this.isImmersive || !this.isConnected || this.activePopover.length > 0 || this.showCommandDock) {
       return;
     }
     this.hudHideTimer = setTimeout(() => {
       this.hudHideTimer = -1;
-      if (this.isImmersive && this.activePopover.length === 0 && !this.showFloatingInput && this.isConnected) {
+      if (this.isImmersive && this.activePopover.length === 0 && !this.showCommandDock && this.isConnected) {
         this.hudExpanded = false;
       }
     }, delayMs);
@@ -488,8 +478,8 @@ struct Index {
   private enterImmersive(): void {
     this.dismissKeyboard();
     this.activePopover = '';
-    this.showFloatingInput = false;
-    this.activeMode = 'screen';
+    this.showCommandDock = false;
+    this.showCmdShortcuts = false;
     this.isImmersive = true;
     this.hudExpanded = true;
     this.syncStreamConfig();
@@ -504,8 +494,26 @@ struct Index {
     this.clearHudHideTimer();
     this.isImmersive = false;
     this.hudExpanded = true;
-    this.showFloatingInput = false;
+    this.showCommandDock = false;
+    this.showCmdShortcuts = false;
     this.activePopover = '';
+  }
+
+  private toggleCommandDock(): void {
+    this.showCommandDock = !this.showCommandDock;
+    if (this.showCommandDock) {
+      this.activePopover = '';
+      this.clearHudHideTimer();
+    } else {
+      this.showCmdShortcuts = false;
+      this.dismissKeyboard();
+      if (this.isImmersive) {
+        this.scheduleHudAutoHide(2000);
+      }
+      setTimeout(() => {
+        this.focusScreenCanvas();
+      }, 50);
+    }
   }
 
   private togglePopover(name: string): void {
@@ -609,9 +617,8 @@ struct Index {
     if (!this.isConnected) {
       return;
     }
-    const wantScreen = this.activeMode === 'screen';
     this.client?.sendStreamConfig(
-      wantScreen,
+      true,
       this.downlinkAudioOn,
       this.streamFps,
       this.streamQuality,
@@ -643,31 +650,6 @@ struct Index {
     this.streamFps = fps;
     this.streamQuality = quality;
     this.syncStreamConfig();
-  }
-
-  private switchMode(mode: string): void {
-    this.dismissKeyboard();
-    this.activePopover = '';
-    this.showFloatingInput = false;
-    if (this.activeMode === mode) {
-      return;
-    }
-    this.releaseAllRemoteInputs();
-    this.activeMode = mode;
-    if (mode !== 'screen') {
-      this.isImmersive = false;
-      this.clearHudHideTimer();
-      this.disableRoiOverlay();
-    }
-    this.syncStreamConfig();
-    if (mode === 'screen') {
-      if (this.screenScale > 1.15) {
-        this.scheduleRoiUpdate(120);
-      }
-      setTimeout(() => {
-        this.focusScreenCanvas();
-      }, 60);
-    }
   }
 
   private async setMicActive(enable: boolean): Promise<void> {
@@ -752,7 +734,7 @@ struct Index {
 
   private scheduleRoiUpdate(delayMs: number = 220): void {
     this.clearRoiDebounce();
-    if (!this.isConnected || this.activeMode !== 'screen' || !this.autoHdEnabled || this.screenScale <= 1.15) {
+    if (!this.isConnected || !this.autoHdEnabled || this.screenScale <= 1.15) {
       this.disableRoiOverlay();
       return;
     }
@@ -767,7 +749,7 @@ struct Index {
   }
 
   private sendVisibleRoiIfNeeded(): void {
-    if (!this.isConnected || this.activeMode !== 'screen' || !this.autoHdEnabled || this.screenScale <= 1.15) {
+    if (!this.isConnected || !this.autoHdEnabled || this.screenScale <= 1.15) {
       this.disableRoiOverlay();
       return;
     }
@@ -854,7 +836,8 @@ struct Index {
       this.client?.sendKey('enter', []);
     }
     if (closeFloating) {
-      this.showFloatingInput = false;
+      this.showCommandDock = false;
+      this.showCmdShortcuts = false;
       this.dismissKeyboard();
       if (this.isImmersive) {
         this.scheduleHudAutoHide(2000);
@@ -866,7 +849,7 @@ struct Index {
   }
 
   private handleHardwareKeyEvent(event: KeyEvent): boolean {
-    if (this.activeMode !== 'screen' || this.keyboardFocused || this.showFloatingInput || this.activePopover === 'connection') {
+    if (this.keyboardFocused || this.activePopover === 'connection') {
       return false;
     }
 
@@ -923,57 +906,6 @@ struct Index {
     const mods: string[] = Array.from(this.heldMacModifiers);
     this.client?.sendKeyEvent(macKey, isDown, mods);
     return true;
-  }
-
-  private handleTouchpadEvent(event: TouchEvent): void {
-    if (event.type === TouchType.Down && this.keyboardFocused) {
-      this.dismissKeyboard();
-    }
-    if (!this.isConnected || event.touches.length === 0 || event.source === SourceType.Mouse) {
-      return;
-    }
-    const t = event.touches[0];
-    if (event.type === TouchType.Down) {
-      this.lastTouchX = t.x;
-      this.lastTouchY = t.y;
-      this.touchMoved = false;
-      this.touchDownTime = Date.now();
-      this.isTwoFinger = event.touches.length >= 2;
-    } else if (event.type === TouchType.Move) {
-      if (event.touches.length >= 2) {
-        this.isTwoFinger = true;
-      }
-      const dx = t.x - this.lastTouchX;
-      const dy = t.y - this.lastTouchY;
-      this.lastTouchX = t.x;
-      this.lastTouchY = t.y;
-      if (Math.abs(dx) > 1.2 || Math.abs(dy) > 1.2) {
-        this.touchMoved = true;
-      }
-      if (this.isTwoFinger) {
-        const dir = this.invertScroll ? -1 : 1;
-        this.client?.sendScroll(dx * 2.5 * dir, dy * 3.0 * dir);
-      } else {
-        this.client?.sendMouseMove(dx * 1.9, dy * 1.9);
-      }
-    } else if (event.type === TouchType.Up) {
-      const elapsed = Date.now() - this.touchDownTime;
-      if (!this.touchMoved && elapsed < 260) {
-        if (this.isTwoFinger) {
-          this.client?.sendClick('right', 1);
-        } else {
-          const now = Date.now();
-          if (now - this.lastTapTime < 300) {
-            this.client?.sendClick('left', 2);
-            this.lastTapTime = 0;
-          } else {
-            this.client?.sendClick('left', 1);
-            this.lastTapTime = now;
-          }
-        }
-      }
-      this.isTwoFinger = false;
-    }
   }
 
   private getRenderDisplays(): RemoteDisplayInfo[] {
@@ -1433,36 +1365,6 @@ struct Index {
     }
   }
 
-  private handleTouchpadMouse(event: MouseEvent): void {
-    if (event.action === MouseAction.Press && this.keyboardFocused) {
-      this.dismissKeyboard();
-    }
-    if (!this.isConnected) {
-      return;
-    }
-    if (event.action === MouseAction.Move) {
-      if (this.lastPadMouseX >= 0 && this.lastPadMouseY >= 0) {
-        const dx = event.x - this.lastPadMouseX;
-        const dy = event.y - this.lastPadMouseY;
-        if (Math.abs(dx) < 200 && Math.abs(dy) < 200 && (dx !== 0 || dy !== 0)) {
-          this.client?.sendMouseMove(dx * 1.6, dy * 1.6);
-        }
-      }
-      this.lastPadMouseX = event.x;
-      this.lastPadMouseY = event.y;
-    } else if (event.action === MouseAction.Press) {
-      const btn = this.mapMouseButton(event.button);
-      if (btn !== null) {
-        this.client?.sendMouseDown(btn);
-      }
-    } else if (event.action === MouseAction.Release) {
-      const btn = this.mapMouseButton(event.button);
-      if (btn !== null) {
-        this.client?.sendMouseUp(btn);
-      }
-    }
-  }
-
   private handleMouseWheel(event: AxisEvent): void {
     const v = event.getVerticalAxisValue();
     const h = event.getHorizontalAxisValue();
@@ -1577,32 +1479,61 @@ struct Index {
 
       Blank()
 
-      // Center: Segmented Mode Switcher
-      Row({ space: 2 }) {
-        Button('触控遥控')
-          .height(30)
-          .fontSize(12)
-          .fontWeight(this.activeMode === 'remote' ? FontWeight.Medium : FontWeight.Normal)
-          .backgroundColor(this.activeMode === 'remote' ? '#2563EB' : Color.Transparent)
-          .fontColor(this.activeMode === 'remote' ? '#FFFFFF' : '#94A3B8')
-          .borderRadius(14)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.switchMode('remote'))
+      // Center: Multi-Display Viewport Switcher, Zoom Reset & ROI Status
+      Row({ space: 6 }) {
+        if (this.displays.length > 1) {
+          Row({ space: 2 }) {
+            Button('全览')
+              .height(28)
+              .fontSize(12)
+              .fontWeight(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? FontWeight.Medium : FontWeight.Normal)
+              .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : Color.Transparent)
+              .fontColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#FFFFFF' : '#94A3B8')
+              .borderRadius(13)
+              .padding({ left: 11, right: 11 })
+              .onClick(() => this.resetZoom())
 
-        Button('实时投屏')
-          .height(30)
-          .fontSize(12)
-          .fontWeight(this.activeMode === 'screen' ? FontWeight.Medium : FontWeight.Normal)
-          .backgroundColor(this.activeMode === 'screen' ? '#2563EB' : Color.Transparent)
-          .fontColor(this.activeMode === 'screen' ? '#FFFFFF' : '#94A3B8')
-          .borderRadius(14)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.switchMode('screen'))
+            ForEach(this.displays, (disp: RemoteDisplayInfo) => {
+              Button(`屏${disp.index + 1}`)
+                .height(28)
+                .fontSize(12)
+                .fontWeight(this.focusedDisplayIndex === disp.index ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : Color.Transparent)
+                .fontColor(this.focusedDisplayIndex === disp.index ? '#FFFFFF' : '#94A3B8')
+                .borderRadius(13)
+                .padding({ left: 11, right: 11 })
+                .onClick(() => this.focusDisplay(disp))
+            }, (disp: RemoteDisplayInfo) => `top_${disp.index}`)
+          }
+          .padding(2)
+          .backgroundColor('#111827')
+          .border({ width: 1, color: '#1E293B' })
+          .borderRadius(16)
+        }
+
+        if (this.screenScale > 1.05) {
+          Button(`${Math.round(this.screenScale * 100)}% ↺`)
+            .height(30)
+            .fontSize(11)
+            .backgroundColor('#0284C7')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#38BDF8' })
+            .borderRadius(15)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.resetZoom())
+        }
+
+        if (this.roiActive) {
+          Text('ROI ●')
+            .fontSize(11)
+            .fontColor('#4ADE80')
+            .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+            .backgroundColor('#052E16')
+            .border({ width: 1, color: '#166534' })
+            .borderRadius(12)
+        }
       }
-      .padding(2)
-      .backgroundColor('#111827')
-      .border({ width: 1, color: '#1E293B' })
-      .borderRadius(16)
+      .alignItems(VerticalAlign.Center)
 
       Blank()
 
@@ -1643,6 +1574,17 @@ struct Index {
             this.toggleDownlinkAudio();
           })
 
+        // On-Demand Command & Voice/Text Input Dock Trigger
+        Button('⌨')
+          .height(32)
+          .fontSize(13)
+          .backgroundColor(this.showCommandDock ? '#2563EB' : '#111827')
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: this.showCommandDock ? '#3B82F6' : '#1E293B' })
+          .borderRadius(8)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => this.toggleCommandDock())
+
         // Quality & Input Settings Popover Trigger
         Button(`⚙ ${this.getStreamModeLabel()}`)
           .height(32)
@@ -1654,18 +1596,16 @@ struct Index {
           .padding({ left: 10, right: 10 })
           .onClick(() => this.togglePopover('settings'))
 
-        // Immersive Fullscreen Trigger (in Screen mode)
-        if (this.activeMode === 'screen') {
-          Button('⛶ 全屏')
-            .height(32)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#2563EB')
-            .fontColor('#FFFFFF')
-            .borderRadius(8)
-            .padding({ left: 12, right: 12 })
-            .onClick(() => this.enterImmersive())
-        }
+        // Immersive Fullscreen Trigger
+        Button('⛶ 全屏')
+          .height(32)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#2563EB')
+          .fontColor('#FFFFFF')
+          .borderRadius(8)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.enterImmersive())
       }
     }
     .width('100%')
@@ -1676,215 +1616,7 @@ struct Index {
     .alignItems(VerticalAlign.Center)
   }
 
-  // ==================== Remote Mode ====================
-
-  @Builder
-  RemoteModeBody() {
-    Column({ space: 10 }) {
-      Row({ space: 12 }) {
-        // Left: Large Touchpad + Mouse Buttons
-        Column({ space: 8 }) {
-          Stack({ alignContent: Alignment.Center }) {
-            Column({ space: 6 }) {
-              Text('触控板')
-                .fontSize(17)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#475569')
-              Text('单指移动 · 轻点左键 · 双指滚动 / 轻点右键')
-                .fontSize(12)
-                .fontColor('#334155')
-            }
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .backgroundColor('#111827')
-          .border({ width: 1, color: '#1E293B' })
-          .borderRadius(14)
-          .onTouch((event: TouchEvent) => this.handleTouchpadEvent(event))
-          .onMouse((event: MouseEvent) => this.handleTouchpadMouse(event))
-          .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
-
-          Row({ space: 8 }) {
-            Button('左键')
-              .layoutWeight(1)
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#111827')
-              .fontColor('#E2E8F0')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendClick('left', 1))
-
-            Button(this.dragLocked ? '释放拖拽' : '拖拽锁定')
-              .layoutWeight(1)
-              .height(40)
-              .fontSize(13)
-              .backgroundColor(this.dragLocked ? '#D97706' : '#111827')
-              .fontColor(this.dragLocked ? '#FFFFFF' : '#E2E8F0')
-              .border({ width: 1, color: this.dragLocked ? '#F59E0B' : '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => {
-                this.dragLocked = !this.dragLocked;
-                if (this.dragLocked) {
-                  this.client?.sendMouseDown('left');
-                } else {
-                  this.client?.sendMouseUp('left');
-                }
-              })
-
-            Button('右键')
-              .layoutWeight(1)
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#111827')
-              .fontColor('#E2E8F0')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendClick('right', 1))
-          }
-          .width('100%')
-        }
-        .layoutWeight(3)
-        .height('100%')
-
-        // Right: Vibe Coding Shortcut Deck + Nav Cluster
-        Column({ space: 8 }) {
-          Row() {
-            Text('快捷指令')
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#94A3B8')
-            Blank()
-            if (!this.isConnected) {
-              Text('未连接')
-                .fontSize(11)
-                .fontColor('#64748B')
-            }
-          }
-          .width('100%')
-
-          Grid() {
-            ForEach(VIBE_SHORTCUTS, (item: ShortcutItem) => {
-              GridItem() {
-                Button(item.label)
-                  .width('100%')
-                  .height(42)
-                  .fontSize(13)
-                  .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
-                  .backgroundColor(item.accent ? '#1D4ED8' : '#111827')
-                  .fontColor('#F8FAFC')
-                  .border({ width: 1, color: item.accent ? '#3B82F6' : '#1E293B' })
-                  .borderRadius(10)
-                  .onClick(() => this.client?.sendKey(item.code, item.modifiers))
-              }
-            }, (item: ShortcutItem) => item.label)
-          }
-          .columnsTemplate('1fr 1fr 1fr')
-          .columnsGap(8)
-          .rowsGap(8)
-          .width('100%')
-          .layoutWeight(1)
-
-          Row({ space: 6 }) {
-            Button('←')
-              .layoutWeight(1)
-              .height(40)
-              .backgroundColor('#111827')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendKey('left', []))
-            Button('↑')
-              .layoutWeight(1)
-              .height(40)
-              .backgroundColor('#111827')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendKey('up', []))
-            Button('↓')
-              .layoutWeight(1)
-              .height(40)
-              .backgroundColor('#111827')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendKey('down', []))
-            Button('→')
-              .layoutWeight(1)
-              .height(40)
-              .backgroundColor('#111827')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendKey('right', []))
-            Button('⌫')
-              .layoutWeight(1)
-              .height(40)
-              .backgroundColor('#1E293B')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#334155' })
-              .borderRadius(10)
-              .onClick(() => this.client?.sendKey('backspace', []))
-          }
-          .width('100%')
-        }
-        .layoutWeight(2)
-        .height('100%')
-      }
-      .width('100%')
-      .layoutWeight(1)
-
-      // Slim single-row text injection bar (Remote mode only)
-      Row({ space: 8 }) {
-        TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac mini（支持中文与语音键盘）' })
-          .layoutWeight(1)
-          .height(38)
-          .fontSize(13)
-          .fontColor('#F8FAFC')
-          .placeholderColor('#64748B')
-          .backgroundColor('#111827')
-          .border({ width: 1, color: '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onFocus(() => {
-            this.keyboardFocused = true;
-          })
-          .onBlur(() => {
-            this.keyboardFocused = false;
-          })
-          .onChange((val: string) => {
-            this.textInput = val;
-          })
-          .onSubmit(() => this.sendTypedText(true, false))
-
-        Button('发送')
-          .height(38)
-          .fontSize(13)
-          .backgroundColor('#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(10)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.sendTypedText(false, false))
-
-        Button('发送 ↵')
-          .height(38)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor('#2563EB')
-          .fontColor('#FFFFFF')
-          .borderRadius(10)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.sendTypedText(true, false))
-      }
-      .width('100%')
-    }
-    .width('100%')
-    .layoutWeight(1)
-    .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-  }
-
-  // ==================== Screen Mode (Normal + Immersive) ====================
+  // ==================== Unified Live Screen Canvas ====================
 
   @Builder
   ScreenCanvas() {
@@ -2062,120 +1794,12 @@ struct Index {
 
   @Builder
   ScreenModeBody() {
-    Column({ space: this.isImmersive ? 0 : 8 }) {
+    Column() {
       this.ScreenCanvas()
-
-      if (!this.isImmersive) {
-        Row({ space: 8 }) {
-          // Left: Instant viewport focus (全览 / 屏1 / 屏2) + zoom reset pill when zoomed
-          Row({ space: 4 }) {
-            if (this.displays.length > 1) {
-              Button('全览')
-                .height(30)
-                .fontSize(11)
-                .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : '#111827')
-                .fontColor('#F8FAFC')
-                .border({ width: 1, color: this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#3B82F6' : '#1E293B' })
-                .borderRadius(7)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => this.resetZoom())
-
-              ForEach(this.displays, (disp: RemoteDisplayInfo) => {
-                Button(`屏${disp.index + 1}`)
-                  .height(30)
-                  .fontSize(11)
-                  .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : '#111827')
-                  .fontColor('#F8FAFC')
-                  .border({ width: 1, color: this.focusedDisplayIndex === disp.index ? '#3B82F6' : '#1E293B' })
-                  .borderRadius(7)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => this.focusDisplay(disp))
-              }, (disp: RemoteDisplayInfo) => `bar_${disp.index}`)
-            }
-
-            if (this.screenScale > 1.05) {
-              Button(`${Math.round(this.screenScale * 100)}% ↺`)
-                .height(30)
-                .fontSize(11)
-                .backgroundColor('#0284C7')
-                .fontColor('#F8FAFC')
-                .border({ width: 1, color: '#38BDF8' })
-                .borderRadius(7)
-                .padding({ left: 9, right: 9 })
-                .onClick(() => this.resetZoom())
-            }
-          }
-
-          Blank()
-
-          // Center: ROI status badge
-          Row({ space: 6 }) {
-            if (this.roiActive) {
-              Text('ROI H.264 ●')
-                .fontSize(11)
-                .fontColor('#4ADE80')
-                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-                .backgroundColor('#052E16')
-                .border({ width: 1, color: '#166534' })
-                .borderRadius(7)
-            }
-          }
-
-          Blank()
-
-          // Right: Quick actions & text injection
-          Row({ space: 6 }) {
-            Button('⌨ 文本')
-              .height(30)
-              .fontSize(11)
-              .backgroundColor(this.showFloatingInput ? '#2563EB' : '#111827')
-              .fontColor('#E2E8F0')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(7)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => {
-                this.showFloatingInput = !this.showFloatingInput;
-              })
-
-            Button('右键')
-              .height(30)
-              .fontSize(11)
-              .backgroundColor('#111827')
-              .fontColor('#CBD5E1')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(7)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.client?.sendClick('right', 1))
-
-            Button('Esc')
-              .height(30)
-              .fontSize(11)
-              .backgroundColor('#111827')
-              .fontColor('#CBD5E1')
-              .border({ width: 1, color: '#1E293B' })
-              .borderRadius(7)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.client?.sendKey('escape', []))
-
-            Button('Enter')
-              .height(30)
-              .fontSize(11)
-              .backgroundColor('#1E293B')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: '#334155' })
-              .borderRadius(7)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.client?.sendKey('enter', []))
-          }
-        }
-        .width('100%')
-        .height(34)
-        .alignItems(VerticalAlign.Center)
-      }
     }
     .width('100%')
     .layoutWeight(1)
-    .padding(this.isImmersive ? 0 : { left: 10, right: 10, top: 8, bottom: 8 })
+    .padding(this.isImmersive ? 0 : { left: 8, right: 8, top: 6, bottom: 8 })
   }
 
   // ==================== Immersive Floating HUD ====================
@@ -2277,18 +1901,11 @@ struct Index {
         Button('⌨')
           .height(26)
           .fontSize(11)
-          .backgroundColor(this.showFloatingInput ? '#2563EB' : '#1E293B')
+          .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
           .fontColor('#F8FAFC')
           .borderRadius(13)
           .padding({ left: 9, right: 9 })
-          .onClick(() => {
-            this.showFloatingInput = !this.showFloatingInput;
-            if (this.showFloatingInput) {
-              this.clearHudHideTimer();
-            } else {
-              this.scheduleHudAutoHide(2500);
-            }
-          })
+          .onClick(() => this.toggleCommandDock())
 
         Button('⚙')
           .height(26)
@@ -2324,76 +1941,233 @@ struct Index {
     }
   }
 
-  // ==================== Floating Text Input (Screen / Immersive) ====================
+  // ==================== Floating Command & Input Dock ====================
 
   @Builder
-  FloatingTextInputBar() {
-    Row({ space: 8 }) {
-      TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac（支持平板语音输入法）' })
-        .layoutWeight(1)
-        .height(36)
-        .fontSize(13)
-        .fontColor('#F8FAFC')
-        .placeholderColor('#64748B')
-        .backgroundColor('#1E293B')
-        .borderRadius(10)
-        .padding({ left: 12, right: 12 })
-        .onFocus(() => {
-          this.keyboardFocused = true;
-        })
-        .onBlur(() => {
-          this.keyboardFocused = false;
-        })
-        .onChange((val: string) => {
-          this.textInput = val;
-        })
-        .onSubmit(() => this.sendTypedText(true, true))
-
-      Button('发送')
-        .height(36)
-        .fontSize(12)
-        .backgroundColor('#334155')
-        .fontColor('#F8FAFC')
-        .borderRadius(10)
-        .padding({ left: 12, right: 12 })
-        .onClick(() => this.sendTypedText(false, true))
-
-      Button('发送 ↵')
-        .height(36)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .backgroundColor('#2563EB')
-        .fontColor('#FFFFFF')
-        .borderRadius(10)
-        .padding({ left: 12, right: 12 })
-        .onClick(() => this.sendTypedText(true, true))
-
-      Button('✕')
-        .height(36)
-        .fontSize(13)
-        .backgroundColor('#1E293B')
-        .fontColor('#94A3B8')
-        .borderRadius(10)
-        .padding({ left: 10, right: 10 })
-        .onClick(() => {
-          this.showFloatingInput = false;
-          this.dismissKeyboard();
-          if (this.isImmersive) {
-            this.scheduleHudAutoHide(2000);
+  FloatingCommandDock() {
+    Column({ space: 8 }) {
+      // Optional Secondary Row: Mac Cmd Shortcuts
+      if (this.showCmdShortcuts) {
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(QUICK_CMD_SHORTCUTS, (item: ShortcutItem) => {
+              Button(item.label)
+                .height(32)
+                .fontSize(12)
+                .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(item.accent ? '#1D4ED8' : '#1E293B')
+                .fontColor('#F8FAFC')
+                .border({ width: 1, color: item.accent ? '#3B82F6' : '#334155' })
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => this.client?.sendKey(item.code, item.modifiers))
+            }, (item: ShortcutItem) => item.label)
           }
-          setTimeout(() => {
-            this.focusScreenCanvas();
-          }, 50);
-        })
+          .alignItems(VerticalAlign.Center)
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+
+      // Primary Row: Touch-Emergency Keys + Nav Arrows + Cmd Drawer Toggle
+      Scroll() {
+        Row({ space: 6 }) {
+          Button('Esc')
+            .height(34)
+            .fontSize(12)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.client?.sendKey('escape', []))
+
+          Button('Tab')
+            .height(34)
+            .fontSize(12)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.client?.sendKey('tab', []))
+
+          Button('⌃C')
+            .height(34)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor('#991B1B')
+            .fontColor('#FEF2F2')
+            .border({ width: 1, color: '#DC2626' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.client?.sendKey('c', ['ctrl']))
+
+          Divider()
+            .vertical(true)
+            .height(20)
+            .color('#334155')
+
+          Button('←')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('left', []))
+
+          Button('↑')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('up', []))
+
+          Button('↓')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('down', []))
+
+          Button('→')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('right', []))
+
+          Divider()
+            .vertical(true)
+            .height(20)
+            .color('#334155')
+
+          Button('⌫')
+            .height(34)
+            .fontSize(13)
+            .backgroundColor('#1E293B')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('backspace', []))
+
+          Button('Enter ↵')
+            .height(34)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor('#1D4ED8')
+            .fontColor('#FFFFFF')
+            .border({ width: 1, color: '#3B82F6' })
+            .borderRadius(8)
+            .padding({ left: 11, right: 11 })
+            .onClick(() => this.client?.sendKey('enter', []))
+
+          Button('右键')
+            .height(34)
+            .fontSize(12)
+            .backgroundColor('#1E293B')
+            .fontColor('#E2E8F0')
+            .border({ width: 1, color: '#334155' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.client?.sendClick('right', 1))
+
+          Divider()
+            .vertical(true)
+            .height(20)
+            .color('#334155')
+
+          Button(this.showCmdShortcuts ? '⌘ ▴' : '⌘ ▾')
+            .height(34)
+            .fontSize(12)
+            .backgroundColor(this.showCmdShortcuts ? '#0284C7' : '#111827')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: this.showCmdShortcuts ? '#38BDF8' : '#334155' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.showCmdShortcuts = !this.showCmdShortcuts;
+            })
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+
+      // Bottom Row: Text / Voice IME Injection Bar
+      Row({ space: 8 }) {
+        TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac（支持平板语音输入法）' })
+          .layoutWeight(1)
+          .height(36)
+          .fontSize(13)
+          .fontColor('#F8FAFC')
+          .placeholderColor('#64748B')
+          .backgroundColor('#1E293B')
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onFocus(() => {
+            this.keyboardFocused = true;
+          })
+          .onBlur(() => {
+            this.keyboardFocused = false;
+          })
+          .onChange((val: string) => {
+            this.textInput = val;
+          })
+          .onSubmit(() => this.sendTypedText(true, true))
+
+        Button('发送')
+          .height(36)
+          .fontSize(12)
+          .backgroundColor('#334155')
+          .fontColor('#F8FAFC')
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.sendTypedText(false, true))
+
+        Button('发送 ↵')
+          .height(36)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#2563EB')
+          .fontColor('#FFFFFF')
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.sendTypedText(true, true))
+
+        Button('✕')
+          .height(36)
+          .fontSize(13)
+          .backgroundColor('#1E293B')
+          .fontColor('#94A3B8')
+          .borderRadius(10)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => this.toggleCommandDock())
+      }
+      .width('100%')
     }
-    .width('78%')
-    .constraintSize({ maxWidth: 660 })
-    .padding(8)
-    .margin({ bottom: this.isImmersive ? 16 : 48 })
+    .width('86%')
+    .constraintSize({ maxWidth: 740 })
+    .padding(10)
+    .margin({ bottom: 14 })
     .backgroundColor('#0F172AF0')
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
-    .shadow({ radius: 20, color: '#00000099', offsetX: 0, offsetY: 6 })
+    .shadow({ radius: 22, color: '#000000AA', offsetX: 0, offsetY: 6 })
   }
 
   // ==================== Popover Panels ====================
@@ -2782,17 +2556,13 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      // Main workspace
+      // Main workspace (Unified Live Screen Mirroring)
       Column() {
         if (!this.isImmersive) {
           this.TopNavBar()
         }
 
-        if (this.activeMode === 'remote') {
-          this.RemoteModeBody()
-        } else {
-          this.ScreenModeBody()
-        }
+        this.ScreenModeBody()
       }
       .width('100%')
       .height('100%')
@@ -2808,11 +2578,11 @@ struct Index {
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
-      // Floating Text Input Bar (Screen / Immersive mode)
-      if (this.activeMode === 'screen' && this.showFloatingInput) {
+      // Floating Command & Text Input Dock (Normal / Immersive)
+      if (this.showCommandDock) {
         Column() {
           Blank()
-          this.FloatingTextInputBar()
+          this.FloatingCommandDock()
         }
         .width('100%')
         .height('100%')
