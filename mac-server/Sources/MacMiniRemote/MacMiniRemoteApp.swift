@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
     @Published var selectedDeviceID: AudioDeviceID = 0
     @Published var accessibilityGranted = false
     @Published var screenRecordingGranted = false
+    @Published var permissionCleanupHint: String? = nil
     @Published var uplinkActive = false
     @Published var streamWidth: Int = 1280
     @Published var streamFPS: Int = 1
@@ -63,6 +64,7 @@ final class AppModel: ObservableObject {
         }
 
         refreshEnvironment()
+        cleanupStalePermissionsOnLaunch()
         applyStreamSettings()
         startServer()
     }
@@ -79,6 +81,22 @@ final class AppModel: ObservableObject {
         }
         accessibilityGranted = InputController.isAccessibilityGranted(prompt: false)
         screenRecordingGranted = ScreenAudioStreamer.hasScreenRecordingPermission()
+        if accessibilityGranted && screenRecordingGranted {
+            permissionCleanupHint = nil
+        }
+    }
+
+    private func cleanupStalePermissionsOnLaunch() {
+        PermissionManager.shared.cleanupStalePermissionsOnLaunch { [weak self] cleaned in
+            guard !cleaned.isEmpty else { return }
+            let names = cleaned.map(\.displayName).joined(separator: "、")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.accessibilityGranted || !self.screenRecordingGranted {
+                    self.permissionCleanupHint = "已自动清理残留授权记录（\(names)），请重新授权后重启应用"
+                }
+            }
+        }
     }
 
     func startServer() {
@@ -110,16 +128,74 @@ final class AppModel: ObservableObject {
     }
 
     func requestAccessibility() {
-        _ = InputController.isAccessibilityGranted(prompt: true)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        PermissionManager.shared.requestPermission(.accessibility) { [weak self] didClean in
+            if didClean {
+                Task { @MainActor [weak self] in
+                    self?.permissionCleanupHint = "已自动清理残留的辅助功能记录，请重新勾选授权"
+                }
+            }
         }
     }
 
     func requestScreenRecording() {
-        ScreenAudioStreamer.requestScreenRecordingPermission()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+        PermissionManager.shared.requestPermission(.screenCapture) { [weak self] didClean in
+            if didClean {
+                Task { @MainActor [weak self] in
+                    self?.permissionCleanupHint = "已自动清理残留的屏幕录制记录，请重新勾选并重启应用"
+                }
+            }
+        }
+    }
+
+    func restartApp() {
+        stopServer()
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let bundleURL = Bundle.main.bundleURL
+        let isAppBundle = bundleURL.pathExtension.lowercased() == "app"
+        let extraArgs = Array(CommandLine.arguments.dropFirst())
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        if isAppBundle {
+            var script = """
+            i=0
+            while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            """
+            if extraArgs.isEmpty {
+                script += "\nopen -n \"$2\"\n"
+                process.arguments = ["-c", script, "relaunch", String(pid), bundleURL.path]
+            } else {
+                script += "\ntarget=\"$2\"\nshift 2\nopen -n \"$target\" --args \"$@\"\n"
+                process.arguments = ["-c", script, "relaunch", String(pid), bundleURL.path] + extraArgs
+            }
+        } else {
+            let execPath = CommandLine.arguments[0]
+            let script = """
+            i=0
+            while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            target="$2"
+            shift 2
+            "$target" "$@" >/dev/null 2>&1 &
+            """
+            process.arguments = ["-c", script, "relaunch", String(pid), execPath] + extraArgs
+        }
+
+        do {
+            try process.run()
+            NSApplication.shared.terminate(nil)
+        } catch {
+            statusText = "重启失败: \(error.localizedDescription)"
         }
     }
 
@@ -256,17 +332,23 @@ struct MacMiniRemoteApp: App {
                                 .controlSize(.mini)
                         }
                     }
+                    if let hint = model.permissionCleanupHint {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Divider()
 
-                HStack {
+                HStack(spacing: 8) {
                     if model.isRunning {
                         Button("停止服务") { model.stopServer() }
                     } else {
                         Button("启动服务") { model.startServer() }
                     }
                     Button("刷新状态") { model.refreshEnvironment() }
+                    Button("重启应用") { model.restartApp() }
                     Spacer()
                     Button("退出") {
                         model.stopServer()
