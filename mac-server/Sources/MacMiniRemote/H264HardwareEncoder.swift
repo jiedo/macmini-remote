@@ -64,18 +64,21 @@ final class H264HardwareEncoder {
         }
     }
 
-    /// Compute a balanced 4G-friendly target bitrate (bps) from width, fps, and quality (0.15...0.90).
-    static func targetBitrate(width: Int, fps: Int, quality: CGFloat) -> Int {
+    /// Compute a balanced 4G-friendly target bitrate (bps) from width, fps, quality (0.15...0.90), and ROI mode.
+    static func targetBitrate(width: Int, fps: Int, quality: CGFloat, isRoi: Bool = false) -> Int {
         // Base bitrate scales smoothly with pixel width and quality:
-        // e.g. 1280px @ q=0.45..0.55 -> ~450..750 Kbps (very crisp for text/code, low 4G usage)
+        // H.264 P-frames on desktop content stay tiny (0 KB/s static, 20-80 KB/s active),
+        // while a healthy bitrate budget ensures the initial IDR keyframe renders crisp text immediately.
         let wFactor = Double(max(width, 320)) / 1280.0
         let qClamped = min(max(Double(quality), 0.15), 0.90)
-        // Map quality [0.15, 0.90] -> multiplier [0.40, 1.85]
-        let qFactor = 0.40 + (qClamped - 0.15) * (1.45 / 0.75)
+        // Map quality [0.15, 0.90] -> multiplier [0.45, 2.00]
+        let qFactor = 0.45 + (qClamped - 0.15) * (1.55 / 0.75)
         // Gentle FPS factor (H.264 P-frames scale sub-linearly with FPS for desktop content)
-        let fpsFactor = 0.65 + 0.35 * min(max(Double(fps), 1.0), 30.0) / 15.0
-        let rawBps = 700_000.0 * (wFactor * wFactor * 0.7 + wFactor * 0.3) * qFactor * fpsFactor
-        return min(max(Int(rawBps), 180_000), 4_000_000)
+        let fpsFactor = 0.70 + 0.30 * min(max(Double(fps), 1.0), 30.0) / 15.0
+        let roiMultiplier = isRoi ? 1.85 : 1.0
+        let rawBps = 900_000.0 * (wFactor * wFactor * 0.7 + wFactor * 0.3) * qFactor * fpsFactor * roiMultiplier
+        let minBps = isRoi ? 1_200_000 : 280_000
+        return min(max(Int(rawBps), minBps), 5_000_000)
     }
 
     /// Encode a CVPixelBuffer (NV12 or BGRA) synchronously or asynchronously via VideoToolbox.
@@ -91,7 +94,7 @@ final class H264HardwareEncoder {
     ) {
         let evenW = max(64, (width / 2) * 2)
         let evenH = max(64, (height / 2) * 2)
-        let bitrate = Self.targetBitrate(width: evenW, fps: fps, quality: quality)
+        let bitrate = Self.targetBitrate(width: evenW, fps: fps, quality: quality, isRoi: isRoi)
 
         guard let activeSession = ensureSession(width: evenW, height: evenH, fps: fps, bitrate: bitrate) else {
             return
@@ -182,10 +185,10 @@ final class H264HardwareEncoder {
             return nil
         }
 
-        // Low-latency remote desktop configuration (no B-frames, real-time, long GOP)
+        // Low-latency remote desktop configuration (no B-frames, real-time, High profile for sharp text, long GOP)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 600))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 60.0))
         applyDynamicRateProperties(to: created, bitrate: bitrate, fps: fps)
@@ -207,8 +210,9 @@ final class H264HardwareEncoder {
     private func applyDynamicRateProperties(to session: VTCompressionSession, bitrate: Int, fps: Int) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: max(fps, 1)))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        // Cap short-term peak to ~1.6x average bitrate over 1 second to avoid 4G congestion bursts
-        let maxBytesPerSec = max(bitrate / 8 * 16 / 10, 48_000)
+        // Allow enough 1-second burst headroom so the initial IDR keyframe renders razor-sharp text
+        // (subsequent static/scrolling P-frames still stay very small)
+        let maxBytesPerSec = max(bitrate / 8 * 3, 220_000)
         let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)]
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
