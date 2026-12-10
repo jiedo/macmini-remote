@@ -30,6 +30,7 @@ final class RemoteServer {
 
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
     var onUplinkActivity: (() -> Void)?
+    var onStreamSettingsChange: ((_ width: Int, _ fps: Int, _ quality: Double) -> Void)?
 
     private(set) var port: UInt16 = 8765
     private(set) var isRunning = false
@@ -225,8 +226,22 @@ final class RemoteServer {
         case "stream_config":
             let screen = json["screen"] as? Bool ?? false
             let downlinkAudio = json["downlinkAudio"] as? Bool ?? false
+            if let reqWidth = json["width"] as? Int {
+                streamWidth = min(max(reqWidth, 320), 1920)
+            } else if let reqWidthD = json["width"] as? Double {
+                streamWidth = min(max(Int(reqWidthD), 320), 1920)
+            }
+            if let reqFPS = json["fps"] as? Int {
+                streamFPS = min(max(reqFPS, 1), 30)
+            } else if let reqFPSD = json["fps"] as? Double {
+                streamFPS = min(max(Int(reqFPSD), 1), 30)
+            }
+            if let reqQuality = json["quality"] as? Double {
+                streamQuality = min(max(reqQuality, 0.15), 0.9)
+            }
             clientWantsScreen = screen
             clientWantsDownlinkAudio = downlinkAudio
+            onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
             streamer.updateConfig(
                 screen: screen,
                 downlinkAudio: downlinkAudio,

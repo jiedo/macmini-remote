@@ -53,6 +53,14 @@ final class AppModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
             }
         }
+        server.onStreamSettingsChange = { [weak self] width, fps, quality in
+            Task { @MainActor in
+                guard let self else { return }
+                self.streamWidth = width
+                self.streamFPS = fps
+                self.streamQuality = quality
+            }
+        }
 
         refreshEnvironment()
         applyStreamSettings()
@@ -209,68 +217,14 @@ struct MacMiniRemoteApp: App {
 
                 Divider()
 
-                // Stream bandwidth controls (4G / low-bandwidth friendly)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("投屏画质与带宽")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        HStack(spacing: 4) {
-                            Button("1FPS清晰") {
-                                model.applyStreamPreset(width: 1280, fps: 1, quality: 0.45)
-                            }
-                            Button("极省流") {
-                                model.applyStreamPreset(width: 640, fps: 1, quality: 0.35)
-                            }
-                            Button("流畅") {
-                                model.applyStreamPreset(width: 1280, fps: 15, quality: 0.55)
-                            }
-                        }
-                        .controlSize(.mini)
-                    }
-
-                    HStack(spacing: 8) {
-                        Picker("分辨率", selection: Binding(
-                            get: { model.streamWidth },
-                            set: {
-                                model.streamWidth = $0
-                                model.applyStreamSettings()
-                            }
-                        )) {
-                            ForEach(AppModel.widthOptions, id: \.self) { w in
-                                Text("\(w)px").tag(w)
-                            }
-                        }
-                        .labelsHidden()
-
-                        Picker("FPS", selection: Binding(
-                            get: { model.streamFPS },
-                            set: {
-                                model.streamFPS = $0
-                                model.applyStreamSettings()
-                            }
-                        )) {
-                            ForEach(AppModel.fpsOptions, id: \.self) { f in
-                                Text("\(f) FPS").tag(f)
-                            }
-                        }
-                        .labelsHidden()
-
-                        Picker("画质", selection: Binding(
-                            get: { model.streamQuality },
-                            set: {
-                                model.streamQuality = $0
-                                model.applyStreamSettings()
-                            }
-                        )) {
-                            ForEach(AppModel.qualityOptions, id: \.value) { opt in
-                                Text(opt.label).tag(opt.value)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    .controlSize(.small)
+                // Active stream parameters (controlled by Pad client)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("当前投屏参数（由 Pad 端控制）")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text("\(model.streamWidth)px · \(model.streamFPS) FPS · 画质 \(Int(round(model.streamQuality * 100)))%")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.primary)
                 }
 
                 Divider()

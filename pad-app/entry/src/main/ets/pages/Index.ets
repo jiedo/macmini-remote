@@ -40,6 +40,32 @@ interface PendingRoiFrame {
   jpeg: ArrayBuffer;
 }
 
+interface StreamQualityPreset {
+  id: string;
+  label: string;
+  width: number;
+  fps: number;
+  quality: number;
+}
+
+const AUTO_STREAM_TIERS: StreamQualityPreset[] = [
+  { id: 'tier0', label: '极省流', width: 640, fps: 1, quality: 0.35 },
+  { id: 'tier1', label: '省流清晰', width: 1280, fps: 1, quality: 0.45 },
+  { id: 'tier2', label: '均衡', width: 1280, fps: 4, quality: 0.50 },
+  { id: 'tier3', label: '流畅', width: 1280, fps: 10, quality: 0.55 }
+];
+
+const MANUAL_STREAM_PRESETS: StreamQualityPreset[] = [
+  { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.35 },
+  { id: 'clear1fps', label: '1FPS清晰', width: 1280, fps: 1, quality: 0.45 },
+  { id: 'balanced', label: '均衡', width: 1280, fps: 4, quality: 0.50 },
+  { id: 'smooth', label: '流畅', width: 1280, fps: 15, quality: 0.55 }
+];
+
+const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600];
+const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15];
+const STREAM_QUALITY_OPTIONS: number[] = [0.30, 0.45, 0.60, 0.75];
+
 const QUICK_HOSTS: QuickHostItem[] = [
   { label: '办公室', address: '192.168.31.30:8765' },
   { label: '外出', address: '192.168.0.158:8765' }
@@ -97,6 +123,13 @@ struct Index {
   @State screenOffsetY: number = 0;
   @State screenPanMode: boolean = true;
 
+  // Pad-controlled stream quality & bandwidth states
+  @State streamMode: string = 'auto';
+  @State streamWidth: number = 1280;
+  @State streamFps: number = 4;
+  @State streamQuality: number = 0.50;
+  @State showQualityPanel: boolean = false;
+
   // Touchpad & input states
   @State dragLocked: boolean = false;
   @State textInput: string = '';
@@ -121,6 +154,11 @@ struct Index {
   private roiActive: boolean = false;
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
+  private autoAbrTimer: number = -1;
+  private autoTierIndex: number = 2;
+  private autoFrameCount: number = 0;
+  private autoDowngradeStreak: number = 0;
+  private autoUpgradeStreak: number = 0;
   private pinchStartScale: number = 1.0;
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
@@ -152,6 +190,7 @@ struct Index {
         this.roiActive = false;
         this.lastRequestedRoi = null;
         this.clearRoiDebounce();
+        this.stopAutoAbrLoop();
         this.releaseHdPixelMap();
         this.resetZoom();
         this.stopAllAudio();
@@ -204,9 +243,11 @@ struct Index {
         this.audioBridge.enqueueDownlinkAdpcm(adpcm);
       },
       onScreenFrame: (jpeg: ArrayBuffer) => {
+        this.autoFrameCount += 1;
         this.decodeScreenFrame(jpeg);
       },
       onScreenRoiFrame: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => {
+        this.autoFrameCount += 1;
         this.decodeScreenRoiFrame(x, y, w, h, jpeg);
       },
       onTrafficStats: (stats: TrafficStats) => {
@@ -219,6 +260,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.clearRoiDebounce();
+    this.stopAutoAbrLoop();
     this.stopAllAudio();
     this.client?.disconnect();
     this.releasePixelMap();
@@ -295,7 +337,115 @@ struct Index {
       return;
     }
     const wantScreen = this.activeMode === 'screen';
-    this.client?.sendStreamConfig(wantScreen, this.downlinkAudioOn, 15, 0.55, 1280);
+    this.client?.sendStreamConfig(wantScreen, this.downlinkAudioOn, this.streamFps, this.streamQuality, this.streamWidth);
+    if (wantScreen && this.streamMode === 'auto') {
+      this.startAutoAbrLoop();
+    } else {
+      this.stopAutoAbrLoop();
+    }
+  }
+
+  private getStreamModeLabel(): string {
+    if (this.streamMode === 'auto') {
+      return `自动(${this.streamFps}F)`;
+    }
+    for (let i = 0; i < MANUAL_STREAM_PRESETS.length; i++) {
+      if (MANUAL_STREAM_PRESETS[i].id === this.streamMode) {
+        return MANUAL_STREAM_PRESETS[i].label;
+      }
+    }
+    return `${this.streamWidth}·${this.streamFps}F`;
+  }
+
+  private selectAutoStreamMode(): void {
+    this.streamMode = 'auto';
+    this.autoTierIndex = 2;
+    const tier = AUTO_STREAM_TIERS[this.autoTierIndex];
+    this.streamWidth = tier.width;
+    this.streamFps = tier.fps;
+    this.streamQuality = tier.quality;
+    this.autoFrameCount = 0;
+    this.autoDowngradeStreak = 0;
+    this.autoUpgradeStreak = 0;
+    this.syncStreamConfig();
+  }
+
+  private selectManualStreamPreset(preset: StreamQualityPreset): void {
+    this.streamMode = preset.id;
+    this.streamWidth = preset.width;
+    this.streamFps = preset.fps;
+    this.streamQuality = preset.quality;
+    this.syncStreamConfig();
+  }
+
+  private applyCustomStreamSettings(width: number, fps: number, quality: number): void {
+    this.streamMode = 'custom';
+    this.streamWidth = width;
+    this.streamFps = fps;
+    this.streamQuality = quality;
+    this.syncStreamConfig();
+  }
+
+  private startAutoAbrLoop(): void {
+    if (this.autoAbrTimer >= 0) {
+      return;
+    }
+    this.autoFrameCount = 0;
+    this.autoDowngradeStreak = 0;
+    this.autoUpgradeStreak = 0;
+    this.autoAbrTimer = setInterval(() => {
+      this.evaluateAutoAbr();
+    }, 3000);
+  }
+
+  private stopAutoAbrLoop(): void {
+    if (this.autoAbrTimer >= 0) {
+      clearInterval(this.autoAbrTimer);
+      this.autoAbrTimer = -1;
+    }
+    this.autoFrameCount = 0;
+    this.autoDowngradeStreak = 0;
+    this.autoUpgradeStreak = 0;
+  }
+
+  private evaluateAutoAbr(): void {
+    if (!this.isConnected || this.activeMode !== 'screen' || this.streamMode !== 'auto') {
+      this.stopAutoAbrLoop();
+      return;
+    }
+    const actualFps = this.autoFrameCount / 3.0;
+    this.autoFrameCount = 0;
+    const targetFps = this.streamFps;
+
+    // Server uses in-flight backpressure, so actualFps drops significantly when link is congested
+    if (targetFps >= 2 && actualFps < targetFps * 0.6) {
+      this.autoDowngradeStreak += 1;
+      this.autoUpgradeStreak = 0;
+      if (this.autoDowngradeStreak >= 2 && this.autoTierIndex > 0) {
+        this.autoTierIndex -= 1;
+        this.autoDowngradeStreak = 0;
+        const tier = AUTO_STREAM_TIERS[this.autoTierIndex];
+        this.streamWidth = tier.width;
+        this.streamFps = tier.fps;
+        this.streamQuality = tier.quality;
+        this.client?.sendStreamConfig(true, this.downlinkAudioOn, this.streamFps, this.streamQuality, this.streamWidth);
+      }
+    } else if (actualFps >= targetFps * 0.85) {
+      this.autoUpgradeStreak += 1;
+      this.autoDowngradeStreak = 0;
+      if (this.autoUpgradeStreak >= 3 && this.autoTierIndex < AUTO_STREAM_TIERS.length - 1) {
+        this.autoTierIndex += 1;
+        this.autoUpgradeStreak = 0;
+        const tier = AUTO_STREAM_TIERS[this.autoTierIndex];
+        this.streamWidth = tier.width;
+        this.streamFps = tier.fps;
+        this.streamQuality = tier.quality;
+        this.client?.sendStreamConfig(true, this.downlinkAudioOn, this.streamFps, this.streamQuality, this.streamWidth);
+      }
+    } else {
+      this.autoDowngradeStreak = 0;
+      this.autoUpgradeStreak = 0;
+    }
   }
 
   private switchMode(mode: string): void {
@@ -367,6 +517,19 @@ struct Index {
     this.audioBridge.releaseAll();
   }
 
+  private releasePixelMapLater(pm: image.PixelMap | undefined): void {
+    if (pm === undefined) {
+      return;
+    }
+    setTimeout(() => {
+      try {
+        pm.release();
+      } catch (_e) {
+        // ignore
+      }
+    }, 250);
+  }
+
   private decodeScreenFrame(jpeg: ArrayBuffer): void {
     if (this.decodingFrame || this.activeMode !== 'screen') {
       return;
@@ -376,9 +539,7 @@ struct Index {
     source.createPixelMap().then((pm: image.PixelMap) => {
       const old = this.screenPixelMap;
       this.screenPixelMap = pm;
-      if (old !== undefined) {
-        old.release();
-      }
+      this.releasePixelMapLater(old);
       source.release();
       this.decodingFrame = false;
     }).catch(() => {
@@ -407,9 +568,7 @@ struct Index {
         this.hdY = y;
         this.hdW = w;
         this.hdH = h;
-        if (old !== undefined) {
-          old.release();
-        }
+        this.releasePixelMapLater(old);
       }
       source.release();
       this.decodingHdFrame = false;
@@ -682,6 +841,7 @@ struct Index {
     // Photo-viewer mode: 1-finger drag pans the zoomed image; double-tap toggles 2.5x zoom
     if (this.screenPanMode) {
       if (event.type === TouchType.Down) {
+        this.clearRoiDebounce();
         this.lastTouchX = t.x;
         this.lastTouchY = t.y;
         this.touchMoved = false;
@@ -696,7 +856,6 @@ struct Index {
         }
         if (this.screenScale > 1.01) {
           this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
-          this.scheduleRoiUpdate(220);
         }
       } else if (event.type === TouchType.Up) {
         const elapsed = Date.now() - this.touchDownTime;
@@ -1058,6 +1217,8 @@ struct Index {
               .width('100%')
               .height('100%')
               .objectFit(ImageFit.Fill)
+              .syncLoad(true)
+              .interpolation(ImageInterpolation.Medium)
 
             // Overlay layer: high-res local ROI patch (Google Maps style)
             if (this.hdPixelMap !== undefined && this.hdW > 0 && this.hdH > 0) {
@@ -1069,6 +1230,8 @@ struct Index {
                   y: this.getDrawHeight() * this.hdY
                 })
                 .objectFit(ImageFit.Fill)
+                .syncLoad(true)
+                .interpolation(ImageInterpolation.Medium)
             }
           }
           .width(this.getDrawWidth())
@@ -1106,6 +1269,7 @@ struct Index {
       .gesture(
         PinchGesture({ fingers: 2 })
           .onActionStart((event: GestureEvent) => {
+            this.clearRoiDebounce();
             this.pinchStartScale = this.screenScale;
             this.pinchStartOffsetX = this.screenOffsetX;
             this.pinchStartOffsetY = this.screenOffsetY;
@@ -1121,12 +1285,97 @@ struct Index {
             const nextOy = (event.pinchCenterY - cy) - ((this.pinchStartCenterY - cy) - this.pinchStartOffsetY) * ratio;
             this.screenScale = next;
             this.clampScreenOffset(nextOx, nextOy, next);
-            this.scheduleRoiUpdate(220);
           })
           .onActionEnd(() => {
             this.scheduleRoiUpdate(80);
           })
       )
+
+      if (this.showQualityPanel) {
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Text('画质/带宽')
+              .fontSize(11)
+              .fontColor('#94A3B8')
+            Button('自动')
+              .height(28)
+              .fontSize(11)
+              .backgroundColor(this.streamMode === 'auto' ? '#2563EB' : '#1E293B')
+              .fontColor('#F8FAFC')
+              .borderRadius(6)
+              .onClick(() => this.selectAutoStreamMode())
+            ForEach(MANUAL_STREAM_PRESETS, (preset: StreamQualityPreset) => {
+              Button(preset.label)
+                .height(28)
+                .fontSize(11)
+                .backgroundColor(this.streamMode === preset.id ? '#0284C7' : '#1E293B')
+                .fontColor('#F8FAFC')
+                .borderRadius(6)
+                .onClick(() => this.selectManualStreamPreset(preset))
+            }, (preset: StreamQualityPreset) => preset.id)
+            Blank()
+            Text(`${this.streamWidth}px · ${this.streamFps}FPS · ${Math.round(this.streamQuality * 100)}%`)
+              .fontSize(11)
+              .fontColor('#38BDF8')
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row({ space: 10 }) {
+            Row({ space: 4 }) {
+              Text('宽')
+                .fontSize(11)
+                .fontColor('#94A3B8')
+              ForEach(STREAM_WIDTH_OPTIONS, (w: number) => {
+                Button(`${w}`)
+                  .height(26)
+                  .fontSize(11)
+                  .backgroundColor(this.streamWidth === w ? '#334155' : '#0F172A')
+                  .fontColor(this.streamWidth === w ? '#38BDF8' : '#CBD5E1')
+                  .borderRadius(6)
+                  .onClick(() => this.applyCustomStreamSettings(w, this.streamFps, this.streamQuality))
+              }, (w: number) => `w_${w}`)
+            }
+
+            Row({ space: 4 }) {
+              Text('FPS')
+                .fontSize(11)
+                .fontColor('#94A3B8')
+              ForEach(STREAM_FPS_OPTIONS, (f: number) => {
+                Button(`${f}`)
+                  .height(26)
+                  .fontSize(11)
+                  .backgroundColor(this.streamFps === f ? '#334155' : '#0F172A')
+                  .fontColor(this.streamFps === f ? '#4ADE80' : '#CBD5E1')
+                  .borderRadius(6)
+                  .onClick(() => this.applyCustomStreamSettings(this.streamWidth, f, this.streamQuality))
+              }, (f: number) => `f_${f}`)
+            }
+
+            Row({ space: 4 }) {
+              Text('质量')
+                .fontSize(11)
+                .fontColor('#94A3B8')
+              ForEach(STREAM_QUALITY_OPTIONS, (q: number) => {
+                Button(`${Math.round(q * 100)}%`)
+                  .height(26)
+                  .fontSize(11)
+                  .backgroundColor(Math.abs(this.streamQuality - q) < 0.03 ? '#334155' : '#0F172A')
+                  .fontColor(Math.abs(this.streamQuality - q) < 0.03 ? '#FBBF24' : '#CBD5E1')
+                  .borderRadius(6)
+                  .onClick(() => this.applyCustomStreamSettings(this.streamWidth, this.streamFps, q))
+              }, (q: number) => `q_${q}`)
+            }
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.SpaceBetween)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .backgroundColor('#111827')
+        .border({ width: 1, color: '#1E293B' })
+        .borderRadius(10)
+      }
 
       Row({ space: 6 }) {
         if (this.displays.length > 1) {
@@ -1193,6 +1442,16 @@ struct Index {
               this.scheduleRoiUpdate(0);
             })
         }
+
+        Button(`画质: ${this.getStreamModeLabel()}`)
+          .height(34)
+          .fontSize(12)
+          .backgroundColor(this.showQualityPanel ? '#2563EB' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(8)
+          .onClick(() => {
+            this.showQualityPanel = !this.showQualityPanel;
+          })
 
         Button('右键')
           .height(34)
