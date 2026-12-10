@@ -170,6 +170,10 @@ struct Index {
   private rawCtrlHeld: boolean = false;
   private rawAltHeld: boolean = false;
   private activeMouseButton: string | null = null;
+  private touchMouseDragging: boolean = false;
+  private lastWheelPanX: number = 0;
+  private lastWheelPanY: number = 0;
+  private lastAxisEventTime: number = 0;
   private lastKeyEventSig: string = '';
 
   aboutToAppear(): void {
@@ -355,6 +359,7 @@ struct Index {
     this.rawCtrlHeld = false;
     this.rawAltHeld = false;
     this.activeMouseButton = null;
+    this.touchMouseDragging = false;
   }
 
   private releaseAllRemoteInputs(): void {
@@ -935,20 +940,80 @@ struct Index {
     if (event.type === TouchType.Down && this.keyboardFocused) {
       this.dismissKeyboard();
     }
-    if (!this.isConnected || event.touches.length === 0 || event.source === SourceType.Mouse) {
+    if (!this.isConnected || event.touches.length === 0) {
       return;
     }
+
+    // If HarmonyOS routes mouse wheel axis events into onTouch, forward as scroll instead of moving cursor
+    const axisV = event.axisVertical ?? 0;
+    const axisH = event.axisHorizontal ?? 0;
+    if (axisV !== 0 || axisH !== 0) {
+      this.lastAxisEventTime = Date.now();
+      const dir = this.invertScroll ? 1 : -1;
+      const scaleV = Math.abs(axisV) <= 2 ? 32.0 : 4.0;
+      const scaleH = Math.abs(axisH) <= 2 ? 32.0 : 4.0;
+      hilog.info(0x0001, 'MouseInput', 'TouchAxis v=%{public}s h=%{public}s', axisV.toFixed(2), axisH.toFixed(2));
+      this.client?.sendScroll(axisH * scaleH * dir, axisV * scaleV * dir);
+      return;
+    }
+
     const t = event.touches[0];
+
+    // On HarmonyOS tablets, external mouse left-click & drag may be converted to TouchEvent (source === SourceType.Mouse)
+    // without triggering onMouse Press/Release. Handle it here when onMouse didn't already capture it.
+    if (event.source === SourceType.Mouse) {
+      if (this.activeMouseButton !== null) {
+        return;
+      }
+      const mappedMouse = this.mapScreenPoint(t.x, t.y);
+      const mnx = mappedMouse[0];
+      const mny = mappedMouse[1];
+      if (event.type === TouchType.Down) {
+        if (!this.isPointInsideVideoRect(t.x, t.y)) {
+          return;
+        }
+        this.touchMouseDragging = true;
+        this.lastMouseMoveSent = Date.now();
+        hilog.info(0x0001, 'MouseInput', 'TouchMouseDown nx=%{public}s ny=%{public}s', mnx.toFixed(3), mny.toFixed(3));
+        this.client?.sendMouseAbs(mnx, mny);
+        this.client?.sendMouseDown('left');
+      } else if (event.type === TouchType.Move) {
+        if (this.touchMouseDragging) {
+          const now = Date.now();
+          if (now - this.lastMouseMoveSent >= 8) {
+            this.lastMouseMoveSent = now;
+            this.client?.sendMouseAbs(mnx, mny);
+          }
+        }
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.touchMouseDragging) {
+          this.touchMouseDragging = false;
+          hilog.info(0x0001, 'MouseInput', 'TouchMouseUp nx=%{public}s ny=%{public}s', mnx.toFixed(3), mny.toFixed(3));
+          this.client?.sendMouseAbs(mnx, mny);
+          this.client?.sendMouseUp('left');
+        }
+      }
+      return;
+    }
+
+    if (event.type === TouchType.Down) {
+      hilog.info(0x0001, 'MouseInput', 'TouchDown src=%{public}d tool=%{public}d pan=%{public}s',
+        event.source, event.sourceTool, `${this.screenPanMode}`);
+    }
 
     if (event.touches.length >= 2) {
       this.isTwoFinger = true;
       this.touchMoved = true;
+      this.lastTouchX = -1;
+      this.lastTouchY = -1;
       return;
     }
 
     if (this.isTwoFinger) {
-      if (event.type === TouchType.Up) {
+      if ((event.type === TouchType.Up && event.touches.length <= 1) || event.type === TouchType.Cancel) {
         this.isTwoFinger = false;
+        this.lastTouchX = -1;
+        this.lastTouchY = -1;
       }
       return;
     }
@@ -961,6 +1026,11 @@ struct Index {
         this.touchMoved = false;
         this.touchDownTime = Date.now();
       } else if (event.type === TouchType.Move) {
+        if (this.lastTouchX < 0 || this.lastTouchY < 0) {
+          this.lastTouchX = t.x;
+          this.lastTouchY = t.y;
+          return;
+        }
         const dx = t.x - this.lastTouchX;
         const dy = t.y - this.lastTouchY;
         this.lastTouchX = t.x;
@@ -1127,16 +1197,56 @@ struct Index {
   private handleMouseWheel(event: AxisEvent): void {
     const v = event.getVerticalAxisValue();
     const h = event.getHorizontalAxisValue();
-    hilog.info(0x0002, 'MouseInput', 'Axis action=%{public}d v=%{public}s h=%{public}s step=%{public}s',
+    hilog.info(0x0001, 'MouseInput', 'Axis action=%{public}d v=%{public}s h=%{public}s step=%{public}s',
       event.action, v.toFixed(2), h.toFixed(2), `${event.scrollStep ?? 0}`);
     if (!this.isConnected || event.action === AxisAction.END) {
       return;
     }
     if (v !== 0 || h !== 0) {
+      this.lastAxisEventTime = Date.now();
       const dir = this.invertScroll ? 1 : -1;
       const scaleV = Math.abs(v) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(h) <= 2 ? 32.0 : 4.0;
       this.client?.sendScroll(h * scaleH * dir, v * scaleV * dir);
+    }
+  }
+
+  private handleMouseWheelPanStart(event: GestureEvent): void {
+    this.lastWheelPanX = event.offsetX;
+    this.lastWheelPanY = event.offsetY;
+  }
+
+  private handleMouseWheelPanUpdate(event: GestureEvent): void {
+    if (!this.isConnected) {
+      return;
+    }
+    // Skip if onAxisEvent already handled this wheel event
+    if (Date.now() - this.lastAxisEventTime < 40) {
+      this.lastWheelPanX = event.offsetX;
+      this.lastWheelPanY = event.offsetY;
+      return;
+    }
+    // Only handle mouse-wheel pan (not active mouse button dragging, not finger touch)
+    const axisV = event.axisVertical ?? 0;
+    const axisH = event.axisHorizontal ?? 0;
+    const isWheelSource = (axisV !== 0 || axisH !== 0) ||
+      (event.source === SourceType.Mouse && this.activeMouseButton === null && !this.touchMouseDragging);
+    if (!isWheelSource) {
+      this.lastWheelPanX = event.offsetX;
+      this.lastWheelPanY = event.offsetY;
+      return;
+    }
+    const dx = event.offsetX - this.lastWheelPanX;
+    const dy = event.offsetY - this.lastWheelPanY;
+    this.lastWheelPanX = event.offsetX;
+    this.lastWheelPanY = event.offsetY;
+    const scrollX = axisH !== 0 ? axisH * (Math.abs(axisH) <= 2 ? 32.0 : 4.0) : dx * 2.5;
+    const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.5;
+    if (scrollX !== 0 || scrollY !== 0) {
+      const dir = this.invertScroll ? 1 : -1;
+      hilog.info(0x0001, 'MouseInput', 'PanWheel src=%{public}d dx=%{public}s dy=%{public}s av=%{public}s',
+        event.source, dx.toFixed(1), dy.toFixed(1), axisV.toFixed(2));
+      this.client?.sendScroll(scrollX * dir, scrollY * dir);
     }
   }
 
@@ -1493,7 +1603,7 @@ struct Index {
         Stack({ alignContent: Alignment.TopStart }) {
           XComponent({
             id: 'h264ScreenSurface',
-            type: XComponentType.SURFACE,
+            type: XComponentType.TEXTURE,
             controller: this.h264XComponentController
           })
             .width('100%')
@@ -1515,7 +1625,7 @@ struct Index {
 
           XComponent({
             id: 'h264RoiSurface',
-            type: XComponentType.SURFACE,
+            type: XComponentType.TEXTURE,
             controller: this.h264RoiXComponentController
           })
             .width(this.getDrawWidth() * this.h264RoiW)
@@ -1525,7 +1635,6 @@ struct Index {
               y: this.getDrawHeight() * this.h264RoiY
             })
             .opacity(this.h264RoiVisible ? 1 : 0)
-            .visibility(this.h264RoiVisible ? Visibility.Visible : Visibility.Hidden)
             .zIndex(1)
             .hitTestBehavior(HitTestMode.None)
             .onLoad(() => {
@@ -1605,28 +1714,36 @@ struct Index {
     .onMouse((event: MouseEvent) => this.handleScreenMouse(event))
     .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
     .gesture(
-      PinchGesture({ fingers: 2 })
-        .onActionStart((event: GestureEvent) => {
-          this.clearRoiDebounce();
-          this.pinchStartScale = this.screenScale;
-          this.pinchStartOffsetX = this.screenOffsetX;
-          this.pinchStartOffsetY = this.screenOffsetY;
-          this.pinchStartCenterX = event.pinchCenterX;
-          this.pinchStartCenterY = event.pinchCenterY;
-        })
-        .onActionUpdate((event: GestureEvent) => {
-          const next = Math.min(Math.max(this.pinchStartScale * event.scale, 1.0), 6.0);
-          const ratio = next / Math.max(this.pinchStartScale, 0.1);
-          const cx = this.screenViewWidth / 2;
-          const cy = this.screenViewHeight / 2;
-          const nextOx = (event.pinchCenterX - cx) - ((this.pinchStartCenterX - cx) - this.pinchStartOffsetX) * ratio;
-          const nextOy = (event.pinchCenterY - cy) - ((this.pinchStartCenterY - cy) - this.pinchStartOffsetY) * ratio;
-          this.screenScale = next;
-          this.clampScreenOffset(nextOx, nextOy, next);
-        })
-        .onActionEnd(() => {
-          this.scheduleRoiUpdate(80);
-        })
+      GestureGroup(GestureMode.Parallel,
+        PinchGesture({ fingers: 2 })
+          .onActionStart((event: GestureEvent) => {
+            this.clearRoiDebounce();
+            this.isTwoFinger = true;
+            this.lastTouchX = -1;
+            this.lastTouchY = -1;
+            this.pinchStartScale = this.screenScale;
+            this.pinchStartOffsetX = this.screenOffsetX;
+            this.pinchStartOffsetY = this.screenOffsetY;
+            this.pinchStartCenterX = event.pinchCenterX;
+            this.pinchStartCenterY = event.pinchCenterY;
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            const next = Math.min(Math.max(this.pinchStartScale * event.scale, 1.0), 6.0);
+            const ratio = next / Math.max(this.pinchStartScale, 0.1);
+            const cx = this.screenViewWidth / 2;
+            const cy = this.screenViewHeight / 2;
+            const nextOx = (event.pinchCenterX - cx) - ((this.pinchStartCenterX - cx) - this.pinchStartOffsetX) * ratio;
+            const nextOy = (event.pinchCenterY - cy) - ((this.pinchStartCenterY - cy) - this.pinchStartOffsetY) * ratio;
+            this.screenScale = next;
+            this.clampScreenOffset(nextOx, nextOy, next);
+          })
+          .onActionEnd(() => {
+            this.scheduleRoiUpdate(80);
+          }),
+        PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
+          .onActionStart((event: GestureEvent) => this.handleMouseWheelPanStart(event))
+          .onActionUpdate((event: GestureEvent) => this.handleMouseWheelPanUpdate(event))
+      )
     )
   }
 
