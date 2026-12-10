@@ -82,14 +82,16 @@ export function mapKeyCodeToMac(keyCode: number, swapCtrlCmd: boolean): string |
 
     // Control & whitespace
     case KeyCode.KEYCODE_ENTER:
-    case KeyCode.KEYCODE_NUMPAD_ENTER:
       return 'enter';
+    case KeyCode.KEYCODE_NUMPAD_ENTER:
+      return 'numpad_enter';
     case KeyCode.KEYCODE_TAB: return 'tab';
     case KeyCode.KEYCODE_SPACE: return 'space';
     case KeyCode.KEYCODE_DEL: return 'backspace';
     case KeyCode.KEYCODE_FORWARD_DEL: return 'forwarddelete';
     case KeyCode.KEYCODE_ESCAPE: return 'escape';
     case KeyCode.KEYCODE_CAPS_LOCK: return 'capslock';
+    case KeyCode.KEYCODE_INSERT: return 'insert';
 
     // Navigation
     case KeyCode.KEYCODE_DPAD_LEFT: return 'left';
@@ -101,7 +103,7 @@ export function mapKeyCodeToMac(keyCode: number, swapCtrlCmd: boolean): string |
     case KeyCode.KEYCODE_PAGE_UP: return 'pageup';
     case KeyCode.KEYCODE_PAGE_DOWN: return 'pagedown';
 
-    // Function keys
+    // Function keys (including PC PrintScreen/ScrollLock/Pause -> Mac F13/F14/F15)
     case KeyCode.KEYCODE_F1: return 'f1';
     case KeyCode.KEYCODE_F2: return 'f2';
     case KeyCode.KEYCODE_F3: return 'f3';
@@ -114,6 +116,41 @@ export function mapKeyCodeToMac(keyCode: number, swapCtrlCmd: boolean): string |
     case KeyCode.KEYCODE_F10: return 'f10';
     case KeyCode.KEYCODE_F11: return 'f11';
     case KeyCode.KEYCODE_F12: return 'f12';
+    case KeyCode.KEYCODE_F13:
+    case KeyCode.KEYCODE_SYSRQ:
+    case KeyCode.KEYCODE_PRINT:
+      return 'f13';
+    case KeyCode.KEYCODE_F14:
+    case KeyCode.KEYCODE_SCROLL_LOCK:
+      return 'f14';
+    case KeyCode.KEYCODE_F15:
+    case KeyCode.KEYCODE_BREAK:
+      return 'f15';
+    case KeyCode.KEYCODE_F16: return 'f16';
+    case KeyCode.KEYCODE_F17: return 'f17';
+    case KeyCode.KEYCODE_F18: return 'f18';
+    case KeyCode.KEYCODE_F19: return 'f19';
+    case KeyCode.KEYCODE_F20: return 'f20';
+
+    // Numpad
+    case KeyCode.KEYCODE_NUM_LOCK: return 'numlock';
+    case KeyCode.KEYCODE_NUMPAD_0: return 'numpad0';
+    case KeyCode.KEYCODE_NUMPAD_1: return 'numpad1';
+    case KeyCode.KEYCODE_NUMPAD_2: return 'numpad2';
+    case KeyCode.KEYCODE_NUMPAD_3: return 'numpad3';
+    case KeyCode.KEYCODE_NUMPAD_4: return 'numpad4';
+    case KeyCode.KEYCODE_NUMPAD_5: return 'numpad5';
+    case KeyCode.KEYCODE_NUMPAD_6: return 'numpad6';
+    case KeyCode.KEYCODE_NUMPAD_7: return 'numpad7';
+    case KeyCode.KEYCODE_NUMPAD_8: return 'numpad8';
+    case KeyCode.KEYCODE_NUMPAD_9: return 'numpad9';
+    case KeyCode.KEYCODE_NUMPAD_DOT: return 'numpad_dot';
+    case KeyCode.KEYCODE_NUMPAD_ADD: return 'numpad_add';
+    case KeyCode.KEYCODE_NUMPAD_SUBTRACT: return 'numpad_subtract';
+    case KeyCode.KEYCODE_NUMPAD_MULTIPLY: return 'numpad_multiply';
+    case KeyCode.KEYCODE_NUMPAD_DIVIDE: return 'numpad_divide';
+    case KeyCode.KEYCODE_NUMPAD_EQUALS: return 'numpad_equals';
+    case KeyCode.KEYCODE_NUMPAD_COMMA: return ',';
 
     default:
       return null;

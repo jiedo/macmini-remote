@@ -471,6 +471,13 @@ final class InputController {
         "capslock": 57,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
         "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        "f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
+        "insert": 114,
+        "numlock": 71,
+        "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85, "numpad4": 86,
+        "numpad5": 87, "numpad6": 88, "numpad7": 89, "numpad8": 91, "numpad9": 92,
+        "numpad_dot": 65, "numpad_multiply": 67, "numpad_add": 69,
+        "numpad_divide": 75, "numpad_enter": 76, "numpad_subtract": 78, "numpad_equals": 81,
         "left": 123, "right": 124, "down": 125, "up": 126,
         "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "forwarddelete": 117
     ]
