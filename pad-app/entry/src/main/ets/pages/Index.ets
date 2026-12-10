@@ -1265,7 +1265,7 @@ struct Index {
       if (btn !== null) {
         this.activeMouseButton = btn;
         this.lastMouseMoveSent = Date.now();
-        hilog.info(0x0002, 'MouseInput', 'Press btn=%{public}s nx=%{public}f ny=%{public}f', btn, nx, ny);
+        hilog.info(0x0002, 'MouseInput', 'Press btn=%{public}s nx=%{public}s ny=%{public}s', btn, nx.toFixed(3), ny.toFixed(3));
         this.client?.sendMouseAbs(nx, ny);
         this.client?.sendMouseDown(btn);
       }
@@ -1273,7 +1273,7 @@ struct Index {
       const btn = this.mapMouseButton(event.button) ?? this.activeMouseButton;
       if (btn !== null) {
         this.activeMouseButton = null;
-        hilog.info(0x0002, 'MouseInput', 'Release btn=%{public}s nx=%{public}f ny=%{public}f', btn, nx, ny);
+        hilog.info(0x0002, 'MouseInput', 'Release btn=%{public}s nx=%{public}s ny=%{public}s', btn, nx.toFixed(3), ny.toFixed(3));
         this.client?.sendMouseAbs(nx, ny);
         this.client?.sendMouseUp(btn);
       }
@@ -1319,16 +1319,17 @@ struct Index {
   }
 
   private handleMouseWheel(event: AxisEvent): void {
+    const v = event.getVerticalAxisValue();
+    const h = event.getHorizontalAxisValue();
+    hilog.info(0x0002, 'MouseInput', 'Axis action=%{public}d v=%{public}s h=%{public}s step=%{public}s',
+      event.action, v.toFixed(2), h.toFixed(2), `${event.scrollStep ?? 0}`);
     if (!this.isConnected || event.action === AxisAction.END) {
       return;
     }
-    const v = event.getVerticalAxisValue();
-    const h = event.getHorizontalAxisValue();
     if (v !== 0 || h !== 0) {
       const dir = this.invertScroll ? 1 : -1;
       const scaleV = Math.abs(v) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(h) <= 2 ? 32.0 : 4.0;
-      hilog.info(0x0002, 'MouseInput', 'Axis action=%{public}d v=%{public}f h=%{public}f', event.action, v, h);
       this.client?.sendScroll(h * scaleH * dir, v * scaleV * dir);
     }
   }

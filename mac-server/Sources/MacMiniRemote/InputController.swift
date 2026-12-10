@@ -136,7 +136,7 @@ final class InputController {
             if isDragging {
                 ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-                ev.setIntegerValueField(.mouseEventClickState, value: 0)
+                ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             }
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
@@ -183,7 +183,7 @@ final class InputController {
             if isDragging {
                 ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-                ev.setIntegerValueField(.mouseEventClickState, value: 0)
+                ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             }
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
@@ -330,8 +330,6 @@ final class InputController {
             ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(pixelY))
             ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pixelX))
-            ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(pixelY))
-            ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(pixelX))
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
             }
