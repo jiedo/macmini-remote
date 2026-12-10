@@ -347,8 +347,8 @@ final class InputController {
         while offset < utf16.count {
             let end = min(offset + chunkSize, utf16.count)
             var slice = Array(utf16[offset..<end])
-            if let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            if let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
                 keyDown.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 keyUp.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 keyDown.post(tap: .cghidEventTap)
@@ -372,11 +372,26 @@ final class InputController {
         return flags
     }
 
+    private func intrinsicFlags(for loweredCode: String) -> CGEventFlags {
+        if Self.functionKeyNames.contains(loweredCode) {
+            return .maskSecondaryFn
+        }
+        if Self.arrowKeyNames.contains(loweredCode) {
+            return [.maskSecondaryFn, .maskNumericPad]
+        }
+        if Self.numpadKeyNames.contains(loweredCode) {
+            return .maskNumericPad
+        }
+        return []
+    }
+
     func pressKey(code: String, modifiers: [String]) {
-        guard let keyCode = Self.keyCodeMap[code.lowercased()] else { return }
-        let flags = modifierFlags(from: modifiers)
-        if let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-           let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+        let lowered = code.lowercased()
+        guard let keyCode = Self.keyCodeMap[lowered] else { return }
+        var flags = modifierFlags(from: modifiers)
+        flags.formUnion(intrinsicFlags(for: lowered))
+        if let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
+           let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
             keyDown.flags = flags
             keyUp.flags = flags
             keyDown.post(tap: .cghidEventTap)
@@ -394,7 +409,7 @@ final class InputController {
             } else {
                 activeModifiers.remove(modInfo.flag)
             }
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: modInfo.keyCode, keyDown: down) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: modInfo.keyCode, keyDown: down) {
                 ev.type = .flagsChanged
                 ev.flags = activeModifiers
                 ev.post(tap: .cghidEventTap)
@@ -407,12 +422,13 @@ final class InputController {
         if let modifiers {
             flags.formUnion(modifierFlags(from: modifiers))
         }
+        flags.formUnion(intrinsicFlags(for: lowered))
         if down {
             pressedKeys.insert(keyCode)
         } else {
             pressedKeys.remove(keyCode)
         }
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) {
+        if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) {
             ev.flags = flags
             ev.post(tap: .cghidEventTap)
         }
@@ -431,20 +447,38 @@ final class InputController {
         let keysToRelease = pressedKeys
         pressedKeys.removeAll()
         for keyCode in keysToRelease {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) {
                 ev.flags = []
                 ev.post(tap: .cghidEventTap)
             }
         }
         if !activeModifiers.isEmpty {
             activeModifiers = []
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: 55, keyDown: false) {
                 ev.type = .flagsChanged
                 ev.flags = []
                 ev.post(tap: .cghidEventTap)
             }
         }
     }
+
+    private static let functionKeyNames: Set<String> = [
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
+        "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20",
+        "home", "end", "pageup", "pagedown", "forwarddelete", "insert"
+    ]
+
+    private static let arrowKeyNames: Set<String> = [
+        "left", "right", "up", "down"
+    ]
+
+    private static let numpadKeyNames: Set<String> = [
+        "numlock",
+        "numpad0", "numpad1", "numpad2", "numpad3", "numpad4",
+        "numpad5", "numpad6", "numpad7", "numpad8", "numpad9",
+        "numpad_dot", "numpad_multiply", "numpad_add",
+        "numpad_divide", "numpad_enter", "numpad_subtract", "numpad_equals"
+    ]
 
     private static let modifierKeyMap: [String: (keyCode: CGKeyCode, flag: CGEventFlags)] = [
         "cmd": (55, .maskCommand),
