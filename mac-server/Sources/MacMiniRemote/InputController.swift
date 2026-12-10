@@ -9,6 +9,8 @@ struct DisplayInfo: Identifiable, Hashable {
     let name: String
     let frame: CGRect
 
+    var x: Int { Int(frame.origin.x) }
+    var y: Int { Int(frame.origin.y) }
     var width: Int { Int(frame.width) }
     var height: Int { Int(frame.height) }
 }
@@ -157,10 +159,10 @@ final class InputController {
 
     func moveMouseNormalized(nx: Double, ny: Double) {
         let prev = currentMouseLocation()
-        let bounds = activeDisplayBounds()
+        let bounds = Self.allDisplaysUnionBounds()
         let x = bounds.minX + min(max(nx, 0), 1) * max(bounds.width - 1, 1)
         let y = bounds.minY + min(max(ny, 0), 1) * max(bounds.height - 1, 1)
-        let next = CGPoint(x: x, y: y)
+        let next = clampedToAllDisplays(CGPoint(x: x, y: y))
         recordCursorLocation(next)
         let eventType: CGEventType
         let button: CGMouseButton

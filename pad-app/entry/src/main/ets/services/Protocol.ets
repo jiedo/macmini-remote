@@ -25,6 +25,8 @@ export const TAG_SCREEN_H264_ROI_FRAME: number = 0x08;
 export interface RemoteDisplayInfo {
   index: number;
   name: string;
+  x: number;
+  y: number;
   width: number;
   height: number;
 }
@@ -36,6 +38,10 @@ export interface ServerHelloMessage {
   protocolMajor?: number;
   screenWidth?: number;
   screenHeight?: number;
+  desktopX?: number;
+  desktopY?: number;
+  desktopWidth?: number;
+  desktopHeight?: number;
   activeDisplayIndex?: number;
   displays?: RemoteDisplayInfo[];
   blackholeFound?: boolean;
@@ -119,11 +125,13 @@ export interface StreamConfigMessage {
 
 export interface RequestKeyFrameMessage {
   type: string;
+  displayIndex?: number;
 }
 
 export interface SetRoiMessage {
   type: string;
   active: boolean;
+  displayIndex: number;
   x: number;
   y: number;
   w: number;

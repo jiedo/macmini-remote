@@ -44,8 +44,9 @@ export interface RemoteClientCallbacks {
   onHello: (info: ServerHelloMessage) => void;
   onVersionMismatch?: (message: string) => void;
   onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
-  onScreenH264Frame: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
+  onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
   onScreenH264RoiFrame: (
+    displayIndex: number,
     x: number,
     y: number,
     w: number,
@@ -292,16 +293,18 @@ export class RemoteClient {
       }
       const flags = bytes[1];
       const isKeyFrame = (flags & 0x01) !== 0;
+      const displayIndex = (flags >> 4) & 0x0F;
       const view = new DataView(buf, 2, 4);
       const width = view.getUint16(0, true);
       const height = view.getUint16(2, true);
-      this.callbacks.onScreenH264Frame(buf.slice(6), isKeyFrame, width, height);
+      this.callbacks.onScreenH264Frame(displayIndex, buf.slice(6), isKeyFrame, width, height);
     } else if (tag === TAG_SCREEN_H264_ROI_FRAME) {
       if (buf.byteLength <= 22) {
         return;
       }
       const flags = bytes[1];
       const isKeyFrame = (flags & 0x01) !== 0;
+      const displayIndex = (flags >> 4) & 0x0F;
       const view = new DataView(buf, 2, 20);
       const width = view.getUint16(0, true);
       const height = view.getUint16(2, true);
@@ -309,7 +312,7 @@ export class RemoteClient {
       const y = view.getFloat32(8, true);
       const w = view.getFloat32(12, true);
       const h = view.getFloat32(16, true);
-      this.callbacks.onScreenH264RoiFrame(x, y, w, h, buf.slice(22), isKeyFrame, width, height);
+      this.callbacks.onScreenH264RoiFrame(displayIndex, x, y, w, h, buf.slice(22), isKeyFrame, width, height);
     }
   }
 
@@ -414,8 +417,10 @@ export class RemoteClient {
     this.sendJson(msg);
   }
 
-  public sendRequestKeyFrame(): void {
-    const msg: RequestKeyFrameMessage = { type: 'request_keyframe' };
+  public sendRequestKeyFrame(displayIndex?: number): void {
+    const msg: RequestKeyFrameMessage = displayIndex !== undefined
+      ? { type: 'request_keyframe', displayIndex }
+      : { type: 'request_keyframe' };
     this.sendJson(msg);
   }
 
@@ -427,10 +432,11 @@ export class RemoteClient {
     this.sendJson(msg);
   }
 
-  public sendSetRoi(active: boolean, x: number, y: number, w: number, h: number): void {
+  public sendSetRoi(active: boolean, displayIndex: number, x: number, y: number, w: number, h: number): void {
     const msg: SetRoiMessage = {
       type: 'set_roi',
       active,
+      displayIndex,
       x,
       y,
       w,

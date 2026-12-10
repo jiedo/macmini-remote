@@ -23,8 +23,9 @@ final class RemoteServer {
     let audioRouter = AudioRouter()
     let streamer = ScreenAudioStreamer()
 
-    private var videoInFlight = false
-    private var waitingForH264KeyFrame = true
+    private var videoInFlightCount = 0
+    private let maxVideoInFlight = 4
+    private var waitingForH264KeyFrame: [Int: Bool] = [:]
     private let sendLock = NSLock()
 
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
@@ -46,11 +47,11 @@ final class RemoteServer {
     private var clientShowsCursor = true
 
     init() {
-        streamer.onH264Frame = { [weak self] h264Data, isKeyFrame, width, height in
-            self?.sendH264Frame(h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
+        streamer.onH264Frame = { [weak self] displayIndex, h264Data, isKeyFrame, width, height in
+            self?.sendH264Frame(displayIndex: displayIndex, h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
-        streamer.onH264RoiFrame = { [weak self] rect, h264Data, isKeyFrame, width, height in
-            self?.sendH264RoiFrame(rect: rect, annexBData: h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
+        streamer.onH264RoiFrame = { [weak self] displayIndex, rect, h264Data, isKeyFrame, width, height in
+            self?.sendH264RoiFrame(displayIndex: displayIndex, rect: rect, annexBData: h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
         streamer.onAudioADPCM = { [weak self] adpcmData in
             self?.sendBinary(tag: .downlinkAudioAdpcm, payload: adpcmData)
@@ -139,8 +140,8 @@ final class RemoteServer {
                     self.clientWantsDownlinkAudio = false
                     self.clientShowsCursor = true
                     self.sendLock.withLock {
-                        self.videoInFlight = false
-                        self.waitingForH264KeyFrame = true
+                        self.videoInFlightCount = 0
+                        self.waitingForH264KeyFrame.removeAll()
                     }
                     self.inputController.releaseAllInputs()
                     self.streamer.resetState()
@@ -257,7 +258,9 @@ final class RemoteServer {
             }
             if screen {
                 sendLock.withLock {
-                    waitingForH264KeyFrame = true
+                    for idx in 0..<ScreenAudioStreamer.maxDisplays {
+                        waitingForH264KeyFrame[idx] = true
+                    }
                 }
                 streamer.requestKeyFrame()
             }
@@ -274,22 +277,26 @@ final class RemoteServer {
             )
 
         case "request_keyframe":
+            let reqDisplayIndex = json["displayIndex"] as? Int
             sendLock.withLock {
-                waitingForH264KeyFrame = true
+                if let idx = reqDisplayIndex {
+                    waitingForH264KeyFrame[idx] = true
+                } else {
+                    for idx in 0..<ScreenAudioStreamer.maxDisplays {
+                        waitingForH264KeyFrame[idx] = true
+                    }
+                }
             }
-            streamer.requestKeyFrame()
-
-        case "select_display":
-            let index = json["index"] as? Int ?? 0
-            selectDisplay(index: index, notify: conn)
+            streamer.requestKeyFrame(displayIndex: reqDisplayIndex)
 
         case "set_roi":
             let active = json["active"] as? Bool ?? false
+            let displayIndex = json["displayIndex"] as? Int ?? 0
             let x = json["x"] as? Double ?? 0
             let y = json["y"] as? Double ?? 0
             let w = json["w"] as? Double ?? 1
             let h = json["h"] as? Double ?? 1
-            streamer.setRoi(active: active, x: x, y: y, width: w, height: h)
+            streamer.setRoi(active: active, displayIndex: displayIndex, x: x, y: y, width: w, height: h)
 
         case "client_hello":
             let clientVer = json["clientVersion"] as? String ?? "1.0.0"
@@ -351,32 +358,21 @@ final class RemoteServer {
         }
     }
 
-    func selectDisplay(index: Int, notify conn: NWConnection? = nil) {
-        let displays = InputController.listDisplays()
-        guard !displays.isEmpty else { return }
-        let safeIdx = min(max(index, 0), displays.count - 1)
-        activeDisplayIndex = safeIdx
-        let target = displays[safeIdx]
-        inputController.setActiveDisplay(id: target.id)
-        streamer.selectDisplay(id: target.id)
-        if let targetConn = conn ?? activeConnection, isClientConnected {
-            sendHello(to: targetConn)
-        }
-    }
-
     private func sendHello(to conn: NWConnection) {
-        let displays = InputController.listDisplays()
+        let displays = Array(InputController.listDisplays().prefix(ScreenAudioStreamer.maxDisplays))
         let safeIdx = min(max(activeDisplayIndex, 0), max(displays.count - 1, 0))
         activeDisplayIndex = safeIdx
         let activeDisplay = displays.indices.contains(safeIdx) ? displays[safeIdx] : nil
         if let activeDisplay {
             inputController.setActiveDisplay(id: activeDisplay.id)
-            streamer.selectDisplay(id: activeDisplay.id)
         }
+        let union = InputController.allDisplaysUnionBounds()
         let displayList: [[String: Any]] = displays.map { d in
             [
                 "index": d.index,
                 "name": d.name,
+                "x": d.x,
+                "y": d.y,
                 "width": d.width,
                 "height": d.height
             ]
@@ -386,8 +382,12 @@ final class RemoteServer {
             "host": Host.current().localizedName ?? "Mac mini",
             "serverVersion": Self.appVersion,
             "protocolMajor": Self.protocolMajor,
-            "screenWidth": activeDisplay?.width ?? 1920,
-            "screenHeight": activeDisplay?.height ?? 1080,
+            "screenWidth": Int(union.width),
+            "screenHeight": Int(union.height),
+            "desktopX": Int(union.origin.x),
+            "desktopY": Int(union.origin.y),
+            "desktopWidth": Int(union.width),
+            "desktopHeight": Int(union.height),
             "activeDisplayIndex": safeIdx,
             "displays": displayList,
             "blackholeFound": audioRouter.activeDevice != nil,
@@ -405,29 +405,31 @@ final class RemoteServer {
         conn.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
     }
 
-    private func sendH264Frame(_ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
+    private func sendH264Frame(displayIndex: Int, _ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
         guard let conn = activeConnection, isClientConnected else { return }
         sendLock.lock()
-        if waitingForH264KeyFrame && !isKeyFrame {
+        let waiting = waitingForH264KeyFrame[displayIndex] ?? true
+        if waiting && !isKeyFrame {
             sendLock.unlock()
             return
         }
-        if videoInFlight {
+        if videoInFlightCount >= maxVideoInFlight {
             // Backpressure: drop this frame and force an IDR keyframe on recovery so decoder stays artifact-free
-            waitingForH264KeyFrame = true
+            waitingForH264KeyFrame[displayIndex] = true
             sendLock.unlock()
-            streamer.requestKeyFrame()
+            streamer.requestKeyFrame(displayIndex: displayIndex)
             return
         }
-        videoInFlight = true
+        videoInFlightCount += 1
         if isKeyFrame {
-            waitingForH264KeyFrame = false
+            waitingForH264KeyFrame[displayIndex] = false
         }
         sendLock.unlock()
 
         var packet = Data(capacity: annexBData.count + 6)
         packet.append(BinaryPacketTag.screenH264Frame.rawValue)
-        packet.append(isKeyFrame ? 0x01 : 0x00)
+        let flags = UInt8(((displayIndex & 0x0F) << 4) | (isKeyFrame ? 0x01 : 0x00))
+        packet.append(flags)
         var wLE = UInt16(clamping: width).littleEndian
         var hLE = UInt16(clamping: height).littleEndian
         withUnsafeBytes(of: &wLE) { packet.append(contentsOf: $0) }
@@ -439,33 +441,35 @@ final class RemoteServer {
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             self.sendLock.lock()
-            self.videoInFlight = false
+            self.videoInFlightCount = max(0, self.videoInFlightCount - 1)
             self.sendLock.unlock()
         })
     }
 
-    private func sendH264RoiFrame(rect: CGRect, annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
+    private func sendH264RoiFrame(displayIndex: Int, rect: CGRect, annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
         guard let conn = activeConnection, isClientConnected else { return }
         sendLock.lock()
-        if waitingForH264KeyFrame && !isKeyFrame {
+        let waiting = waitingForH264KeyFrame[displayIndex] ?? true
+        if waiting && !isKeyFrame {
             sendLock.unlock()
             return
         }
-        if videoInFlight {
-            waitingForH264KeyFrame = true
+        if videoInFlightCount >= maxVideoInFlight {
+            waitingForH264KeyFrame[displayIndex] = true
             sendLock.unlock()
-            streamer.requestKeyFrame()
+            streamer.requestKeyFrame(displayIndex: displayIndex)
             return
         }
-        videoInFlight = true
+        videoInFlightCount += 1
         if isKeyFrame {
-            waitingForH264KeyFrame = false
+            waitingForH264KeyFrame[displayIndex] = false
         }
         sendLock.unlock()
 
         var packet = Data(capacity: annexBData.count + 22)
         packet.append(BinaryPacketTag.screenH264RoiFrame.rawValue)
-        packet.append(isKeyFrame ? 0x01 : 0x00)
+        let flags = UInt8(((displayIndex & 0x0F) << 4) | (isKeyFrame ? 0x01 : 0x00))
+        packet.append(flags)
         var wLE = UInt16(clamping: width).littleEndian
         var hLE = UInt16(clamping: height).littleEndian
         var fx = Float(rect.origin.x).bitPattern.littleEndian
@@ -485,7 +489,7 @@ final class RemoteServer {
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             self.sendLock.lock()
-            self.videoInFlight = false
+            self.videoInFlightCount = max(0, self.videoInFlightCount - 1)
             self.sendLock.unlock()
         })
     }

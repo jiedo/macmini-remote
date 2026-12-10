@@ -4,53 +4,46 @@ import CoreMedia
 import CoreGraphics
 import AVFoundation
 
-/// Captures macOS display video (hardware H.264 full-screen & ROI) and system audio (16kHz mono IMA-ADPCM)
-/// using ScreenCaptureKit, excluding this app's own audio to prevent feedback loops with BlackHole 2ch.
-final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
+/// Per-display ScreenCaptureKit + hardware H.264 encoder session.
+/// Only display 0 captures system audio so multi-display streaming never duplicates audio.
+private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate {
+    let displayIndex: Int
     private var stream: SCStream?
-    private let videoQueue = DispatchQueue(label: "com.macminiremote.video", qos: .userInteractive)
-    private let audioQueue = DispatchQueue(label: "com.macminiremote.audio", qos: .userInteractive)
-
-    var onH264Frame: ((_ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
-    var onH264RoiFrame: ((_ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
-    var onAudioADPCM: ((Data) -> Void)?
-    var onError: ((String) -> Void)?
-
+    private let videoQueue: DispatchQueue
+    private let audioQueue: DispatchQueue
     private let h264Encoder = H264HardwareEncoder()
     private let stateLock = NSLock()
+
+    private var appliedDisplayID: CGDirectDisplayID = 0
     private var appliedWidth: Int = 1280
     private var appliedHeight: Int = 720
     private var appliedFPS: Int = 15
-    private var adpcmStepIndex = 0
-    private var downlinkVadHangoverSamples = 0
-    private let downlinkVadPeakThreshold = 32
-    private let downlinkVadHangoverDurationSamples = 4_800 // 300ms @ 16kHz
-    private var streamQuality: CGFloat = 0.50
     private var appliedQuality: CGFloat = 0.50
+    private var appliedRoiActive = false
+    private var appliedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var sendVideo = false
     private var sendAudio = false
     private var isRunning = false
     private var isReconfiguring = false
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 1.0 / 15.0
-    private var currentDisplayID: CGDirectDisplayID = CGMainDisplayID()
-    private var appliedDisplayID: CGDirectDisplayID = 0
-    private var lastFPS: Int = 15
-    private var lastWidth: Int = 1280
-    private var showsCursor: Bool = true
-    private var roiActive = false
-    private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    private var appliedRoiActive = false
-    private var appliedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    private var reconfigureTask: Task<Void, Never>?
 
-    override init() {
+    var onH264Frame: ((_ displayIndex: Int, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
+    var onH264RoiFrame: ((_ displayIndex: Int, _ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
+    var onAudioSample: ((CMSampleBuffer) -> Void)?
+    var onError: ((String) -> Void)?
+
+    init(displayIndex: Int, audioQueue: DispatchQueue) {
+        self.displayIndex = displayIndex
+        self.videoQueue = DispatchQueue(label: "com.macminiremote.video.\(displayIndex)", qos: .userInteractive)
+        self.audioQueue = audioQueue
         super.init()
         h264Encoder.onEncodedFrame = { [weak self] frame in
+            guard let self else { return }
             if frame.isRoi {
-                self?.onH264RoiFrame?(frame.roiRect, frame.data, frame.isKeyFrame, frame.width, frame.height)
+                self.onH264RoiFrame?(self.displayIndex, frame.roiRect, frame.data, frame.isKeyFrame, frame.width, frame.height)
             } else {
-                self?.onH264Frame?(frame.data, frame.isKeyFrame, frame.width, frame.height)
+                self.onH264Frame?(self.displayIndex, frame.data, frame.isKeyFrame, frame.width, frame.height)
             }
         }
     }
@@ -59,111 +52,17 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         h264Encoder.requestKeyFrame()
     }
 
-    static func hasScreenRecordingPermission() -> Bool {
-        CGPreflightScreenCaptureAccess()
-    }
-
-    static func requestScreenRecordingPermission() {
-        _ = CGRequestScreenCaptureAccess()
-    }
-
-    func selectDisplay(id: CGDirectDisplayID) {
-        guard id != currentDisplayID else { return }
-        currentDisplayID = id
-        roiActive = false
-        normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        if sendVideo || sendAudio {
-            scheduleReconfigure()
-        }
-    }
-
-    func setRoi(active: Bool, x: Double, y: Double, width: Double, height: Double) {
-        if !active {
-            let wasActive = roiActive
-            roiActive = false
-            normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-            if wasActive && (sendVideo || sendAudio) {
-                scheduleReconfigure()
-            }
-            return
-        }
-        let rx = min(max(x, 0.0), 0.95)
-        let ry = min(max(y, 0.0), 0.95)
-        let rw = min(max(width, 0.05), 1.0 - rx)
-        let rh = min(max(height, 0.05), 1.0 - ry)
-        if rw >= 0.96 && rh >= 0.96 {
-            setRoi(active: false, x: 0, y: 0, width: 1, height: 1)
-            return
-        }
-        roiActive = true
-        normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
-        if sendVideo || sendAudio {
-            scheduleReconfigure()
-        }
-    }
-
-    func resetState() {
-        roiActive = false
-        normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        showsCursor = true
+    func resetEncoderState() {
         h264Encoder.invalidate()
-        audioQueue.async { [weak self] in
-            self?.adpcmStepIndex = 0
-            self?.downlinkVadHangoverSamples = 0
-        }
-        stateLock.lock()
-        appliedRoiActive = false
-        appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        stateLock.unlock()
-    }
-
-    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil) {
-        sendVideo = screen
-        sendAudio = downlinkAudio
-        streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
-        let clampedFPS = min(max(fps, 1), 30)
-        let clampedWidth = min(max(width, 320), 1920)
-        lastFPS = clampedFPS
-        lastWidth = clampedWidth
-        if let showsCursor {
-            self.showsCursor = showsCursor
-        }
-        minInterval = 1.0 / Double(clampedFPS)
-
-        if !screen && !downlinkAudio {
-            reconfigureTask?.cancel()
-            reconfigureTask = nil
-            Task { await stop() }
-            return
-        }
-
-        scheduleReconfigure()
-    }
-
-    private func scheduleReconfigure() {
-        reconfigureTask?.cancel()
-        let captureAudio = sendAudio
-        let fps = lastFPS
-        let targetWidth = lastWidth
-        let wantRoi = roiActive
-        let roiRect = normalizedRoiRect
-        let baseQuality = streamQuality
-        let captureCursor = showsCursor
-        reconfigureTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            await self.startOrReconfigure(
-                captureAudio: captureAudio,
-                fps: fps,
-                targetWidth: targetWidth,
-                wantRoi: wantRoi,
-                roiRect: roiRect,
-                baseQuality: baseQuality,
-                captureCursor: captureCursor
-            )
+        stateLock.withLock {
+            appliedRoiActive = false
+            appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         }
     }
 
-    private func startOrReconfigure(
+    func configure(
+        display: SCDisplay,
+        captureVideo: Bool,
         captureAudio: Bool,
         fps: Int,
         targetWidth: Int,
@@ -171,140 +70,133 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         roiRect: CGRect,
         baseQuality: CGFloat,
         captureCursor: Bool
-    ) async {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            if Task.isCancelled { return }
-            guard let display = content.displays.first(where: { $0.displayID == currentDisplayID }) ?? content.displays.first else {
-                onError?("未找到可用显示器")
-                return
-            }
-
-            let displayW = Double(max(display.width, 1))
-            let displayH = Double(max(display.height, 1))
-            let displayMode = CGDisplayCopyDisplayMode(display.displayID)
-            let nativePixelW = Double(displayMode?.pixelWidth ?? display.width)
-            let nativePixelH = Double(displayMode?.pixelHeight ?? display.height)
-            let backingScaleX = max(1.0, nativePixelW / displayW)
-            let backingScaleY = max(1.0, nativePixelH / displayH)
-
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let config = SCStreamConfiguration()
-            let scaledW: Int
-            let scaledH: Int
-            let nextAppliedRoiActive: Bool
-            let nextAppliedRoiRect: CGRect
-
-            if wantRoi {
-                let rawX = floor(displayW * roiRect.origin.x)
-                let rawY = floor(displayH * roiRect.origin.y)
-                let srcX = min(max(rawX, 0.0), max(0.0, displayW - 64.0))
-                let srcY = min(max(rawY, 0.0), max(0.0, displayH - 64.0))
-                let srcW = min(max(ceil(displayW * roiRect.width), 64.0), displayW - srcX)
-                let srcH = min(max(ceil(displayH * roiRect.height), 64.0), displayH - srcY)
-                config.sourceRect = CGRect(x: srcX, y: srcY, width: srcW, height: srcH)
-
-                let roiNativeW = srcW * backingScaleX
-                let roiNativeH = srcH * backingScaleY
-                // Orientation-agnostic ROI pixel cap: match full-screen's display aspect so portrait 4K
-                // monitors aren't crushed by a landscape-only height cap (always keep 1:1 Retina pixels up to 2560px).
-                let maxDim = Double(min(2560, max(targetWidth, 1920)))
-                let scaleFactor = min(maxDim / max(roiNativeW, 1.0), maxDim / max(roiNativeH, 1.0), 1.0)
-                scaledW = max(64, (Int(round(roiNativeW * scaleFactor)) / 2) * 2)
-                scaledH = max(64, (Int(round(roiNativeH * scaleFactor)) / 2) * 2)
-
-                nextAppliedRoiActive = true
-                nextAppliedRoiRect = CGRect(
-                    x: srcX / displayW,
-                    y: srcY / displayH,
-                    width: srcW / displayW,
-                    height: srcH / displayH
-                )
-            } else {
-                config.sourceRect = .zero
-                let aspect = displayH / displayW
-                scaledW = (targetWidth / 2) * 2
-                scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
-                nextAppliedRoiActive = false
-                nextAppliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-            }
-
-            config.width = scaledW
-            config.height = scaledH
-            config.scalesToFit = true
-            if #available(macOS 14.0, *) {
-                config.captureResolution = .best
-            }
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-            config.queueDepth = 3
-            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            config.showsCursor = captureCursor
-            config.capturesAudio = captureAudio
-            config.excludesCurrentProcessAudio = true
-            config.sampleRate = 48_000
-            config.channelCount = 2
-
-            if Task.isCancelled { return }
-
-            if let existing = stream, isRunning {
-                stateLock.withLock {
-                    isReconfiguring = true
-                }
-                do {
-                    if display.displayID != appliedDisplayID {
-                        try await existing.updateContentFilter(filter)
-                        appliedDisplayID = display.displayID
-                    }
-                    try await existing.updateConfiguration(config)
-                    h264Encoder.requestKeyFrame()
-                    stateLock.withLock {
-                        appliedRoiActive = nextAppliedRoiActive
-                        appliedRoiRect = nextAppliedRoiRect
-                        appliedQuality = baseQuality
-                        appliedWidth = scaledW
-                        appliedHeight = scaledH
-                        appliedFPS = fps
-                        lastFrameTime = 0
-                        isReconfiguring = false
-                    }
-                } catch {
-                    stateLock.withLock {
-                        isReconfiguring = false
-                    }
-                    throw error
-                }
-                return
-            }
-
-            h264Encoder.requestKeyFrame()
-            stateLock.withLock {
-                appliedRoiActive = nextAppliedRoiActive
-                appliedRoiRect = nextAppliedRoiRect
-                appliedQuality = baseQuality
-                appliedWidth = scaledW
-                appliedHeight = scaledH
-                appliedFPS = fps
-                lastFrameTime = 0
-                isReconfiguring = false
-            }
-
-            let newStream = SCStream(filter: filter, configuration: config, delegate: self)
-            try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-            try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-            try await newStream.startCapture()
-            stream = newStream
-            appliedDisplayID = display.displayID
-            isRunning = true
-        } catch {
-            if !Task.isCancelled {
-                onError?("屏幕/音频采集启动失败: \(error.localizedDescription)")
-            }
+    ) async throws {
+        stateLock.withLock {
+            sendVideo = captureVideo
+            sendAudio = captureAudio
+            minInterval = 1.0 / Double(max(fps, 1))
         }
+
+        let displayW = Double(max(display.width, 1))
+        let displayH = Double(max(display.height, 1))
+        let displayMode = CGDisplayCopyDisplayMode(display.displayID)
+        let nativePixelW = Double(displayMode?.pixelWidth ?? display.width)
+        let nativePixelH = Double(displayMode?.pixelHeight ?? display.height)
+        let backingScaleX = max(1.0, nativePixelW / displayW)
+        let backingScaleY = max(1.0, nativePixelH / displayH)
+
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        let scaledW: Int
+        let scaledH: Int
+        let nextAppliedRoiActive: Bool
+        let nextAppliedRoiRect: CGRect
+
+        if wantRoi {
+            let rawX = floor(displayW * roiRect.origin.x)
+            let rawY = floor(displayH * roiRect.origin.y)
+            let srcX = min(max(rawX, 0.0), max(0.0, displayW - 64.0))
+            let srcY = min(max(rawY, 0.0), max(0.0, displayH - 64.0))
+            let srcW = min(max(ceil(displayW * roiRect.width), 64.0), displayW - srcX)
+            let srcH = min(max(ceil(displayH * roiRect.height), 64.0), displayH - srcY)
+            config.sourceRect = CGRect(x: srcX, y: srcY, width: srcW, height: srcH)
+
+            let roiNativeW = srcW * backingScaleX
+            let roiNativeH = srcH * backingScaleY
+            // Orientation-agnostic ROI pixel cap: match full-screen's display aspect so portrait 4K
+            // monitors aren't crushed by a landscape-only height cap (always keep 1:1 Retina pixels up to 2560px).
+            let maxDim = Double(min(2560, max(targetWidth, 1920)))
+            let scaleFactor = min(maxDim / max(roiNativeW, 1.0), maxDim / max(roiNativeH, 1.0), 1.0)
+            scaledW = max(64, (Int(round(roiNativeW * scaleFactor)) / 2) * 2)
+            scaledH = max(64, (Int(round(roiNativeH * scaleFactor)) / 2) * 2)
+
+            nextAppliedRoiActive = true
+            nextAppliedRoiRect = CGRect(
+                x: srcX / displayW,
+                y: srcY / displayH,
+                width: srcW / displayW,
+                height: srcH / displayH
+            )
+        } else {
+            config.sourceRect = .zero
+            let aspect = displayH / displayW
+            scaledW = (targetWidth / 2) * 2
+            scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
+            nextAppliedRoiActive = false
+            nextAppliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+
+        config.width = scaledW
+        config.height = scaledH
+        config.scalesToFit = true
+        if #available(macOS 14.0, *) {
+            config.captureResolution = .best
+        }
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.queueDepth = 3
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.showsCursor = captureCursor
+        config.capturesAudio = captureAudio
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+
+        if Task.isCancelled { return }
+
+        if let existing = stream, isRunning {
+            stateLock.withLock {
+                isReconfiguring = true
+            }
+            do {
+                if display.displayID != appliedDisplayID {
+                    try await existing.updateContentFilter(filter)
+                    appliedDisplayID = display.displayID
+                }
+                try await existing.updateConfiguration(config)
+                h264Encoder.requestKeyFrame()
+                stateLock.withLock {
+                    appliedRoiActive = nextAppliedRoiActive
+                    appliedRoiRect = nextAppliedRoiRect
+                    appliedQuality = baseQuality
+                    appliedWidth = scaledW
+                    appliedHeight = scaledH
+                    appliedFPS = fps
+                    lastFrameTime = 0
+                    isReconfiguring = false
+                }
+            } catch {
+                stateLock.withLock {
+                    isReconfiguring = false
+                }
+                throw error
+            }
+            return
+        }
+
+        h264Encoder.requestKeyFrame()
+        stateLock.withLock {
+            appliedRoiActive = nextAppliedRoiActive
+            appliedRoiRect = nextAppliedRoiRect
+            appliedQuality = baseQuality
+            appliedWidth = scaledW
+            appliedHeight = scaledH
+            appliedFPS = fps
+            lastFrameTime = 0
+            isReconfiguring = false
+        }
+
+        let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        if captureAudio {
+            try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
+        try await newStream.startCapture()
+        stream = newStream
+        appliedDisplayID = display.displayID
+        isRunning = true
     }
 
     func stop() async {
-        reconfigureTask?.cancel()
-        reconfigureTask = nil
         h264Encoder.invalidate()
         guard let existing = stream else { return }
         stream = nil
@@ -326,7 +218,6 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard sampleBuffer.isValid else { return }
         switch type {
         case .screen:
-            guard sendVideo else { return }
             // Skip ScreenCaptureKit idle/blank/suspended frames (VFR = 0 bytes/s when screen is static)
             if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                let statusRaw = attachments.first?[.status] as? Int,
@@ -335,7 +226,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             stateLock.lock()
-            if isReconfiguring {
+            if !sendVideo || isReconfiguring {
                 stateLock.unlock()
                 return
             }
@@ -352,46 +243,263 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             let targetH = appliedHeight
             let targetFPS = appliedFPS
             stateLock.unlock()
-            handleVideoSample(
-                sampleBuffer,
-                isRoi: isRoi,
-                roiRect: roiRect,
+
+            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let bufW = CVPixelBufferGetWidth(imageBuffer)
+            let bufH = CVPixelBufferGetHeight(imageBuffer)
+            h264Encoder.encode(
+                pixelBuffer: imageBuffer,
+                presentationTimeStamp: pts,
+                width: bufW > 0 ? bufW : targetW,
+                height: bufH > 0 ? bufH : targetH,
+                fps: targetFPS,
                 quality: quality,
-                width: targetW,
-                height: targetH,
-                fps: targetFPS
+                isRoi: isRoi,
+                roiRect: roiRect
             )
         case .audio:
-            guard sendAudio else { return }
-            handleAudioSample(sampleBuffer)
+            let shouldSendAudio = stateLock.withLock { sendAudio }
+            guard shouldSendAudio else { return }
+            onAudioSample?(sampleBuffer)
         default:
             break
         }
     }
 
-    private func handleVideoSample(
-        _ sampleBuffer: CMSampleBuffer,
-        isRoi: Bool,
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        isRunning = false
+        onError?("屏幕 \(displayIndex + 1) 采集已停止: \(error.localizedDescription)")
+    }
+}
+
+/// Captures all macOS displays simultaneously (hardware H.264 full-screen + targeted ROI)
+/// and system audio (16kHz mono IMA-ADPCM) using ScreenCaptureKit, excluding this app's own audio
+/// to prevent feedback loops with BlackHole 2ch.
+final class ScreenAudioStreamer {
+    static let maxDisplays = 4
+
+    private let audioQueue = DispatchQueue(label: "com.macminiremote.audio", qos: .userInteractive)
+    private var sessions: [Int: DisplayCaptureSession] = [:]
+
+    var onH264Frame: ((_ displayIndex: Int, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
+    var onH264RoiFrame: ((_ displayIndex: Int, _ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
+    var onAudioADPCM: ((Data) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private var adpcmStepIndex = 0
+    private var downlinkVadHangoverSamples = 0
+    private let downlinkVadPeakThreshold = 32
+    private let downlinkVadHangoverDurationSamples = 4_800 // 300ms @ 16kHz
+
+    private var streamQuality: CGFloat = 0.50
+    private var sendVideo = false
+    private var sendAudio = false
+    private var lastFPS: Int = 15
+    private var lastWidth: Int = 1280
+    private var showsCursor: Bool = true
+    private var roiActive = false
+    private var roiDisplayIndex: Int = 0
+    private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var reconfigureTask: Task<Void, Never>?
+
+    func requestKeyFrame(displayIndex: Int? = nil) {
+        if let idx = displayIndex {
+            sessions[idx]?.requestKeyFrame()
+        } else {
+            for session in sessions.values {
+                session.requestKeyFrame()
+            }
+        }
+    }
+
+    static func hasScreenRecordingPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    static func requestScreenRecordingPermission() {
+        _ = CGRequestScreenCaptureAccess()
+    }
+
+    func setRoi(active: Bool, displayIndex: Int, x: Double, y: Double, width: Double, height: Double) {
+        if !active {
+            let wasActive = roiActive
+            roiActive = false
+            normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            if wasActive && (sendVideo || sendAudio) {
+                scheduleReconfigure()
+            }
+            return
+        }
+        let rx = min(max(x, 0.0), 0.95)
+        let ry = min(max(y, 0.0), 0.95)
+        let rw = min(max(width, 0.05), 1.0 - rx)
+        let rh = min(max(height, 0.05), 1.0 - ry)
+        if rw >= 0.96 && rh >= 0.96 {
+            setRoi(active: false, displayIndex: displayIndex, x: 0, y: 0, width: 1, height: 1)
+            return
+        }
+        roiActive = true
+        roiDisplayIndex = max(0, displayIndex)
+        normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+        if sendVideo || sendAudio {
+            scheduleReconfigure()
+        }
+    }
+
+    func resetState() {
+        roiActive = false
+        roiDisplayIndex = 0
+        normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        showsCursor = true
+        for session in sessions.values {
+            session.resetEncoderState()
+        }
+        audioQueue.async { [weak self] in
+            self?.adpcmStepIndex = 0
+            self?.downlinkVadHangoverSamples = 0
+        }
+    }
+
+    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil) {
+        sendVideo = screen
+        sendAudio = downlinkAudio
+        streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
+        lastFPS = min(max(fps, 1), 30)
+        lastWidth = min(max(width, 320), 1920)
+        if let showsCursor {
+            self.showsCursor = showsCursor
+        }
+
+        if !screen && !downlinkAudio {
+            reconfigureTask?.cancel()
+            reconfigureTask = nil
+            Task { await stop() }
+            return
+        }
+
+        scheduleReconfigure()
+    }
+
+    private func scheduleReconfigure() {
+        reconfigureTask?.cancel()
+        let captureVideo = sendVideo
+        let captureAudio = sendAudio
+        let fps = lastFPS
+        let targetWidth = lastWidth
+        let wantRoi = roiActive
+        let targetRoiDisplay = roiDisplayIndex
+        let roiRect = normalizedRoiRect
+        let baseQuality = streamQuality
+        let captureCursor = showsCursor
+        reconfigureTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.startOrReconfigure(
+                captureVideo: captureVideo,
+                captureAudio: captureAudio,
+                fps: fps,
+                targetWidth: targetWidth,
+                wantRoi: wantRoi,
+                roiDisplayIndex: targetRoiDisplay,
+                roiRect: roiRect,
+                baseQuality: baseQuality,
+                captureCursor: captureCursor
+            )
+        }
+    }
+
+    private func startOrReconfigure(
+        captureVideo: Bool,
+        captureAudio: Bool,
+        fps: Int,
+        targetWidth: Int,
+        wantRoi: Bool,
+        roiDisplayIndex: Int,
         roiRect: CGRect,
-        quality: CGFloat,
-        width: Int,
-        height: Int,
-        fps: Int
-    ) {
-        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let bufW = CVPixelBufferGetWidth(imageBuffer)
-        let bufH = CVPixelBufferGetHeight(imageBuffer)
-        h264Encoder.encode(
-            pixelBuffer: imageBuffer,
-            presentationTimeStamp: pts,
-            width: bufW > 0 ? bufW : width,
-            height: bufH > 0 ? bufH : height,
-            fps: fps,
-            quality: quality,
-            isRoi: isRoi,
-            roiRect: roiRect
-        )
+        baseQuality: CGFloat,
+        captureCursor: Bool
+    ) async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if Task.isCancelled { return }
+
+            let orderedDisplays = Array(InputController.listDisplays().prefix(Self.maxDisplays))
+            var matchedDisplays: [(index: Int, scDisplay: SCDisplay)] = []
+            for info in orderedDisplays {
+                if let scDisp = content.displays.first(where: { $0.displayID == info.id }) {
+                    matchedDisplays.append((info.index, scDisp))
+                }
+            }
+            if matchedDisplays.isEmpty, let first = content.displays.first {
+                matchedDisplays.append((0, first))
+            }
+            guard !matchedDisplays.isEmpty else {
+                onError?("未找到可用显示器")
+                return
+            }
+
+            // If only audio is requested (no video), keep just display 0 running for system audio
+            let activeTargets = captureVideo ? matchedDisplays : [matchedDisplays[0]]
+            let activeIndices = Set(activeTargets.map { $0.index })
+
+            // Stop any stale display sessions
+            for (idx, session) in sessions where !activeIndices.contains(idx) {
+                await session.stop()
+                sessions.removeValue(forKey: idx)
+            }
+
+            for target in activeTargets {
+                if Task.isCancelled { return }
+                let session: DisplayCaptureSession
+                if let existing = sessions[target.index] {
+                    session = existing
+                } else {
+                    let created = DisplayCaptureSession(displayIndex: target.index, audioQueue: audioQueue)
+                    created.onH264Frame = { [weak self] idx, data, isKey, w, h in
+                        self?.onH264Frame?(idx, data, isKey, w, h)
+                    }
+                    created.onH264RoiFrame = { [weak self] idx, rect, data, isKey, w, h in
+                        self?.onH264RoiFrame?(idx, rect, data, isKey, w, h)
+                    }
+                    created.onAudioSample = { [weak self] sampleBuffer in
+                        self?.handleAudioSample(sampleBuffer)
+                    }
+                    created.onError = { [weak self] msg in
+                        self?.onError?(msg)
+                    }
+                    sessions[target.index] = created
+                    session = created
+                }
+
+                let isPrimaryAudioHost = (target.index == activeTargets[0].index)
+                let sessionWantRoi = captureVideo && wantRoi && (target.index == roiDisplayIndex)
+                try await session.configure(
+                    display: target.scDisplay,
+                    captureVideo: captureVideo,
+                    captureAudio: isPrimaryAudioHost && captureAudio,
+                    fps: fps,
+                    targetWidth: targetWidth,
+                    wantRoi: sessionWantRoi,
+                    roiRect: sessionWantRoi ? roiRect : CGRect(x: 0, y: 0, width: 1, height: 1),
+                    baseQuality: baseQuality,
+                    captureCursor: captureCursor
+                )
+            }
+        } catch {
+            if !Task.isCancelled {
+                onError?("屏幕/音频采集启动失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func stop() async {
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
+        let existing = sessions
+        sessions.removeAll()
+        for session in existing.values {
+            await session.stop()
+        }
     }
 
     private func handleAudioSample(_ sampleBuffer: CMSampleBuffer) {
@@ -507,10 +615,5 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         if !adpcmData.isEmpty {
             onAudioADPCM?(adpcmData)
         }
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        isRunning = false
-        onError?("采集已停止: \(error.localizedDescription)")
     }
 }

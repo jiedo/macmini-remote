@@ -28,11 +28,16 @@ interface QuickHostItem {
 }
 
 interface RoiRect {
+  displayIndex: number;
   x: number;
   y: number;
   w: number;
   h: number;
 }
+
+const MAX_DISPLAY_SLOTS: number = 4;
+const ROI_SLOT_A: number = 4;
+const ROI_SLOT_B: number = 5;
 
 interface StreamQualityPreset {
   id: string;
@@ -101,30 +106,33 @@ struct Index {
   @State pttPressed: boolean = false;
   @State downlinkAudioOn: boolean = false;
 
-  // Screen mirroring states (triple-surface H.264: full-screen base + ping-pong double-buffered ROI)
+  // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
   @State roiActive: boolean = false;
   @State h264HasFrame: boolean = false;
-  // 0 = none visible (show base), 1 = ROI buffer A visible, 2 = ROI buffer B visible
+  // 0 = none visible (show base), ROI_SLOT_A (4) = ROI buffer A visible, ROI_SLOT_B (5) = ROI buffer B visible
   @State activeRoiSlot: number = 0;
+  @State roiADisplayIndex: number = 0;
   @State roiAX: number = 0;
   @State roiAY: number = 0;
   @State roiAW: number = 1;
   @State roiAH: number = 1;
+  @State roiBDisplayIndex: number = 0;
   @State roiBX: number = 0;
   @State roiBY: number = 0;
   @State roiBW: number = 1;
   @State roiBH: number = 1;
   @State screenViewWidth: number = 1;
   @State screenViewHeight: number = 1;
-  @State remoteScreenWidth: number = 1920;
-  @State remoteScreenHeight: number = 1080;
+  @State desktopX: number = 0;
+  @State desktopY: number = 0;
+  @State desktopWidth: number = 1920;
+  @State desktopHeight: number = 1080;
   @State displays: RemoteDisplayInfo[] = [];
-  @State activeDisplayIndex: number = 0;
+  @State focusedDisplayIndex: number = -1;
   @State screenScale: number = 1.0;
   @State screenOffsetX: number = 0;
   @State screenOffsetY: number = 0;
-  @State screenPanMode: boolean = true;
 
   // Input & cursor preferences
   @State showRemoteCursor: boolean = true;
@@ -149,28 +157,43 @@ struct Index {
 
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
-  private h264XComponentController: XComponentController = new XComponentController();
+  private displayControllers: XComponentController[] = [
+    new XComponentController(),
+    new XComponentController(),
+    new XComponentController(),
+    new XComponentController()
+  ];
   private h264RoiAXComponentController: XComponentController = new XComponentController();
   private h264RoiBXComponentController: XComponentController = new XComponentController();
-  private h264SurfaceReady: boolean = false;
+  private displaySurfaceReady: boolean[] = [false, false, false, false];
   private h264RoiASurfaceReady: boolean = false;
   private h264RoiBSurfaceReady: boolean = false;
   private h264RoiGen: number = 0;
   private pendingRoiSlot: number = 0;
-  private lastTouchX: number = 0;
-  private lastTouchY: number = 0;
+  private lastTouchX: number = -1;
+  private lastTouchY: number = -1;
+  private touchDownX: number = 0;
+  private touchDownY: number = 0;
   private touchMoved: boolean = false;
   private touchDownTime: number = 0;
   private lastTapTime: number = 0;
+  private lastTapX: number = 0;
+  private lastTapY: number = 0;
+  private longPressTimer: number = -1;
+  private longPressTriggered: boolean = false;
   private isTwoFinger: boolean = false;
+  private twoFingerMode: string = 'none'; // 'none' | 'undecided' | 'pinch' | 'scroll'
+  private twoFingerStartDist: number = 1;
+  private twoFingerStartMidX: number = 0;
+  private twoFingerStartMidY: number = 0;
+  private twoFingerPrevMidX: number = 0;
+  private twoFingerPrevMidY: number = 0;
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
   private hudHideTimer: number = -1;
   private pinchStartScale: number = 1.0;
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
-  private pinchStartCenterX: number = 0;
-  private pinchStartCenterY: number = 0;
   private lastMouseMoveSent: number = 0;
   private lastPadMouseX: number = -1;
   private lastPadMouseY: number = -1;
@@ -194,11 +217,11 @@ struct Index {
       // ignore
     }
     h264Decoder.setFrameRenderedCallback((slot: number, generation: number) => {
-      if (slot === 0) {
+      if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
         if (!this.h264HasFrame) {
           this.h264HasFrame = true;
         }
-      } else if (slot === 1 || slot === 2) {
+      } else if (slot === ROI_SLOT_A || slot === ROI_SLOT_B) {
         if (slot === this.pendingRoiSlot && generation === this.h264RoiGen
           && this.roiActive && this.screenScale > 1.05 && this.activeMode === 'screen') {
           // Atomic ping-pong swap: back-buffer is already rendered, promote it without hiding front-buffer first
@@ -221,16 +244,19 @@ struct Index {
         this.activeRoiSlot = 0;
         this.pendingRoiSlot = 0;
         this.h264RoiGen += 1;
+        this.roiADisplayIndex = 0;
         this.roiAX = 0;
         this.roiAY = 0;
         this.roiAW = 1;
         this.roiAH = 1;
+        this.roiBDisplayIndex = 0;
         this.roiBX = 0;
         this.roiBY = 0;
         this.roiBW = 1;
         this.roiBH = 1;
         this.roiActive = false;
         this.lastRequestedRoi = null;
+        this.clearLongPressTimer();
         this.clearHeldInputState();
         this.clearRoiDebounce();
         this.resetZoom();
@@ -253,13 +279,21 @@ struct Index {
         }
         this.hostName = info.host ?? 'Mac mini';
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
-        this.remoteScreenWidth = info.screenWidth ?? 1920;
-        this.remoteScreenHeight = info.screenHeight ?? 1080;
+        this.desktopX = info.desktopX ?? 0;
+        this.desktopY = info.desktopY ?? 0;
+        this.desktopWidth = Math.max(info.desktopWidth ?? info.screenWidth ?? 1920, 1);
+        this.desktopHeight = Math.max(info.desktopHeight ?? info.screenHeight ?? 1080, 1);
         if (info.displays !== undefined && info.displays.length > 0) {
           this.displays = info.displays;
-        }
-        if (info.activeDisplayIndex !== undefined) {
-          this.activeDisplayIndex = info.activeDisplayIndex;
+        } else {
+          this.displays = [{
+            index: 0,
+            name: '主屏',
+            x: this.desktopX,
+            y: this.desktopY,
+            width: this.desktopWidth,
+            height: this.desktopHeight
+          }];
         }
         let warn = '';
         this.hasPermissionWarn = false;
@@ -287,11 +321,11 @@ struct Index {
       onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => {
         this.audioBridge.enqueueDownlinkAdpcm(adpcm);
       },
-      onScreenH264Frame: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => {
-        if (!this.h264SurfaceReady) {
+      onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => {
+        if (displayIndex < 0 || displayIndex >= MAX_DISPLAY_SLOTS || !this.displaySurfaceReady[displayIndex]) {
           return;
         }
-        const decoded = h264Decoder.decodeFrame(0, annexB, isKeyFrame, width, height, 0);
+        const decoded = h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, 0);
         if (decoded) {
           if (!this.roiActive && this.activeRoiSlot !== 0) {
             this.activeRoiSlot = 0;
@@ -301,10 +335,11 @@ struct Index {
           }
         } else if (!isKeyFrame) {
           // Waiting for an IDR keyframe to initialize/recover the hardware decoder
-          this.client?.sendRequestKeyFrame();
+          this.client?.sendRequestKeyFrame(displayIndex);
         }
       },
       onScreenH264RoiFrame: (
+        displayIndex: number,
         x: number,
         y: number,
         w: number,
@@ -318,36 +353,40 @@ struct Index {
           return;
         }
         const curSlot = this.activeRoiSlot;
-        const curX = curSlot === 1 ? this.roiAX : (curSlot === 2 ? this.roiBX : -1);
-        const curY = curSlot === 1 ? this.roiAY : (curSlot === 2 ? this.roiBY : -1);
-        const curW = curSlot === 1 ? this.roiAW : (curSlot === 2 ? this.roiBW : 0);
-        const curH = curSlot === 1 ? this.roiAH : (curSlot === 2 ? this.roiBH : 0);
+        const curDisp = curSlot === ROI_SLOT_A ? this.roiADisplayIndex : (curSlot === ROI_SLOT_B ? this.roiBDisplayIndex : -1);
+        const curX = curSlot === ROI_SLOT_A ? this.roiAX : (curSlot === ROI_SLOT_B ? this.roiBX : -1);
+        const curY = curSlot === ROI_SLOT_A ? this.roiAY : (curSlot === ROI_SLOT_B ? this.roiBY : -1);
+        const curW = curSlot === ROI_SLOT_A ? this.roiAW : (curSlot === ROI_SLOT_B ? this.roiBW : 0);
+        const curH = curSlot === ROI_SLOT_A ? this.roiAH : (curSlot === ROI_SLOT_B ? this.roiBH : 0);
         const rectChanged = curSlot === 0
+          || displayIndex !== curDisp
           || Math.abs(x - curX) > 0.002
           || Math.abs(y - curY) > 0.002
           || Math.abs(w - curW) > 0.002
           || Math.abs(h - curH) > 0.002;
         if (rectChanged) {
           if (!isKeyFrame) {
-            this.client?.sendRequestKeyFrame();
+            this.client?.sendRequestKeyFrame(displayIndex);
             return;
           }
           // Decode new ROI into the hidden back-buffer while keeping the current ROI visible (zero flicker)
-          let targetSlot = curSlot === 1 ? 2 : 1;
-          if (targetSlot === 1 && !this.h264RoiASurfaceReady) {
-            targetSlot = this.h264RoiBSurfaceReady ? 2 : 0;
-          } else if (targetSlot === 2 && !this.h264RoiBSurfaceReady) {
-            targetSlot = this.h264RoiASurfaceReady ? 1 : 0;
+          let targetSlot = curSlot === ROI_SLOT_A ? ROI_SLOT_B : ROI_SLOT_A;
+          if (targetSlot === ROI_SLOT_A && !this.h264RoiASurfaceReady) {
+            targetSlot = this.h264RoiBSurfaceReady ? ROI_SLOT_B : 0;
+          } else if (targetSlot === ROI_SLOT_B && !this.h264RoiBSurfaceReady) {
+            targetSlot = this.h264RoiASurfaceReady ? ROI_SLOT_A : 0;
           }
           if (targetSlot === 0) {
             return;
           }
-          if (targetSlot === 1) {
+          if (targetSlot === ROI_SLOT_A) {
+            this.roiADisplayIndex = displayIndex;
             this.roiAX = x;
             this.roiAY = y;
             this.roiAW = w;
             this.roiAH = h;
           } else {
+            this.roiBDisplayIndex = displayIndex;
             this.roiBX = x;
             this.roiBY = y;
             this.roiBW = w;
@@ -359,7 +398,7 @@ struct Index {
         } else {
           const decoded = h264Decoder.decodeFrame(curSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
           if (!decoded && !isKeyFrame) {
-            this.client?.sendRequestKeyFrame();
+            this.client?.sendRequestKeyFrame(displayIndex);
           }
         }
       },
@@ -377,12 +416,15 @@ struct Index {
 
   aboutToDisappear(): void {
     this.releaseAllRemoteInputs();
+    this.clearLongPressTimer();
     this.clearHudHideTimer();
     this.clearRoiDebounce();
     this.stopAllAudio();
     this.client?.disconnect();
     h264Decoder.release();
-    this.h264SurfaceReady = false;
+    for (let i = 0; i < MAX_DISPLAY_SLOTS; i++) {
+      this.displaySurfaceReady[i] = false;
+    }
     this.h264RoiASurfaceReady = false;
     this.h264RoiBSurfaceReady = false;
     this.h264HasFrame = false;
@@ -689,6 +731,13 @@ struct Index {
     }
   }
 
+  private clearLongPressTimer(): void {
+    if (this.longPressTimer >= 0) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = -1;
+    }
+  }
+
   private disableRoiOverlay(): void {
     this.clearRoiDebounce();
     this.h264RoiGen += 1;
@@ -697,7 +746,7 @@ struct Index {
     if (this.roiActive) {
       this.roiActive = false;
       this.lastRequestedRoi = null;
-      this.client?.sendSetRoi(false, 0, 0, 1, 1);
+      this.client?.sendSetRoi(false, 0, 0, 0, 1, 1);
     }
   }
 
@@ -724,10 +773,46 @@ struct Index {
     }
     const topLeft = this.mapScreenPoint(0, 0);
     const bottomRight = this.mapScreenPoint(this.screenViewWidth, this.screenViewHeight);
-    const visX = topLeft[0];
-    const visY = topLeft[1];
-    const visW = Math.max(bottomRight[0] - visX, 0.05);
-    const visH = Math.max(bottomRight[1] - visY, 0.05);
+    const deskVisLeft = this.desktopX + topLeft[0] * this.desktopWidth;
+    const deskVisTop = this.desktopY + topLeft[1] * this.desktopHeight;
+    const deskVisRight = this.desktopX + bottomRight[0] * this.desktopWidth;
+    const deskVisBottom = this.desktopY + bottomRight[1] * this.desktopHeight;
+
+    // Pick the display with the largest visible intersection area in the current viewport
+    const candidates = this.getRenderDisplays();
+    let bestDisp: RemoteDisplayInfo = candidates[0];
+    let bestArea = -1;
+    let bestInterLeft = 0;
+    let bestInterTop = 0;
+    let bestInterRight = 0;
+    let bestInterBottom = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const d = candidates[i];
+      const il = Math.max(deskVisLeft, d.x);
+      const it = Math.max(deskVisTop, d.y);
+      const ir = Math.min(deskVisRight, d.x + d.width);
+      const ib = Math.min(deskVisBottom, d.y + d.height);
+      const area = Math.max(0, ir - il) * Math.max(0, ib - it);
+      if (area > bestArea) {
+        bestArea = area;
+        bestDisp = d;
+        bestInterLeft = il;
+        bestInterTop = it;
+        bestInterRight = ir;
+        bestInterBottom = ib;
+      }
+    }
+    if (bestArea <= 0) {
+      this.disableRoiOverlay();
+      return;
+    }
+
+    const dispW = Math.max(bestDisp.width, 1);
+    const dispH = Math.max(bestDisp.height, 1);
+    const visX = (bestInterLeft - bestDisp.x) / dispW;
+    const visY = (bestInterTop - bestDisp.y) / dispH;
+    const visW = Math.max((bestInterRight - bestInterLeft) / dispW, 0.05);
+    const visH = Math.max((bestInterBottom - bestInterTop) / dispH, 0.05);
 
     const padX = visW * 0.10;
     const padY = visH * 0.10;
@@ -744,7 +829,7 @@ struct Index {
     }
 
     const prev = this.lastRequestedRoi;
-    if (this.roiActive && prev !== null) {
+    if (this.roiActive && prev !== null && prev.displayIndex === bestDisp.index) {
       const dx = Math.abs(x - prev.x);
       const dy = Math.abs(y - prev.y);
       const dw = Math.abs(w - prev.w);
@@ -755,8 +840,8 @@ struct Index {
     }
 
     this.roiActive = true;
-    this.lastRequestedRoi = { x, y, w, h };
-    this.client?.sendSetRoi(true, x, y, w, h);
+    this.lastRequestedRoi = { displayIndex: bestDisp.index, x, y, w, h };
+    this.client?.sendSetRoi(true, bestDisp.index, x, y, w, h);
   }
 
   private sendTypedText(withEnter: boolean, closeFloating: boolean = false): void {
@@ -891,10 +976,54 @@ struct Index {
     }
   }
 
+  private getRenderDisplays(): RemoteDisplayInfo[] {
+    if (this.displays.length > 0) {
+      return this.displays;
+    }
+    return [{
+      index: 0,
+      name: '主屏',
+      x: this.desktopX,
+      y: this.desktopY,
+      width: this.desktopWidth,
+      height: this.desktopHeight
+    }];
+  }
+
+  private getDisplayByIndex(idx: number): RemoteDisplayInfo {
+    const list = this.getRenderDisplays();
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].index === idx) {
+        return list[i];
+      }
+    }
+    return list[0];
+  }
+
+  private getRoiDesktopX(dispIdx: number, rx: number): number {
+    const d = this.getDisplayByIndex(dispIdx);
+    return (d.x - this.desktopX + rx * d.width) / Math.max(this.desktopWidth, 1);
+  }
+
+  private getRoiDesktopY(dispIdx: number, ry: number): number {
+    const d = this.getDisplayByIndex(dispIdx);
+    return (d.y - this.desktopY + ry * d.height) / Math.max(this.desktopHeight, 1);
+  }
+
+  private getRoiDesktopW(dispIdx: number, rw: number): number {
+    const d = this.getDisplayByIndex(dispIdx);
+    return (rw * d.width) / Math.max(this.desktopWidth, 1);
+  }
+
+  private getRoiDesktopH(dispIdx: number, rh: number): number {
+    const d = this.getDisplayByIndex(dispIdx);
+    return (rh * d.height) / Math.max(this.desktopHeight, 1);
+  }
+
   private getDrawWidth(): number {
     const viewW = Math.max(this.screenViewWidth, 1);
     const viewH = Math.max(this.screenViewHeight, 1);
-    const remoteAspect = Math.max(this.remoteScreenWidth, 1) / Math.max(this.remoteScreenHeight, 1);
+    const remoteAspect = Math.max(this.desktopWidth, 1) / Math.max(this.desktopHeight, 1);
     const viewAspect = viewW / viewH;
     return viewAspect > remoteAspect ? viewH * remoteAspect : viewW;
   }
@@ -902,7 +1031,7 @@ struct Index {
   private getDrawHeight(): number {
     const viewW = Math.max(this.screenViewWidth, 1);
     const viewH = Math.max(this.screenViewHeight, 1);
-    const remoteAspect = Math.max(this.remoteScreenWidth, 1) / Math.max(this.remoteScreenHeight, 1);
+    const remoteAspect = Math.max(this.desktopWidth, 1) / Math.max(this.desktopHeight, 1);
     const viewAspect = viewW / viewH;
     return viewAspect > remoteAspect ? viewH : viewW / remoteAspect;
   }
@@ -919,28 +1048,33 @@ struct Index {
     this.screenOffsetY = Math.min(Math.max(oy, -maxY), maxY);
   }
 
-  private adjustZoom(delta: number): void {
-    const next = Math.min(Math.max(Math.round((this.screenScale + delta) * 10) / 10, 1.0), 6.0);
-    this.screenScale = next;
-    this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, next);
-    this.scheduleRoiUpdate(120);
-  }
-
   private resetZoom(): void {
+    this.focusedDisplayIndex = -1;
     this.screenScale = 1.0;
     this.screenOffsetX = 0;
     this.screenOffsetY = 0;
     this.disableRoiOverlay();
   }
 
-  private zoomAtPoint(px: number, py: number, targetScale: number): void {
-    const cx = this.screenViewWidth / 2;
-    const cy = this.screenViewHeight / 2;
-    const nextOx = -(px - cx) * (targetScale - 1);
-    const nextOy = -(py - cy) * (targetScale - 1);
+  private focusDisplay(disp: RemoteDisplayInfo): void {
+    const drawW = this.getDrawWidth();
+    const drawH = this.getDrawHeight();
+    const dw = Math.max(this.desktopWidth, 1);
+    const dh = Math.max(this.desktopHeight, 1);
+    const dispDrawW = Math.max((disp.width / dw) * drawW, 1);
+    const dispDrawH = Math.max((disp.height / dh) * drawH, 1);
+    const dispCenterNormX = (disp.x - this.desktopX + disp.width / 2) / dw;
+    const dispCenterNormY = (disp.y - this.desktopY + disp.height / 2) / dh;
+
+    const fitScale = Math.min(this.screenViewWidth / dispDrawW, this.screenViewHeight / dispDrawH);
+    const targetScale = Math.min(Math.max(fitScale, 1.0), 6.0);
+    const targetOx = -(dispCenterNormX - 0.5) * drawW * targetScale;
+    const targetOy = -(dispCenterNormY - 0.5) * drawH * targetScale;
+
+    this.focusedDisplayIndex = disp.index;
     this.screenScale = targetScale;
-    this.clampScreenOffset(nextOx, nextOy, targetScale);
-    this.scheduleRoiUpdate(60);
+    this.clampScreenOffset(targetOx, targetOy, targetScale);
+    this.scheduleRoiUpdate(80);
   }
 
   private isPointInsideVideoRect(px: number, py: number): boolean {
@@ -1062,97 +1196,162 @@ struct Index {
       return;
     }
 
-    if (event.type === TouchType.Down) {
-      hilog.info(0x0001, 'MouseInput', 'TouchDown src=%{public}d tool=%{public}d pan=%{public}s',
-        event.source, event.sourceTool, `${this.screenPanMode}`);
-    }
-
     if (event.touches.length >= 2) {
-      this.isTwoFinger = true;
-      this.touchMoved = true;
-      this.lastTouchX = -1;
-      this.lastTouchY = -1;
+      this.clearLongPressTimer();
+      const t0 = event.touches[0];
+      const t1 = event.touches[1];
+      const midX = (t0.x + t1.x) / 2;
+      const midY = (t0.y + t1.y) / 2;
+      const dist = Math.hypot(t1.x - t0.x, t1.y - t0.y);
+
+      if (!this.isTwoFinger) {
+        this.isTwoFinger = true;
+        this.twoFingerMode = 'undecided';
+        this.touchMoved = true;
+        this.lastTouchX = -1;
+        this.lastTouchY = -1;
+        this.twoFingerStartDist = Math.max(dist, 1);
+        this.twoFingerStartMidX = midX;
+        this.twoFingerStartMidY = midY;
+        this.twoFingerPrevMidX = midX;
+        this.twoFingerPrevMidY = midY;
+        this.pinchStartScale = this.screenScale;
+        this.pinchStartOffsetX = this.screenOffsetX;
+        this.pinchStartOffsetY = this.screenOffsetY;
+      } else if (event.type === TouchType.Move) {
+        if (this.twoFingerMode === 'undecided') {
+          const distDelta = Math.abs(dist - this.twoFingerStartDist);
+          const scaleRatio = dist / this.twoFingerStartDist;
+          const midMove = Math.hypot(midX - this.twoFingerStartMidX, midY - this.twoFingerStartMidY);
+          if (distDelta > 16 || scaleRatio > 1.14 || scaleRatio < 0.87) {
+            this.twoFingerMode = 'pinch';
+            this.clearRoiDebounce();
+          } else if (midMove > 10) {
+            this.twoFingerMode = 'scroll';
+            if (this.isPointInsideVideoRect(midX, midY)) {
+              const scrollTarget = this.mapScreenPoint(midX, midY);
+              this.client?.sendMouseAbs(scrollTarget[0], scrollTarget[1]);
+            }
+          }
+        }
+        if (this.twoFingerMode === 'pinch') {
+          const rawScale = dist / this.twoFingerStartDist;
+          const next = Math.min(Math.max(this.pinchStartScale * rawScale, 1.0), 6.0);
+          const ratio = next / Math.max(this.pinchStartScale, 0.1);
+          const cx = this.screenViewWidth / 2;
+          const cy = this.screenViewHeight / 2;
+          const nextOx = (midX - cx) - ((this.twoFingerStartMidX - cx) - this.pinchStartOffsetX) * ratio;
+          const nextOy = (midY - cy) - ((this.twoFingerStartMidY - cy) - this.pinchStartOffsetY) * ratio;
+          this.focusedDisplayIndex = -1;
+          this.screenScale = next;
+          this.clampScreenOffset(nextOx, nextOy, next);
+        } else if (this.twoFingerMode === 'scroll') {
+          const dx = midX - this.twoFingerPrevMidX;
+          const dy = midY - this.twoFingerPrevMidY;
+          if (dx !== 0 || dy !== 0) {
+            const dir = this.invertScroll ? -1 : 1;
+            this.client?.sendScroll(dx * 2.2 * dir, dy * 2.2 * dir);
+          }
+        }
+        this.twoFingerPrevMidX = midX;
+        this.twoFingerPrevMidY = midY;
+      } else if (event.type === TouchType.Cancel) {
+        const wasPinch = this.twoFingerMode === 'pinch';
+        this.isTwoFinger = false;
+        this.twoFingerMode = 'none';
+        this.lastTouchX = -1;
+        this.lastTouchY = -1;
+        if (wasPinch) {
+          this.scheduleRoiUpdate(80);
+        }
+      }
       return;
     }
 
     if (this.isTwoFinger) {
       if ((event.type === TouchType.Up && event.touches.length <= 1) || event.type === TouchType.Cancel) {
+        const wasPinch = this.twoFingerMode === 'pinch';
         this.isTwoFinger = false;
+        this.twoFingerMode = 'none';
         this.lastTouchX = -1;
         this.lastTouchY = -1;
-      }
-      return;
-    }
-
-    if (this.screenPanMode) {
-      if (event.type === TouchType.Down) {
-        this.clearRoiDebounce();
-        this.lastTouchX = t.x;
-        this.lastTouchY = t.y;
-        this.touchMoved = false;
-        this.touchDownTime = Date.now();
-      } else if (event.type === TouchType.Move) {
-        if (this.lastTouchX < 0 || this.lastTouchY < 0) {
-          this.lastTouchX = t.x;
-          this.lastTouchY = t.y;
-          return;
-        }
-        const dx = t.x - this.lastTouchX;
-        const dy = t.y - this.lastTouchY;
-        this.lastTouchX = t.x;
-        this.lastTouchY = t.y;
-        if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) {
-          this.touchMoved = true;
-        }
-        if (this.screenScale > 1.01) {
-          this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
-        }
-      } else if (event.type === TouchType.Up) {
-        const elapsed = Date.now() - this.touchDownTime;
-        if (this.touchMoved && this.screenScale > 1.15) {
+        if (wasPinch) {
           this.scheduleRoiUpdate(80);
-        } else if (!this.touchMoved && elapsed < 260) {
-          const now = Date.now();
-          if (now - this.lastTapTime < 300) {
-            if (this.screenScale > 1.05) {
-              this.resetZoom();
-            } else {
-              this.zoomAtPoint(t.x, t.y, 2.5);
-            }
-            this.lastTapTime = 0;
-          } else {
-            this.lastTapTime = now;
-          }
         }
       }
       return;
     }
 
-    const mapped = this.mapScreenPoint(t.x, t.y);
-    const nx = mapped[0];
-    const ny = mapped[1];
-
+    // Unified single-finger touch:
+    // - Tap / Double-tap -> Mac left click / double-click
+    // - Long press (450ms) -> Mac right click
+    // - Drag (when zoomed) -> Pan unified canvas across displays
     if (event.type === TouchType.Down) {
+      this.clearLongPressTimer();
+      this.clearRoiDebounce();
       this.lastTouchX = t.x;
       this.lastTouchY = t.y;
+      this.touchDownX = t.x;
+      this.touchDownY = t.y;
       this.touchMoved = false;
+      this.longPressTriggered = false;
       this.touchDownTime = Date.now();
-      this.client?.sendMouseAbs(nx, ny);
+      const pressX = t.x;
+      const pressY = t.y;
+      this.longPressTimer = setTimeout(() => {
+        this.longPressTimer = -1;
+        if (!this.touchMoved && !this.isTwoFinger && this.isConnected && this.isPointInsideVideoRect(pressX, pressY)) {
+          this.longPressTriggered = true;
+          const mapped = this.mapScreenPoint(pressX, pressY);
+          this.client?.sendMouseAbs(mapped[0], mapped[1]);
+          this.client?.sendClick('right', 1);
+        }
+      }, 450);
     } else if (event.type === TouchType.Move) {
-      if (Math.abs(t.x - this.lastTouchX) > 4 || Math.abs(t.y - this.lastTouchY) > 4) {
-        this.touchMoved = true;
+      if (this.longPressTriggered) {
+        return;
       }
-      this.client?.sendMouseAbs(nx, ny);
-    } else if (event.type === TouchType.Up) {
+      if (this.lastTouchX < 0 || this.lastTouchY < 0) {
+        this.lastTouchX = t.x;
+        this.lastTouchY = t.y;
+        return;
+      }
+      const dx = t.x - this.lastTouchX;
+      const dy = t.y - this.lastTouchY;
+      this.lastTouchX = t.x;
+      this.lastTouchY = t.y;
+      if (!this.touchMoved && Math.hypot(t.x - this.touchDownX, t.y - this.touchDownY) > 6) {
+        this.touchMoved = true;
+        this.clearLongPressTimer();
+      }
+      if (this.touchMoved && this.screenScale > 1.01) {
+        this.focusedDisplayIndex = -1;
+        this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.clearLongPressTimer();
+      if (this.longPressTriggered || event.type === TouchType.Cancel) {
+        this.longPressTriggered = false;
+        return;
+      }
       const elapsed = Date.now() - this.touchDownTime;
-      if (!this.touchMoved && elapsed < 280) {
+      if (this.touchMoved) {
+        if (this.screenScale > 1.15) {
+          this.scheduleRoiUpdate(80);
+        }
+      } else if (elapsed < 300 && this.isPointInsideVideoRect(t.x, t.y)) {
+        const mapped = this.mapScreenPoint(t.x, t.y);
+        this.client?.sendMouseAbs(mapped[0], mapped[1]);
         const now = Date.now();
-        if (now - this.lastTapTime < 300) {
+        const nearLastTap = Math.hypot(t.x - this.lastTapX, t.y - this.lastTapY) < 28;
+        if (now - this.lastTapTime < 300 && nearLastTap) {
           this.client?.sendClick('left', 2);
           this.lastTapTime = 0;
         } else {
           this.client?.sendClick('left', 1);
           this.lastTapTime = now;
+          this.lastTapX = t.x;
+          this.lastTapY = t.y;
         }
       }
     }
@@ -1692,27 +1891,38 @@ struct Index {
     Stack({ alignContent: Alignment.Center }) {
       if (this.isConnected) {
         Stack({ alignContent: Alignment.TopStart }) {
-          XComponent({
-            id: 'h264ScreenSurface',
-            type: XComponentType.TEXTURE,
-            controller: this.h264XComponentController
-          })
-            .width('100%')
-            .height('100%')
-            .zIndex(0)
-            .hitTestBehavior(HitTestMode.None)
-            .onLoad(() => {
-              const sid = this.h264XComponentController.getXComponentSurfaceId();
-              if (h264Decoder.attachSurface(0, sid)) {
-                this.h264SurfaceReady = true;
-                this.client?.sendRequestKeyFrame();
-              }
+          ForEach(this.getRenderDisplays(), (disp: RemoteDisplayInfo) => {
+            XComponent({
+              id: `h264ScreenSurface_${disp.index}`,
+              type: XComponentType.TEXTURE,
+              controller: this.displayControllers[disp.index]
             })
-            .onDestroy(() => {
-              this.h264SurfaceReady = false;
-              this.h264HasFrame = false;
-              h264Decoder.detachSurface(0);
-            })
+              .width((disp.width / Math.max(this.desktopWidth, 1)) * this.getDrawWidth())
+              .height((disp.height / Math.max(this.desktopHeight, 1)) * this.getDrawHeight())
+              .position({
+                x: ((disp.x - this.desktopX) / Math.max(this.desktopWidth, 1)) * this.getDrawWidth(),
+                y: ((disp.y - this.desktopY) / Math.max(this.desktopHeight, 1)) * this.getDrawHeight()
+              })
+              .zIndex(0)
+              .hitTestBehavior(HitTestMode.None)
+              .onLoad(() => {
+                const slot = disp.index;
+                if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
+                  const sid = this.displayControllers[slot].getXComponentSurfaceId();
+                  if (h264Decoder.attachSurface(slot, sid)) {
+                    this.displaySurfaceReady[slot] = true;
+                    this.client?.sendRequestKeyFrame(slot);
+                  }
+                }
+              })
+              .onDestroy(() => {
+                const slot = disp.index;
+                if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
+                  this.displaySurfaceReady[slot] = false;
+                  h264Decoder.detachSurface(slot);
+                }
+              })
+          }, (disp: RemoteDisplayInfo) => `disp_${disp.index}`)
         }
         .width(this.getDrawWidth())
         .height(this.getDrawHeight())
@@ -1727,28 +1937,30 @@ struct Index {
           type: XComponentType.TEXTURE,
           controller: this.h264RoiAXComponentController
         })
-          .width(this.getDrawWidth() * this.roiAW * this.screenScale)
-          .height(this.getDrawHeight() * this.roiAH * this.screenScale)
+          .width(this.getDrawWidth() * this.getRoiDesktopW(this.roiADisplayIndex, this.roiAW) * this.screenScale)
+          .height(this.getDrawHeight() * this.getRoiDesktopH(this.roiADisplayIndex, this.roiAH) * this.screenScale)
           .position({
-            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.roiAX - 0.5) * this.getDrawWidth() * this.screenScale,
-            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.roiAY - 0.5) * this.getDrawHeight() * this.screenScale
+            x: this.screenViewWidth / 2 + this.screenOffsetX
+              + (this.getRoiDesktopX(this.roiADisplayIndex, this.roiAX) - 0.5) * this.getDrawWidth() * this.screenScale,
+            y: this.screenViewHeight / 2 + this.screenOffsetY
+              + (this.getRoiDesktopY(this.roiADisplayIndex, this.roiAY) - 0.5) * this.getDrawHeight() * this.screenScale
           })
-          .opacity(this.activeRoiSlot === 1 ? 1 : 0)
-          .zIndex(this.activeRoiSlot === 1 ? 2 : 1)
+          .opacity(this.activeRoiSlot === ROI_SLOT_A ? 1 : 0)
+          .zIndex(this.activeRoiSlot === ROI_SLOT_A ? 2 : 1)
           .hitTestBehavior(HitTestMode.None)
           .onLoad(() => {
             const sid = this.h264RoiAXComponentController.getXComponentSurfaceId();
-            if (h264Decoder.attachSurface(1, sid)) {
+            if (h264Decoder.attachSurface(ROI_SLOT_A, sid)) {
               this.h264RoiASurfaceReady = true;
             }
           })
           .onDestroy(() => {
             this.h264RoiASurfaceReady = false;
-            if (this.activeRoiSlot === 1) {
+            if (this.activeRoiSlot === ROI_SLOT_A) {
               this.activeRoiSlot = 0;
             }
             this.h264RoiGen += 1;
-            h264Decoder.detachSurface(1);
+            h264Decoder.detachSurface(ROI_SLOT_A);
           })
 
         XComponent({
@@ -1756,28 +1968,30 @@ struct Index {
           type: XComponentType.TEXTURE,
           controller: this.h264RoiBXComponentController
         })
-          .width(this.getDrawWidth() * this.roiBW * this.screenScale)
-          .height(this.getDrawHeight() * this.roiBH * this.screenScale)
+          .width(this.getDrawWidth() * this.getRoiDesktopW(this.roiBDisplayIndex, this.roiBW) * this.screenScale)
+          .height(this.getDrawHeight() * this.getRoiDesktopH(this.roiBDisplayIndex, this.roiBH) * this.screenScale)
           .position({
-            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.roiBX - 0.5) * this.getDrawWidth() * this.screenScale,
-            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.roiBY - 0.5) * this.getDrawHeight() * this.screenScale
+            x: this.screenViewWidth / 2 + this.screenOffsetX
+              + (this.getRoiDesktopX(this.roiBDisplayIndex, this.roiBX) - 0.5) * this.getDrawWidth() * this.screenScale,
+            y: this.screenViewHeight / 2 + this.screenOffsetY
+              + (this.getRoiDesktopY(this.roiBDisplayIndex, this.roiBY) - 0.5) * this.getDrawHeight() * this.screenScale
           })
-          .opacity(this.activeRoiSlot === 2 ? 1 : 0)
-          .zIndex(this.activeRoiSlot === 2 ? 2 : 1)
+          .opacity(this.activeRoiSlot === ROI_SLOT_B ? 1 : 0)
+          .zIndex(this.activeRoiSlot === ROI_SLOT_B ? 2 : 1)
           .hitTestBehavior(HitTestMode.None)
           .onLoad(() => {
             const sid = this.h264RoiBXComponentController.getXComponentSurfaceId();
-            if (h264Decoder.attachSurface(2, sid)) {
+            if (h264Decoder.attachSurface(ROI_SLOT_B, sid)) {
               this.h264RoiBSurfaceReady = true;
             }
           })
           .onDestroy(() => {
             this.h264RoiBSurfaceReady = false;
-            if (this.activeRoiSlot === 2) {
+            if (this.activeRoiSlot === ROI_SLOT_B) {
               this.activeRoiSlot = 0;
             }
             this.h264RoiGen += 1;
-            h264Decoder.detachSurface(2);
+            h264Decoder.detachSurface(ROI_SLOT_B);
           })
 
         if (!this.h264HasFrame) {
@@ -1838,38 +2052,11 @@ struct Index {
     .onMouse((event: MouseEvent) => this.handleScreenMouse(event))
     .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
     .gesture(
-      GestureGroup(GestureMode.Parallel,
-        PinchGesture({ fingers: 2 })
-          .onActionStart((event: GestureEvent) => {
-            this.clearRoiDebounce();
-            this.isTwoFinger = true;
-            this.lastTouchX = -1;
-            this.lastTouchY = -1;
-            this.pinchStartScale = this.screenScale;
-            this.pinchStartOffsetX = this.screenOffsetX;
-            this.pinchStartOffsetY = this.screenOffsetY;
-            this.pinchStartCenterX = event.pinchCenterX;
-            this.pinchStartCenterY = event.pinchCenterY;
-          })
-          .onActionUpdate((event: GestureEvent) => {
-            const next = Math.min(Math.max(this.pinchStartScale * event.scale, 1.0), 6.0);
-            const ratio = next / Math.max(this.pinchStartScale, 0.1);
-            const cx = this.screenViewWidth / 2;
-            const cy = this.screenViewHeight / 2;
-            const nextOx = (event.pinchCenterX - cx) - ((this.pinchStartCenterX - cx) - this.pinchStartOffsetX) * ratio;
-            const nextOy = (event.pinchCenterY - cy) - ((this.pinchStartCenterY - cy) - this.pinchStartOffsetY) * ratio;
-            this.screenScale = next;
-            this.clampScreenOffset(nextOx, nextOy, next);
-          })
-          .onActionEnd(() => {
-            this.scheduleRoiUpdate(80);
-          }),
-        PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
-          .onActionStart((event: GestureEvent) => this.handleMouseWheelPanStart(event))
-          .onActionUpdate((event: GestureEvent) => this.handleMouseWheelPanUpdate(event))
-          .onActionEnd(() => this.handleMouseWheelPanEnd())
-          .onActionCancel(() => this.handleMouseWheelPanEnd())
-      )
+      PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
+        .onActionStart((event: GestureEvent) => this.handleMouseWheelPanStart(event))
+        .onActionUpdate((event: GestureEvent) => this.handleMouseWheelPanUpdate(event))
+        .onActionEnd(() => this.handleMouseWheelPanEnd())
+        .onActionCancel(() => this.handleMouseWheelPanEnd())
     )
   }
 
@@ -1880,74 +2067,49 @@ struct Index {
 
       if (!this.isImmersive) {
         Row({ space: 8 }) {
-          // Left: Display switcher & Zoom pill
+          // Left: Instant viewport focus (全览 / 屏1 / 屏2) + zoom reset pill when zoomed
           Row({ space: 4 }) {
             if (this.displays.length > 1) {
+              Button('全览')
+                .height(30)
+                .fontSize(11)
+                .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : '#111827')
+                .fontColor('#F8FAFC')
+                .border({ width: 1, color: this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#3B82F6' : '#1E293B' })
+                .borderRadius(7)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => this.resetZoom())
+
               ForEach(this.displays, (disp: RemoteDisplayInfo) => {
                 Button(`屏${disp.index + 1}`)
                   .height(30)
                   .fontSize(11)
-                  .backgroundColor(this.activeDisplayIndex === disp.index ? '#2563EB' : '#111827')
+                  .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : '#111827')
                   .fontColor('#F8FAFC')
-                  .border({ width: 1, color: this.activeDisplayIndex === disp.index ? '#3B82F6' : '#1E293B' })
+                  .border({ width: 1, color: this.focusedDisplayIndex === disp.index ? '#3B82F6' : '#1E293B' })
                   .borderRadius(7)
                   .padding({ left: 10, right: 10 })
-                  .onClick(() => {
-                    this.activeDisplayIndex = disp.index;
-                    this.remoteScreenWidth = disp.width;
-                    this.remoteScreenHeight = disp.height;
-                    this.resetZoom();
-                    this.client?.sendSelectDisplay(disp.index);
-                  })
-              }, (disp: RemoteDisplayInfo) => `${disp.index}_${disp.name}`)
+                  .onClick(() => this.focusDisplay(disp))
+              }, (disp: RemoteDisplayInfo) => `bar_${disp.index}`)
             }
 
-            Row({ space: 2 }) {
-              Button('−')
-                .height(28)
-                .fontSize(14)
-                .backgroundColor(Color.Transparent)
-                .fontColor('#CBD5E1')
-                .padding({ left: 8, right: 8 })
-                .onClick(() => this.adjustZoom(-0.5))
-              Button(`${Math.round(this.screenScale * 100)}%`)
-                .height(28)
+            if (this.screenScale > 1.05) {
+              Button(`${Math.round(this.screenScale * 100)}% ↺`)
+                .height(30)
                 .fontSize(11)
-                .backgroundColor(this.screenScale > 1.01 ? '#0284C7' : Color.Transparent)
+                .backgroundColor('#0284C7')
                 .fontColor('#F8FAFC')
-                .borderRadius(6)
-                .padding({ left: 8, right: 8 })
+                .border({ width: 1, color: '#38BDF8' })
+                .borderRadius(7)
+                .padding({ left: 9, right: 9 })
                 .onClick(() => this.resetZoom())
-              Button('+')
-                .height(28)
-                .fontSize(14)
-                .backgroundColor(Color.Transparent)
-                .fontColor('#CBD5E1')
-                .padding({ left: 8, right: 8 })
-                .onClick(() => this.adjustZoom(0.5))
             }
-            .padding(1)
-            .backgroundColor('#111827')
-            .border({ width: 1, color: '#1E293B' })
-            .borderRadius(8)
           }
 
           Blank()
 
-          // Center: Touch mode + ROI status
+          // Center: ROI status badge
           Row({ space: 6 }) {
-            Button(this.screenPanMode ? '触屏: 看图缩放' : '触屏: 直接点控')
-              .height(30)
-              .fontSize(11)
-              .backgroundColor(this.screenPanMode ? '#111827' : '#0284C7')
-              .fontColor(this.screenPanMode ? '#FBBF24' : '#FFFFFF')
-              .border({ width: 1, color: this.screenPanMode ? '#334155' : '#38BDF8' })
-              .borderRadius(7)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => {
-                this.screenPanMode = !this.screenPanMode;
-              })
-
             if (this.roiActive) {
               Text('ROI H.264 ●')
                 .fontSize(11)
@@ -2050,20 +2212,28 @@ struct Index {
         .onClick(() => this.togglePopover('connection'))
 
         if (this.displays.length > 1) {
+          Button('全览')
+            .height(26)
+            .fontSize(11)
+            .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(13)
+            .padding({ left: 9, right: 9 })
+            .onClick(() => {
+              this.resetZoom();
+              this.scheduleHudAutoHide(3000);
+            })
+
           ForEach(this.displays, (disp: RemoteDisplayInfo) => {
             Button(`屏${disp.index + 1}`)
               .height(26)
               .fontSize(11)
-              .backgroundColor(this.activeDisplayIndex === disp.index ? '#2563EB' : '#1E293B')
+              .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : '#1E293B')
               .fontColor('#F8FAFC')
               .borderRadius(13)
               .padding({ left: 9, right: 9 })
               .onClick(() => {
-                this.activeDisplayIndex = disp.index;
-                this.remoteScreenWidth = disp.width;
-                this.remoteScreenHeight = disp.height;
-                this.resetZoom();
-                this.client?.sendSelectDisplay(disp.index);
+                this.focusDisplay(disp);
                 this.scheduleHudAutoHide(3000);
               })
           }, (disp: RemoteDisplayInfo) => `hud_${disp.index}`)
