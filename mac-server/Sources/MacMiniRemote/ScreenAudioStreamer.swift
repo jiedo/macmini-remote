@@ -34,6 +34,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 1.0 / 15.0
     private var currentDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var appliedDisplayID: CGDirectDisplayID = 0
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
     private var showsCursor: Bool = true
@@ -72,7 +73,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         roiActive = false
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         if sendVideo || sendAudio {
-            scheduleReconfigure(forceFilterUpdate: true)
+            scheduleReconfigure()
         }
     }
 
@@ -82,7 +83,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             roiActive = false
             normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
             if wasActive && (sendVideo || sendAudio) {
-                scheduleReconfigure(forceFilterUpdate: false)
+                scheduleReconfigure()
             }
             return
         }
@@ -97,7 +98,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         roiActive = true
         normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
         if sendVideo || sendAudio {
-            scheduleReconfigure(forceFilterUpdate: false)
+            scheduleReconfigure()
         }
     }
 
@@ -136,10 +137,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        scheduleReconfigure(forceFilterUpdate: false)
+        scheduleReconfigure()
     }
 
-    private func scheduleReconfigure(forceFilterUpdate: Bool) {
+    private func scheduleReconfigure() {
         reconfigureTask?.cancel()
         let captureAudio = sendAudio
         let fps = lastFPS
@@ -157,8 +158,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 wantRoi: wantRoi,
                 roiRect: roiRect,
                 baseQuality: baseQuality,
-                captureCursor: captureCursor,
-                forceFilterUpdate: forceFilterUpdate
+                captureCursor: captureCursor
             )
         }
     }
@@ -170,8 +170,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         wantRoi: Bool,
         roiRect: CGRect,
         baseQuality: CGFloat,
-        captureCursor: Bool,
-        forceFilterUpdate: Bool
+        captureCursor: Bool
     ) async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -247,8 +246,9 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     isReconfiguring = true
                 }
                 do {
-                    if forceFilterUpdate {
+                    if display.displayID != appliedDisplayID {
                         try await existing.updateContentFilter(filter)
+                        appliedDisplayID = display.displayID
                     }
                     try await existing.updateConfiguration(config)
                     h264Encoder.requestKeyFrame()
@@ -288,6 +288,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             try await newStream.startCapture()
             stream = newStream
+            appliedDisplayID = display.displayID
             isRunning = true
         } catch {
             if !Task.isCancelled {
@@ -302,6 +303,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         h264Encoder.invalidate()
         guard let existing = stream else { return }
         stream = nil
+        appliedDisplayID = 0
         isRunning = false
         stateLock.withLock {
             isReconfiguring = false
