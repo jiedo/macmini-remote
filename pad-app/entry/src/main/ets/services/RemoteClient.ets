@@ -62,6 +62,9 @@ export class RemoteClient {
     this.ws = socket;
 
     socket.on('open', () => {
+      if (this.ws !== socket) {
+        return;
+      }
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket opened: %{public}s', url);
       this.connected = true;
       const clientHello: ClientHelloMessage = {
@@ -74,6 +77,9 @@ export class RemoteClient {
     });
 
     socket.on('message', (err: BusinessError, value: string | ArrayBuffer) => {
+      if (this.ws !== socket) {
+        return;
+      }
       if (err) {
         hilog.error(DOMAIN, LOG_TAG, 'Receive error: %{public}s', JSON.stringify(err));
         return;
@@ -86,6 +92,9 @@ export class RemoteClient {
     });
 
     socket.on('close', (_err: BusinessError, result: webSocket.CloseResult) => {
+      if (this.ws !== socket) {
+        return;
+      }
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket closed: %{public}d %{public}s', result.code, result.reason);
       this.connected = false;
       this.ws = null;
@@ -93,12 +102,18 @@ export class RemoteClient {
     });
 
     socket.on('error', (err: BusinessError) => {
+      if (this.ws !== socket) {
+        return;
+      }
       hilog.error(DOMAIN, LOG_TAG, 'WebSocket error: %{public}s', JSON.stringify(err));
       this.connected = false;
       this.callbacks.onDisconnected(`连接失败 (${err.code})`);
     });
 
     socket.connect(url, (err: BusinessError, _ok: boolean) => {
+      if (this.ws !== socket) {
+        return;
+      }
       if (err) {
         hilog.error(DOMAIN, LOG_TAG, 'Connect failed: %{public}s', JSON.stringify(err));
         this.connected = false;

@@ -20,6 +20,16 @@ interface ShortcutItem {
   accent?: boolean;
 }
 
+interface QuickHostItem {
+  label: string;
+  address: string;
+}
+
+const QUICK_HOSTS: QuickHostItem[] = [
+  { label: '办公室', address: '192.168.31.30:8765' },
+  { label: '外出', address: '192.168.0.158:8765' }
+];
+
 const VIBE_SHORTCUTS: ShortcutItem[] = [
   { label: 'Esc', code: 'escape', modifiers: [] },
   { label: 'Tab', code: 'tab', modifiers: [] },
@@ -38,7 +48,7 @@ const VIBE_SHORTCUTS: ShortcutItem[] = [
 @Entry
 @Component
 struct Index {
-  @State serverAddress: string = '192.168.1.100:8765';
+  @State serverAddress: string = QUICK_HOSTS[0].address;
   @State isConnected: boolean = false;
   @State statusText: string = '未连接 Mac mini';
   @State hostSummary: string = '';
@@ -201,6 +211,23 @@ struct Index {
       this.statusText = '正在连接...';
       this.client?.connect(this.serverAddress);
     }
+  }
+
+  private selectQuickHost(address: string): void {
+    this.dismissKeyboard();
+    const target = address.trim();
+    if (this.isConnected && this.serverAddress.trim() === target) {
+      return;
+    }
+    this.serverAddress = target;
+    if (this.isConnected) {
+      this.stopAllAudio();
+      this.client?.disconnect();
+      this.isConnected = false;
+      this.hostSummary = '';
+    }
+    this.statusText = '正在连接...';
+    this.client?.connect(this.serverAddress);
   }
 
   private syncStreamConfig(): void {
@@ -657,6 +684,16 @@ struct Index {
             this.toggleConnect();
           }
         })
+
+      ForEach(QUICK_HOSTS, (item: QuickHostItem) => {
+        Button(item.label)
+          .height(38)
+          .fontSize(13)
+          .backgroundColor(this.serverAddress.trim() === item.address ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(8)
+          .onClick(() => this.selectQuickHost(item.address))
+      }, (item: QuickHostItem) => item.address)
 
       Button(this.isConnected ? '断开' : '连接')
         .height(38)
