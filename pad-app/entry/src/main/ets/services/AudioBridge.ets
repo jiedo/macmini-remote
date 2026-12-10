@@ -20,19 +20,13 @@ export class AudioBridge {
   private downlinkOffset: number = 0;
   private readonly maxQueuedChunks: number = 25;
 
-  // Low-power voice-recognition uplink codec & silence gate (VAD)
-  private uplinkAdpcmEnabled: boolean = true;
+  // Low-power voice-recognition uplink IMA-ADPCM codec & silence gate (VAD)
   private adpcmEncoder: ImaAdpcmEncoder = new ImaAdpcmEncoder();
   private preRollPcm: ArrayBuffer | null = null;
   private vadHangoverSamples: number = 0;
   private readonly vadPeakThreshold: number = 360;
   private readonly vadMeanThreshold: number = 110;
   private readonly vadHangoverDurationSamples: number = 6400; // 400ms @ 16kHz
-
-  public setUplinkAdpcmEnabled(enabled: boolean): void {
-    this.uplinkAdpcmEnabled = enabled;
-    this.adpcmEncoder.reset();
-  }
 
   public async ensureMicPermission(context: common.UIAbilityContext): Promise<boolean> {
     const atManager = abilityAccessCtrl.createAtManager();
@@ -48,7 +42,7 @@ export class AudioBridge {
 
   public async startCapture(
     context: common.UIAbilityContext,
-    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
+    onAudioPacket: (adpcmPayload: ArrayBuffer) => void
   ): Promise<boolean> {
     if (this.isCapturing) {
       return true;
@@ -88,8 +82,7 @@ export class AudioBridge {
       });
       await cap.start();
       this.isCapturing = true;
-      hilog.info(DOMAIN, LOG_TAG, 'Mic capture started (16kHz mono, adpcm=%{public}s, VAD on)',
-        this.uplinkAdpcmEnabled ? 'true' : 'false');
+      hilog.info(DOMAIN, LOG_TAG, 'Mic capture started (16kHz mono IMA-ADPCM, VAD on)');
       return true;
     } catch (err) {
       hilog.error(DOMAIN, LOG_TAG, 'Failed to start AudioCapturer: %{public}s', JSON.stringify(err));
@@ -100,7 +93,7 @@ export class AudioBridge {
 
   private handleCapturedPcm(
     pcm: ArrayBuffer,
-    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
+    onAudioPacket: (adpcmPayload: ArrayBuffer) => void
   ): void {
     const stats = analyzePcm16LeEnergy(pcm);
     if (stats.sampleCount <= 0) {
@@ -127,15 +120,11 @@ export class AudioBridge {
 
   private emitUplinkChunk(
     pcm: ArrayBuffer,
-    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
+    onAudioPacket: (adpcmPayload: ArrayBuffer) => void
   ): void {
-    if (this.uplinkAdpcmEnabled) {
-      const encoded = this.adpcmEncoder.encodePcm16Le(pcm);
-      if (encoded.byteLength > 0) {
-        onAudioPacket(encoded, true);
-      }
-    } else {
-      onAudioPacket(pcm, false);
+    const encoded = this.adpcmEncoder.encodePcm16Le(pcm);
+    if (encoded.byteLength > 0) {
+      onAudioPacket(encoded);
     }
   }
 

@@ -12,6 +12,18 @@ final class H264HardwareEncoder {
         let isKeyFrame: Bool
         let width: Int
         let height: Int
+        let isRoi: Bool
+        let roiRect: CGRect
+    }
+
+    private final class FrameMeta {
+        let isRoi: Bool
+        let roiRect: CGRect
+
+        init(isRoi: Bool, roiRect: CGRect) {
+            self.isRoi = isRoi
+            self.roiRect = roiRect
+        }
     }
 
     var onEncodedFrame: ((EncodedFrame) -> Void)?
@@ -67,7 +79,16 @@ final class H264HardwareEncoder {
     }
 
     /// Encode a CVPixelBuffer (NV12 or BGRA) synchronously or asynchronously via VideoToolbox.
-    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, width: Int, height: Int, fps: Int, quality: CGFloat) {
+    func encode(
+        pixelBuffer: CVPixelBuffer,
+        presentationTimeStamp: CMTime,
+        width: Int,
+        height: Int,
+        fps: Int,
+        quality: CGFloat,
+        isRoi: Bool = false,
+        roiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    ) {
         let evenW = max(64, (width / 2) * 2)
         let evenH = max(64, (height / 2) * 2)
         let bitrate = Self.targetBitrate(width: evenW, fps: fps, quality: quality)
@@ -98,16 +119,18 @@ final class H264HardwareEncoder {
             pts = CMTime(value: frameCounter, timescale: CMTimeScale(max(fps, 1)))
         }
 
+        let metaRef = Unmanaged.passRetained(FrameMeta(isRoi: isRoi, roiRect: roiRect)).toOpaque()
         let status = VTCompressionSessionEncodeFrame(
             activeSession,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: frameProps,
-            sourceFrameRefcon: nil,
+            sourceFrameRefcon: metaRef,
             infoFlagsOut: nil
         )
         if status != noErr {
+            Unmanaged<FrameMeta>.fromOpaque(metaRef).release()
             // Recreate session on next frame if encoder errored (e.g. sleep/wake)
             invalidate()
         }
@@ -190,7 +213,10 @@ final class H264HardwareEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 
-    private static let compressionOutputCallback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+    private static let compressionOutputCallback: VTCompressionOutputCallback = { refcon, sourceFrameRefcon, status, _, sampleBuffer in
+        let frameMeta: FrameMeta? = sourceFrameRefcon.map {
+            Unmanaged<FrameMeta>.fromOpaque($0).takeRetainedValue()
+        }
         guard status == noErr,
               let refcon,
               let sampleBuffer,
@@ -198,10 +224,14 @@ final class H264HardwareEncoder {
             return
         }
         let encoder = Unmanaged<H264HardwareEncoder>.fromOpaque(refcon).takeUnretainedValue()
-        encoder.handleEncodedSampleBuffer(sampleBuffer)
+        encoder.handleEncodedSampleBuffer(
+            sampleBuffer,
+            isRoi: frameMeta?.isRoi ?? false,
+            roiRect: frameMeta?.roiRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
     }
 
-    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, isRoi: Bool, roiRect: CGRect) {
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
         let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
         let width = Int(dims.width)
@@ -280,6 +310,13 @@ final class H264HardwareEncoder {
         }
 
         guard !annexB.isEmpty else { return }
-        onEncodedFrame?(EncodedFrame(data: annexB, isKeyFrame: isKeyFrame, width: width, height: height))
+        onEncodedFrame?(EncodedFrame(
+            data: annexB,
+            isKeyFrame: isKeyFrame,
+            width: width,
+            height: height,
+            isRoi: isRoi,
+            roiRect: roiRect
+        ))
     }
 }

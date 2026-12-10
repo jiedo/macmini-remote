@@ -1,45 +1,32 @@
 import Foundation
 import ScreenCaptureKit
 import CoreMedia
-import CoreImage
 import CoreGraphics
 import AVFoundation
 
-/// Captures macOS main display video (JPEG frames) and system audio (16kHz mono PCM16LE)
+/// Captures macOS display video (hardware H.264 full-screen & ROI) and system audio (16kHz mono IMA-ADPCM)
 /// using ScreenCaptureKit, excluding this app's own audio to prevent feedback loops with BlackHole 2ch.
 final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let videoQueue = DispatchQueue(label: "com.macminiremote.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.macminiremote.audio", qos: .userInteractive)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-    enum VideoCodec: String {
-        case jpeg
-        case h264
-    }
-
-    var onVideoFrame: ((Data) -> Void)?
-    var onRoiVideoFrame: ((CGRect, Data) -> Void)?
     var onH264Frame: ((_ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
-    var onAudioPCM16LE: ((Data) -> Void)?
+    var onH264RoiFrame: ((_ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
     var onAudioADPCM: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
     private let h264Encoder = H264HardwareEncoder()
     private let stateLock = NSLock()
-    private var videoCodec: VideoCodec = .jpeg
-    private var appliedVideoCodec: VideoCodec = .jpeg
     private var appliedWidth: Int = 1280
     private var appliedHeight: Int = 720
     private var appliedFPS: Int = 15
-    private var useAdpcmAudio = false
     private var adpcmStepIndex = 0
     private var downlinkVadHangoverSamples = 0
     private let downlinkVadPeakThreshold = 32
     private let downlinkVadHangoverDurationSamples = 4_800 // 300ms @ 16kHz
-    private var jpegQuality: CGFloat = 0.55
-    private var appliedJpegQuality: CGFloat = 0.55
+    private var streamQuality: CGFloat = 0.50
+    private var appliedQuality: CGFloat = 0.50
     private var sendVideo = false
     private var sendAudio = false
     private var isRunning = false
@@ -50,7 +37,6 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
     private var showsCursor: Bool = true
-    private var normalizedCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var roiActive = false
     private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var appliedRoiActive = false
@@ -60,7 +46,11 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     override init() {
         super.init()
         h264Encoder.onEncodedFrame = { [weak self] frame in
-            self?.onH264Frame?(frame.data, frame.isKeyFrame, frame.width, frame.height)
+            if frame.isRoi {
+                self?.onH264RoiFrame?(frame.roiRect, frame.data, frame.isKeyFrame, frame.width, frame.height)
+            } else {
+                self?.onH264Frame?(frame.data, frame.isKeyFrame, frame.width, frame.height)
+            }
         }
     }
 
@@ -79,23 +69,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     func selectDisplay(id: CGDirectDisplayID) {
         guard id != currentDisplayID else { return }
         currentDisplayID = id
-        normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         roiActive = false
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         if sendVideo || sendAudio {
             scheduleReconfigure(forceFilterUpdate: true)
-        }
-    }
-
-    func setCrop(x: Double, y: Double, width: Double, height: Double) {
-        let cx = min(max(x, 0.0), 0.95)
-        let cy = min(max(y, 0.0), 0.95)
-        let cw = min(max(width, 0.05), 1.0 - cx)
-        let ch = min(max(height, 0.05), 1.0 - cy)
-        roiActive = false
-        normalizedCropRect = CGRect(x: cx, y: cy, width: cw, height: ch)
-        if sendVideo || sendAudio {
-            scheduleReconfigure(forceFilterUpdate: false)
         }
     }
 
@@ -117,7 +94,6 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             setRoi(active: false, x: 0, y: 0, width: 1, height: 1)
             return
         }
-        normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         roiActive = true
         normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
         if sendVideo || sendAudio {
@@ -125,48 +101,31 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func setUseAdpcmAudio(_ enabled: Bool) {
-        audioQueue.async { [weak self] in
-            self?.useAdpcmAudio = enabled
-            self?.adpcmStepIndex = 0
-            self?.downlinkVadHangoverSamples = 0
-        }
-    }
-
-    func resetCrop() {
-        normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    func resetState() {
         roiActive = false
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         showsCursor = true
-        videoCodec = .jpeg
         h264Encoder.invalidate()
+        audioQueue.async { [weak self] in
+            self?.adpcmStepIndex = 0
+            self?.downlinkVadHangoverSamples = 0
+        }
         stateLock.lock()
         appliedRoiActive = false
         appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        appliedVideoCodec = .jpeg
         stateLock.unlock()
     }
 
-    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil, codec: VideoCodec? = nil) {
+    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil) {
         sendVideo = screen
         sendAudio = downlinkAudio
-        jpegQuality = CGFloat(min(max(quality, 0.15), 0.9))
+        streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
         let clampedFPS = min(max(fps, 1), 30)
         let clampedWidth = min(max(width, 320), 1920)
         lastFPS = clampedFPS
         lastWidth = clampedWidth
         if let showsCursor {
             self.showsCursor = showsCursor
-        }
-        if let codec {
-            if self.videoCodec != codec {
-                self.videoCodec = codec
-                if codec == .h264 {
-                    h264Encoder.requestKeyFrame()
-                } else {
-                    h264Encoder.invalidate()
-                }
-            }
         }
         minInterval = 1.0 / Double(clampedFPS)
 
@@ -187,10 +146,8 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let targetWidth = lastWidth
         let wantRoi = roiActive
         let roiRect = normalizedRoiRect
-        let cropRect = normalizedCropRect
-        let baseQuality = jpegQuality
+        let baseQuality = streamQuality
         let captureCursor = showsCursor
-        let targetCodec = videoCodec
         reconfigureTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.startOrReconfigure(
@@ -199,10 +156,8 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 targetWidth: targetWidth,
                 wantRoi: wantRoi,
                 roiRect: roiRect,
-                cropRect: cropRect,
                 baseQuality: baseQuality,
                 captureCursor: captureCursor,
-                codec: targetCodec,
                 forceFilterUpdate: forceFilterUpdate
             )
         }
@@ -214,10 +169,8 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         targetWidth: Int,
         wantRoi: Bool,
         roiRect: CGRect,
-        cropRect: CGRect,
         baseQuality: CGFloat,
         captureCursor: Bool,
-        codec: VideoCodec,
         forceFilterUpdate: Bool
     ) async {
         do {
@@ -242,7 +195,6 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             let scaledH: Int
             let nextAppliedRoiActive: Bool
             let nextAppliedRoiRect: CGRect
-            let nextQuality: CGFloat
 
             if wantRoi {
                 let rawX = floor(displayW * roiRect.origin.x)
@@ -268,34 +220,20 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     width: srcW / displayW,
                     height: srcH / displayH
                 )
-                nextQuality = min(0.80, max(baseQuality + 0.15, 0.65))
             } else {
-                let isCropped = cropRect.width < 0.995 || cropRect.height < 0.995
-                let aspect: Double
-                if isCropped {
-                    let srcX = displayW * cropRect.origin.x
-                    let srcY = displayH * cropRect.origin.y
-                    let srcW = max(64.0, displayW * cropRect.width)
-                    let srcH = max(64.0, displayH * cropRect.height)
-                    config.sourceRect = CGRect(x: srcX, y: srcY, width: srcW, height: srcH)
-                    aspect = srcH / max(srcW, 1.0)
-                } else {
-                    config.sourceRect = .zero
-                    aspect = displayH / displayW
-                }
+                config.sourceRect = .zero
+                let aspect = displayH / displayW
                 scaledW = (targetWidth / 2) * 2
                 scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
                 nextAppliedRoiActive = false
                 nextAppliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-                nextQuality = baseQuality
             }
 
-            let useH264Now = (codec == .h264 && !wantRoi)
             config.width = scaledW
             config.height = scaledH
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             config.queueDepth = 3
-            config.pixelFormat = useH264Now ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             config.showsCursor = captureCursor
             config.capturesAudio = captureAudio
             config.excludesCurrentProcessAudio = true
@@ -313,14 +251,11 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                         try await existing.updateContentFilter(filter)
                     }
                     try await existing.updateConfiguration(config)
-                    if useH264Now {
-                        h264Encoder.requestKeyFrame()
-                    }
+                    h264Encoder.requestKeyFrame()
                     stateLock.withLock {
                         appliedRoiActive = nextAppliedRoiActive
                         appliedRoiRect = nextAppliedRoiRect
-                        appliedJpegQuality = nextQuality
-                        appliedVideoCodec = codec
+                        appliedQuality = baseQuality
                         appliedWidth = scaledW
                         appliedHeight = scaledH
                         appliedFPS = fps
@@ -336,14 +271,11 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
 
-            if useH264Now {
-                h264Encoder.requestKeyFrame()
-            }
+            h264Encoder.requestKeyFrame()
             stateLock.withLock {
                 appliedRoiActive = nextAppliedRoiActive
                 appliedRoiRect = nextAppliedRoiRect
-                appliedJpegQuality = nextQuality
-                appliedVideoCodec = codec
+                appliedQuality = baseQuality
                 appliedWidth = scaledW
                 appliedHeight = scaledH
                 appliedFPS = fps
@@ -408,8 +340,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             lastFrameTime = now
             let isRoi = appliedRoiActive
             let roiRect = appliedRoiRect
-            let quality = appliedJpegQuality
-            let codec = appliedVideoCodec
+            let quality = appliedQuality
             let targetW = appliedWidth
             let targetH = appliedHeight
             let targetFPS = appliedFPS
@@ -419,7 +350,6 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 isRoi: isRoi,
                 roiRect: roiRect,
                 quality: quality,
-                codec: codec,
                 width: targetW,
                 height: targetH,
                 fps: targetFPS
@@ -437,37 +367,24 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         isRoi: Bool,
         roiRect: CGRect,
         quality: CGFloat,
-        codec: VideoCodec,
         width: Int,
         height: Int,
         fps: Int
     ) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        if codec == .h264 && !isRoi {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let bufW = CVPixelBufferGetWidth(imageBuffer)
-            let bufH = CVPixelBufferGetHeight(imageBuffer)
-            h264Encoder.encode(
-                pixelBuffer: imageBuffer,
-                presentationTimeStamp: pts,
-                width: bufW > 0 ? bufW : width,
-                height: bufH > 0 ? bufH : height,
-                fps: fps,
-                quality: quality
-            )
-            return
-        }
-        let ciImage = CIImage(cvImageBuffer: imageBuffer)
-        let options: [CIImageRepresentationOption: Any] = [
-            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality
-        ]
-        if let jpegData = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) {
-            if isRoi {
-                onRoiVideoFrame?(roiRect, jpegData)
-            } else {
-                onVideoFrame?(jpegData)
-            }
-        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let bufW = CVPixelBufferGetWidth(imageBuffer)
+        let bufH = CVPixelBufferGetHeight(imageBuffer)
+        h264Encoder.encode(
+            pixelBuffer: imageBuffer,
+            presentationTimeStamp: pts,
+            width: bufW > 0 ? bufW : width,
+            height: bufH > 0 ? bufH : height,
+            fps: fps,
+            quality: quality,
+            isRoi: isRoi,
+            roiRect: roiRect
+        )
     }
 
     private func handleAudioSample(_ sampleBuffer: CMSampleBuffer) {
@@ -579,18 +496,9 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        if useAdpcmAudio {
-            let adpcmData = ImaAdpcmCodec.encode(outSamples, stepIndex: &adpcmStepIndex)
-            if !adpcmData.isEmpty {
-                onAudioADPCM?(adpcmData)
-            }
-        } else {
-            var leSamples = outSamples
-            for idx in leSamples.indices {
-                leSamples[idx] = leSamples[idx].littleEndian
-            }
-            let pcmData = leSamples.withUnsafeBytes { Data($0) }
-            onAudioPCM16LE?(pcmData)
+        let adpcmData = ImaAdpcmCodec.encode(outSamples, stepIndex: &adpcmStepIndex)
+        if !adpcmData.isEmpty {
+            onAudioADPCM?(adpcmData)
         }
     }
 

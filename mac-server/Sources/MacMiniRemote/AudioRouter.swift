@@ -159,47 +159,6 @@ final class AudioRouter {
         }
     }
 
-    /// Enqueues raw 16kHz mono signed 16-bit little-endian PCM data into BlackHole 2ch.
-    func enqueuePCM16LE(_ data: Data) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if !self.isStarted {
-                _ = self.configureUnlockedIfNeeded()
-                guard self.isStarted else { return }
-            }
-            // Drop excess packets if network jitter causes backlog, keeping latency low
-            if self.pendingBuffers >= self.maxPendingBuffers {
-                return
-            }
-
-            let sampleCount = data.count / 2
-            guard sampleCount > 0,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.inputFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
-                  let floatChannel = buffer.floatChannelData?[0] else { return }
-
-            buffer.frameLength = AVAudioFrameCount(sampleCount)
-            data.withUnsafeBytes { rawBuf in
-                let int16Ptr = rawBuf.bindMemory(to: Int16.self)
-                let scale: Float = 1.0 / 32768.0
-                for i in 0..<sampleCount {
-                    let sample = Int16(littleEndian: int16Ptr[i])
-                    floatChannel[i] = Float(sample) * scale
-                }
-            }
-
-            self.pendingBuffers += 1
-            if !self.playerNode.isPlaying {
-                self.playerNode.play()
-            }
-            self.playerNode.scheduleBuffer(buffer) { [weak self] in
-                self?.queue.async {
-                    guard let self else { return }
-                    self.pendingBuffers = max(0, self.pendingBuffers - 1)
-                }
-            }
-        }
-    }
-
     /// Decodes a self-contained 16kHz mono IMA-ADPCM packet directly into Float32 and enqueues into BlackHole 2ch.
     func enqueueADPCM(_ data: Data) {
         queue.async { [weak self] in

@@ -17,15 +17,11 @@ import {
   ScrollMessage,
   SelectDisplayMessage,
   ServerHelloMessage,
-  SetCropMessage,
   SetRoiMessage,
   StreamConfigMessage,
-  TAG_DOWNLINK_AUDIO,
   TAG_DOWNLINK_AUDIO_ADPCM,
-  TAG_SCREEN_FRAME,
   TAG_SCREEN_H264_FRAME,
-  TAG_SCREEN_ROI_FRAME,
-  TAG_UPLINK_AUDIO,
+  TAG_SCREEN_H264_ROI_FRAME,
   TAG_UPLINK_AUDIO_ADPCM,
   TextMessage
 } from './Protocol';
@@ -47,11 +43,18 @@ export interface RemoteClientCallbacks {
   onDisconnected: (reason: string) => void;
   onHello: (info: ServerHelloMessage) => void;
   onVersionMismatch?: (message: string) => void;
-  onDownlinkAudio: (pcm: ArrayBuffer) => void;
-  onDownlinkAudioAdpcm?: (adpcm: ArrayBuffer) => void;
-  onScreenFrame: (jpeg: ArrayBuffer) => void;
-  onScreenRoiFrame?: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => void;
-  onScreenH264Frame?: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
+  onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
+  onScreenH264Frame: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
+  onScreenH264RoiFrame: (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    annexB: ArrayBuffer,
+    isKeyFrame: boolean,
+    width: number,
+    height: number
+  ) => void;
   onTrafficStats?: (stats: TrafficStats) => void;
 }
 
@@ -281,22 +284,8 @@ export class RemoteClient {
     }
     const bytes = new Uint8Array(buf);
     const tag = bytes[0];
-    if (tag === TAG_DOWNLINK_AUDIO) {
-      this.callbacks.onDownlinkAudio(buf.slice(1));
-    } else if (tag === TAG_DOWNLINK_AUDIO_ADPCM) {
-      this.callbacks.onDownlinkAudioAdpcm?.(buf.slice(1));
-    } else if (tag === TAG_SCREEN_FRAME) {
-      this.callbacks.onScreenFrame(buf.slice(1));
-    } else if (tag === TAG_SCREEN_ROI_FRAME) {
-      if (buf.byteLength <= 17) {
-        return;
-      }
-      const view = new DataView(buf, 1, 16);
-      const x = view.getFloat32(0, true);
-      const y = view.getFloat32(4, true);
-      const w = view.getFloat32(8, true);
-      const h = view.getFloat32(12, true);
-      this.callbacks.onScreenRoiFrame?.(x, y, w, h, buf.slice(17));
+    if (tag === TAG_DOWNLINK_AUDIO_ADPCM) {
+      this.callbacks.onDownlinkAudioAdpcm(buf.slice(1));
     } else if (tag === TAG_SCREEN_H264_FRAME) {
       if (buf.byteLength <= 6) {
         return;
@@ -306,7 +295,21 @@ export class RemoteClient {
       const view = new DataView(buf, 2, 4);
       const width = view.getUint16(0, true);
       const height = view.getUint16(2, true);
-      this.callbacks.onScreenH264Frame?.(buf.slice(6), isKeyFrame, width, height);
+      this.callbacks.onScreenH264Frame(buf.slice(6), isKeyFrame, width, height);
+    } else if (tag === TAG_SCREEN_H264_ROI_FRAME) {
+      if (buf.byteLength <= 22) {
+        return;
+      }
+      const flags = bytes[1];
+      const isKeyFrame = (flags & 0x01) !== 0;
+      const view = new DataView(buf, 2, 20);
+      const width = view.getUint16(0, true);
+      const height = view.getUint16(2, true);
+      const x = view.getFloat32(4, true);
+      const y = view.getFloat32(8, true);
+      const w = view.getFloat32(12, true);
+      const h = view.getFloat32(16, true);
+      this.callbacks.onScreenH264RoiFrame(x, y, w, h, buf.slice(22), isKeyFrame, width, height);
     }
   }
 
@@ -323,12 +326,11 @@ export class RemoteClient {
     });
   }
 
-  public sendUplinkAudio(payload: ArrayBuffer, isAdpcm: boolean = false): void {
+  public sendUplinkAudio(adpcmPayload: ArrayBuffer): void {
     if (!this.connected || this.ws === null) {
       return;
     }
-    const tag = isAdpcm ? TAG_UPLINK_AUDIO_ADPCM : TAG_UPLINK_AUDIO;
-    const packet = packBinaryMessage(tag, payload);
+    const packet = packBinaryMessage(TAG_UPLINK_AUDIO_ADPCM, adpcmPayload);
     this.recordTx(packet.byteLength);
     this.ws.send(packet, (err: BusinessError) => {
       if (err) {
@@ -396,10 +398,9 @@ export class RemoteClient {
     screen: boolean,
     downlinkAudio: boolean,
     fps: number = 15,
-    quality: number = 0.55,
+    quality: number = 0.50,
     width: number = 1280,
-    showsCursor: boolean = true,
-    codec: string = 'jpeg'
+    showsCursor: boolean = true
   ): void {
     const msg: StreamConfigMessage = {
       type: 'stream_config',
@@ -408,8 +409,7 @@ export class RemoteClient {
       fps,
       quality,
       width,
-      showsCursor,
-      codec
+      showsCursor
     };
     this.sendJson(msg);
   }
@@ -423,17 +423,6 @@ export class RemoteClient {
     const msg: SelectDisplayMessage = {
       type: 'select_display',
       index
-    };
-    this.sendJson(msg);
-  }
-
-  public sendSetCrop(x: number, y: number, w: number, h: number): void {
-    const msg: SetCropMessage = {
-      type: 'set_crop',
-      x,
-      y,
-      w,
-      h
     };
     this.sendJson(msg);
   }

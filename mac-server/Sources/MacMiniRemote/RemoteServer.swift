@@ -2,21 +2,18 @@ import Foundation
 import Network
 
 enum BinaryPacketTag: UInt8 {
-    case uplinkAudio = 0x01         // Pad Mic -> Mac BlackHole 2ch (16kHz mono PCM16LE)
-    case downlinkAudio = 0x02       // Mac System Audio -> Pad Speaker (16kHz mono PCM16LE)
-    case screenFrame = 0x03         // Mac Screen -> Pad Viewer (Full-screen JPEG)
-    case screenRoiFrame = 0x04      // Mac Screen ROI -> Pad Viewer (16B Float32LE rect + HD JPEG)
     case uplinkAudioAdpcm = 0x05    // Pad Mic -> Mac BlackHole 2ch (16kHz mono IMA-ADPCM)
     case downlinkAudioAdpcm = 0x06  // Mac System Audio -> Pad Speaker (16kHz mono IMA-ADPCM)
     case screenH264Frame = 0x07     // Mac Screen -> Pad Viewer (flags:1B + width:2B + height:2B + Annex-B H.264)
+    case screenH264RoiFrame = 0x08  // Mac Screen ROI -> Pad Viewer (flags:1B + width:2B + height:2B + 16B Float32LE rect + Annex-B H.264)
 }
 
 final class RemoteServer {
     /// Semantic version (MAJOR.MINOR.PATCH).
     /// Same MAJOR version guarantees protocol compatibility between Pad and Server.
     /// Bump MAJOR only for breaking protocol changes.
-    static let appVersion = "1.6.0"
-    static let protocolMajor = 1
+    static let appVersion = "2.0.0"
+    static let protocolMajor = 2
 
     private var listener: NWListener?
     private var activeConnection: NWConnection?
@@ -47,20 +44,13 @@ final class RemoteServer {
     private var clientWantsScreen = false
     private var clientWantsDownlinkAudio = false
     private var clientShowsCursor = true
-    private var clientVideoCodec: ScreenAudioStreamer.VideoCodec = .jpeg
 
     init() {
-        streamer.onVideoFrame = { [weak self] jpegData in
-            self?.sendVideoFrame(jpegData)
-        }
-        streamer.onRoiVideoFrame = { [weak self] rect, jpegData in
-            self?.sendRoiVideoFrame(rect: rect, jpegData: jpegData)
-        }
         streamer.onH264Frame = { [weak self] h264Data, isKeyFrame, width, height in
             self?.sendH264Frame(h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
-        streamer.onAudioPCM16LE = { [weak self] pcmData in
-            self?.sendBinary(tag: .downlinkAudio, payload: pcmData)
+        streamer.onH264RoiFrame = { [weak self] rect, h264Data, isKeyFrame, width, height in
+            self?.sendH264RoiFrame(rect: rect, annexBData: h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
         streamer.onAudioADPCM = { [weak self] adpcmData in
             self?.sendBinary(tag: .downlinkAudioAdpcm, payload: adpcmData)
@@ -148,14 +138,12 @@ final class RemoteServer {
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
                     self.clientShowsCursor = true
-                    self.clientVideoCodec = .jpeg
                     self.sendLock.withLock {
                         self.videoInFlight = false
                         self.waitingForH264KeyFrame = true
                     }
                     self.inputController.releaseAllInputs()
-                    self.streamer.setUseAdpcmAudio(false)
-                    self.streamer.resetCrop()
+                    self.streamer.resetState()
                     Task { await self.streamer.stop() }
                     self.notifyState(status: "等待 MatePad 连接")
                 }
@@ -267,13 +255,7 @@ final class RemoteServer {
             if let showsCursor = json["showsCursor"] as? Bool {
                 clientShowsCursor = showsCursor
             }
-            if let codecStr = json["codec"] as? String,
-               let parsedCodec = ScreenAudioStreamer.VideoCodec(rawValue: codecStr) {
-                clientVideoCodec = parsedCodec
-            } else {
-                clientVideoCodec = .jpeg
-            }
-            if clientVideoCodec == .h264 && screen {
+            if screen {
                 sendLock.withLock {
                     waitingForH264KeyFrame = true
                 }
@@ -288,8 +270,7 @@ final class RemoteServer {
                 fps: streamFPS,
                 quality: streamQuality,
                 width: streamWidth,
-                showsCursor: clientShowsCursor,
-                codec: clientVideoCodec
+                showsCursor: clientShowsCursor
             )
 
         case "request_keyframe":
@@ -301,13 +282,6 @@ final class RemoteServer {
         case "select_display":
             let index = json["index"] as? Int ?? 0
             selectDisplay(index: index, notify: conn)
-
-        case "set_crop":
-            let x = json["x"] as? Double ?? 0
-            let y = json["y"] as? Double ?? 0
-            let w = json["w"] as? Double ?? 1
-            let h = json["h"] as? Double ?? 1
-            streamer.setCrop(x: x, y: y, width: w, height: h)
 
         case "set_roi":
             let active = json["active"] as? Bool ?? false
@@ -335,8 +309,6 @@ final class RemoteServer {
                     conn.cancel()
                 }
             } else {
-                let supportsAdpcm = Self.isVersionAtLeast(clientVer, minMajor: 1, minMinor: 4)
-                streamer.setUseAdpcmAudio(supportsAdpcm)
                 notifyState(status: "MatePad 已连接 (v\(clientVer))")
             }
 
@@ -351,10 +323,6 @@ final class RemoteServer {
     private func handleBinaryMessage(_ data: Data) {
         guard data.count > 1, let tag = BinaryPacketTag(rawValue: data[data.startIndex]) else { return }
         switch tag {
-        case .uplinkAudio:
-            let pcm = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
-            audioRouter.enqueuePCM16LE(pcm)
-            onUplinkActivity?()
         case .uplinkAudioAdpcm:
             let adpcm = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
             audioRouter.enqueueADPCM(adpcm)
@@ -377,8 +345,7 @@ final class RemoteServer {
                     fps: self.streamFPS,
                     quality: self.streamQuality,
                     width: self.streamWidth,
-                    showsCursor: self.clientShowsCursor,
-                    codec: self.clientVideoCodec
+                    showsCursor: self.clientShowsCursor
                 )
             }
         }
@@ -419,8 +386,6 @@ final class RemoteServer {
             "host": Host.current().localizedName ?? "Mac mini",
             "serverVersion": Self.appVersion,
             "protocolMajor": Self.protocolMajor,
-            "audioCodec": "ima_adpcm",
-            "videoCodecs": ["h264", "jpeg"],
             "screenWidth": activeDisplay?.width ?? 1920,
             "screenHeight": activeDisplay?.height ?? 1080,
             "activeDisplayIndex": safeIdx,
@@ -438,62 +403,6 @@ final class RemoteServer {
         let meta = NWProtocolWebSocket.Metadata(opcode: .text)
         let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
         conn.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
-    }
-
-    private func sendVideoFrame(_ jpegData: Data) {
-        guard let conn = activeConnection, isClientConnected else { return }
-        sendLock.lock()
-        if videoInFlight {
-            sendLock.unlock()
-            return // Drop frame if previous frame is still transmitting
-        }
-        videoInFlight = true
-        sendLock.unlock()
-
-        var packet = Data(capacity: jpegData.count + 1)
-        packet.append(BinaryPacketTag.screenFrame.rawValue)
-        packet.append(jpegData)
-
-        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-        let context = NWConnection.ContentContext(identifier: "video", metadata: [meta])
-        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.sendLock.lock()
-            self.videoInFlight = false
-            self.sendLock.unlock()
-        })
-    }
-
-    private func sendRoiVideoFrame(rect: CGRect, jpegData: Data) {
-        guard let conn = activeConnection, isClientConnected else { return }
-        sendLock.lock()
-        if videoInFlight {
-            sendLock.unlock()
-            return // Drop frame if previous frame is still transmitting
-        }
-        videoInFlight = true
-        sendLock.unlock()
-
-        var packet = Data(capacity: jpegData.count + 17)
-        packet.append(BinaryPacketTag.screenRoiFrame.rawValue)
-        var fx = Float(rect.origin.x).bitPattern.littleEndian
-        var fy = Float(rect.origin.y).bitPattern.littleEndian
-        var fw = Float(rect.size.width).bitPattern.littleEndian
-        var fh = Float(rect.size.height).bitPattern.littleEndian
-        withUnsafeBytes(of: &fx) { packet.append(contentsOf: $0) }
-        withUnsafeBytes(of: &fy) { packet.append(contentsOf: $0) }
-        withUnsafeBytes(of: &fw) { packet.append(contentsOf: $0) }
-        withUnsafeBytes(of: &fh) { packet.append(contentsOf: $0) }
-        packet.append(jpegData)
-
-        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-        let context = NWConnection.ContentContext(identifier: "video_roi", metadata: [meta])
-        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.sendLock.lock()
-            self.videoInFlight = false
-            self.sendLock.unlock()
-        })
     }
 
     private func sendH264Frame(_ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
@@ -535,6 +444,52 @@ final class RemoteServer {
         })
     }
 
+    private func sendH264RoiFrame(rect: CGRect, annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
+        guard let conn = activeConnection, isClientConnected else { return }
+        sendLock.lock()
+        if waitingForH264KeyFrame && !isKeyFrame {
+            sendLock.unlock()
+            return
+        }
+        if videoInFlight {
+            waitingForH264KeyFrame = true
+            sendLock.unlock()
+            streamer.requestKeyFrame()
+            return
+        }
+        videoInFlight = true
+        if isKeyFrame {
+            waitingForH264KeyFrame = false
+        }
+        sendLock.unlock()
+
+        var packet = Data(capacity: annexBData.count + 22)
+        packet.append(BinaryPacketTag.screenH264RoiFrame.rawValue)
+        packet.append(isKeyFrame ? 0x01 : 0x00)
+        var wLE = UInt16(clamping: width).littleEndian
+        var hLE = UInt16(clamping: height).littleEndian
+        var fx = Float(rect.origin.x).bitPattern.littleEndian
+        var fy = Float(rect.origin.y).bitPattern.littleEndian
+        var fw = Float(rect.size.width).bitPattern.littleEndian
+        var fh = Float(rect.size.height).bitPattern.littleEndian
+        withUnsafeBytes(of: &wLE) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &hLE) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fx) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fy) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fw) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fh) { packet.append(contentsOf: $0) }
+        packet.append(annexBData)
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "video_h264_roi", metadata: [meta])
+        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.sendLock.lock()
+            self.videoInFlight = false
+            self.sendLock.unlock()
+        })
+    }
+
     private func sendBinary(tag: BinaryPacketTag, payload: Data) {
         guard let conn = activeConnection, isClientConnected else { return }
         var packet = Data(capacity: payload.count + 1)
@@ -548,12 +503,5 @@ final class RemoteServer {
 
     private func notifyState(status: String) {
         onStateChange?(isRunning, isClientConnected, status)
-    }
-
-    private static func isVersionAtLeast(_ version: String, minMajor: Int, minMinor: Int) -> Bool {
-        let parts = version.split(separator: ".")
-        let major = parts.count > 0 ? (Int(parts[0]) ?? 0) : 0
-        let minor = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
-        return major > minMajor || (major == minMajor && minor >= minMinor)
     }
 }

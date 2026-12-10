@@ -1,8 +1,8 @@
 // Semantic version (MAJOR.MINOR.PATCH).
 // Same MAJOR version guarantees protocol compatibility between Pad and Server.
 // Bump MAJOR only when making breaking protocol changes.
-export const APP_VERSION: string = '1.6.0';
-export const PROTOCOL_MAJOR: number = 1;
+export const APP_VERSION: string = '2.0.0';
+export const PROTOCOL_MAJOR: number = 2;
 
 export function parseMajorVersion(version?: string, explicitMajor?: number): number {
   if (explicitMajor !== undefined && explicitMajor > 0) {
@@ -17,26 +17,10 @@ export function parseMajorVersion(version?: string, explicitMajor?: number): num
   return 1;
 }
 
-export function isVersionAtLeast(version: string | undefined, minMajor: number, minMinor: number): boolean {
-  if (version === undefined || version.length === 0) {
-    return false;
-  }
-  const parts = version.split('.');
-  const major = Number.parseInt(parts[0] ?? '0', 10);
-  const minor = Number.parseInt(parts[1] ?? '0', 10);
-  if (Number.isNaN(major) || Number.isNaN(minor)) {
-    return false;
-  }
-  return major > minMajor || (major === minMajor && minor >= minMinor);
-}
-
-export const TAG_UPLINK_AUDIO: number = 0x01;
-export const TAG_DOWNLINK_AUDIO: number = 0x02;
-export const TAG_SCREEN_FRAME: number = 0x03;
-export const TAG_SCREEN_ROI_FRAME: number = 0x04;
 export const TAG_UPLINK_AUDIO_ADPCM: number = 0x05;
 export const TAG_DOWNLINK_AUDIO_ADPCM: number = 0x06;
 export const TAG_SCREEN_H264_FRAME: number = 0x07;
+export const TAG_SCREEN_H264_ROI_FRAME: number = 0x08;
 
 export interface RemoteDisplayInfo {
   index: number;
@@ -50,8 +34,6 @@ export interface ServerHelloMessage {
   host?: string;
   serverVersion?: string;
   protocolMajor?: number;
-  audioCodec?: string;
-  videoCodecs?: string[];
   screenWidth?: number;
   screenHeight?: number;
   activeDisplayIndex?: number;
@@ -133,19 +115,10 @@ export interface StreamConfigMessage {
   quality: number;
   width: number;
   showsCursor?: boolean;
-  codec?: string;
 }
 
 export interface RequestKeyFrameMessage {
   type: string;
-}
-
-export interface SetCropMessage {
-  type: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
 }
 
 export interface SetRoiMessage {
