@@ -48,16 +48,16 @@ interface StreamQualityPreset {
 }
 
 const STREAM_PRESETS: StreamQualityPreset[] = [
-  { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.35 },
-  { id: 'clear1fps', label: '1F清晰', width: 1280, fps: 1, quality: 0.45 },
-  { id: 'balanced', label: '均衡', width: 1280, fps: 4, quality: 0.50 },
-  { id: 'smooth', label: '流畅', width: 1280, fps: 15, quality: 0.55 },
+  { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.45 },
+  { id: 'clear1fps', label: '1F清晰', width: 1280, fps: 1, quality: 0.60 },
+  { id: 'balanced', label: '均衡', width: 1280, fps: 4, quality: 0.60 },
+  { id: 'smooth', label: '流畅', width: 1280, fps: 15, quality: 0.60 },
   { id: 'hd', label: '高清流畅', width: 1600, fps: 15, quality: 0.60 }
 ];
 
 const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920];
 const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15];
-const STREAM_QUALITY_OPTIONS: number[] = [0.30, 0.45, 0.60, 0.75];
+const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75];
 
 const QUICK_HOSTS: QuickHostItem[] = [
   { label: '办公室', address: '192.168.31.30:8765' },
@@ -143,7 +143,7 @@ struct Index {
   @State streamMode: string = 'balanced';
   @State streamWidth: number = 1280;
   @State streamFps: number = 4;
-  @State streamQuality: number = 0.50;
+  @State streamQuality: number = 0.60;
 
   // Touchpad & input states
   @State dragLocked: boolean = false;
