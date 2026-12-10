@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Hello MatePad entry module",
   "dependencies": {
-    "libh264decoder.so": "file:./src/main/cpp/types/libh264decoder"
+    "libh264decoder.so": "file:./src/main/cpp/types/libh264decoder",
+    "libsshtunnel.so": "file:./src/main/cpp/types/libsshtunnel"
   }
 }

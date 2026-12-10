@@ -14,6 +14,13 @@ import {
   ServerHelloMessage
 } from '../services/Protocol';
 import { RemoteClient, TrafficStats } from '../services/RemoteClient';
+import {
+  DEFAULT_REMOTE_PORT,
+  DEFAULT_SSH_PORT,
+  SshProfile,
+  SshProfileStore
+} from '../services/SshProfileStore';
+import { SshTunnelService } from '../services/SshTunnelService';
 
 interface ShortcutItem {
   label: string;
@@ -82,6 +89,16 @@ const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 struct Index {
   // Connection states
   @State serverAddress: string = QUICK_HOSTS[0].address;
+  @State connectionMode: string = 'direct'; // 'direct' | 'ssh'
+  @State sshHost: string = '';
+  @State sshPortText: string = `${DEFAULT_SSH_PORT}`;
+  @State sshUsername: string = '';
+  @State sshPrivateKey: string = '';
+  @State sshPassphrase: string = '';
+  @State sshRemotePortText: string = `${DEFAULT_REMOTE_PORT}`;
+  @State sshHostFingerprint: string = '';
+  @State sshConnecting: boolean = false;
+  @State sshErrorText: string = '';
   @State isConnected: boolean = false;
   @State statusText: string = '未连接';
   @State hostName: string = 'Mac mini';
@@ -151,6 +168,9 @@ struct Index {
   @State totalTrafficBytes: number = 0;
 
   private client: RemoteClient | null = null;
+  private sshTunnel: SshTunnelService | null = null;
+  private sshProfileStore: SshProfileStore | null = null;
+  private activeViaSsh: boolean = false;
   private audioBridge: AudioBridge = new AudioBridge();
   private displayControllers: XComponentController[] = [
     new XComponentController(),
@@ -222,14 +242,64 @@ struct Index {
         }
       }
     });
+    this.sshProfileStore = new SshProfileStore(this.getAbilityContext());
+    this.sshProfileStore.load().then((profile: SshProfile) => {
+      this.sshHost = profile.host;
+      this.sshPortText = `${profile.port}`;
+      this.sshUsername = profile.username;
+      this.sshPrivateKey = profile.privateKey;
+      this.sshPassphrase = profile.passphrase;
+      this.sshRemotePortText = `${profile.remotePort}`;
+      this.sshHostFingerprint = profile.hostFingerprint;
+    });
+    this.sshTunnel = new SshTunnelService({
+      onReady: (localPort: number) => {
+        if (!this.activeViaSsh) {
+          return;
+        }
+        this.statusText = 'SSH 隧道就绪，连接服务...';
+        this.client?.connect(`127.0.0.1:${localPort}`);
+      },
+      onHostFingerprint: (fingerprint: string) => {
+        if (this.sshHostFingerprint.trim().length === 0 && fingerprint.length > 0) {
+          this.sshHostFingerprint = fingerprint;
+          this.persistSshProfile();
+        }
+      },
+      onError: (message: string) => {
+        this.sshErrorText = message;
+      },
+      onDisconnected: (reason: string) => {
+        const wasActive = this.activeViaSsh || this.sshConnecting;
+        this.activeViaSsh = false;
+        this.sshConnecting = false;
+        if (this.isConnected) {
+          this.releaseAllRemoteInputs();
+          this.stopAllAudio();
+          this.client?.disconnect();
+          this.isConnected = false;
+        }
+        if (wasActive) {
+          this.statusText = reason;
+          this.sshErrorText = reason;
+        }
+      }
+    });
     this.client = new RemoteClient({
       onConnected: () => {
         this.isConnected = true;
-        this.statusText = '已连接';
+        this.sshConnecting = false;
+        this.sshErrorText = '';
+        this.statusText = this.activeViaSsh ? '已连接 (SSH)' : '已连接';
         this.syncStreamConfig();
       },
       onDisconnected: (reason: string) => {
         this.isConnected = false;
+        this.sshConnecting = false;
+        if (this.activeViaSsh) {
+          this.activeViaSsh = false;
+          this.sshTunnel?.stop();
+        }
         this.statusText = reason;
         this.hostSummary = '';
         this.hasPermissionWarn = false;
@@ -267,11 +337,7 @@ struct Index {
         const serverVer = info.serverVersion ?? '1.0.0';
         const serverMajor = parseMajorVersion(serverVer, info.protocolMajor);
         if (serverMajor !== PROTOCOL_MAJOR) {
-          this.statusText = `版本不兼容：Pad v${APP_VERSION} ↔ Server v${serverVer}`;
-          this.hostSummary = '';
-          this.isConnected = false;
-          this.stopAllAudio();
-          this.client?.disconnect();
+          this.disconnectAll(`版本不兼容：Pad v${APP_VERSION} ↔ Server v${serverVer}`);
           return;
         }
         this.hostName = info.host ?? 'Mac mini';
@@ -308,11 +374,7 @@ struct Index {
         this.syncStreamConfig();
       },
       onVersionMismatch: (message: string) => {
-        this.statusText = message;
-        this.hostSummary = '';
-        this.isConnected = false;
-        this.stopAllAudio();
-        this.client?.disconnect();
+        this.disconnectAll(message);
       },
       onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => {
         this.audioBridge.enqueueDownlinkAdpcm(adpcm);
@@ -416,7 +478,10 @@ struct Index {
     this.clearHudHideTimer();
     this.clearRoiDebounce();
     this.stopAllAudio();
+    this.activeViaSsh = false;
+    this.sshConnecting = false;
     this.client?.disconnect();
+    this.sshTunnel?.dispose();
     h264Decoder.release();
     for (let i = 0; i < MAX_DISPLAY_SLOTS; i++) {
       this.displaySurfaceReady[i] = false;
@@ -583,15 +648,80 @@ struct Index {
     }
   }
 
+  private parsePortInput(raw: string, fallback: number): number {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 65535) {
+      return fallback;
+    }
+    return parsed;
+  }
+
+  private buildSshProfile(): SshProfile {
+    return {
+      host: this.sshHost.trim(),
+      port: this.parsePortInput(this.sshPortText, DEFAULT_SSH_PORT),
+      username: this.sshUsername.trim(),
+      privateKey: this.sshPrivateKey,
+      passphrase: this.sshPassphrase,
+      remotePort: this.parsePortInput(this.sshRemotePortText, DEFAULT_REMOTE_PORT),
+      hostFingerprint: this.sshHostFingerprint.trim()
+    };
+  }
+
+  private persistSshProfile(): void {
+    this.sshProfileStore?.save(this.buildSshProfile());
+  }
+
+  private disconnectAll(statusLabel: string): void {
+    this.releaseAllRemoteInputs();
+    this.stopAllAudio();
+    this.activeViaSsh = false;
+    this.sshConnecting = false;
+    this.client?.disconnect();
+    this.sshTunnel?.stop();
+    this.isConnected = false;
+    this.hostSummary = '';
+    this.statusText = statusLabel;
+  }
+
+  private connectViaSsh(): void {
+    const profile = this.buildSshProfile();
+    if (profile.host.length === 0) {
+      this.sshErrorText = '请输入外网 IP 或域名';
+      this.statusText = this.sshErrorText;
+      return;
+    }
+    if (profile.username.length === 0) {
+      this.sshErrorText = '请输入 SSH 用户名';
+      this.statusText = this.sshErrorText;
+      return;
+    }
+    if (profile.privateKey.trim().length === 0) {
+      this.sshErrorText = '请输入 SSH 私钥';
+      this.statusText = this.sshErrorText;
+      return;
+    }
+    this.sshPortText = `${profile.port}`;
+    this.sshRemotePortText = `${profile.remotePort}`;
+    this.persistSshProfile();
+    this.sshErrorText = '';
+    this.activeViaSsh = true;
+    this.sshConnecting = true;
+    this.statusText = '建立 SSH 隧道...';
+    this.sshTunnel?.start(profile);
+  }
+
   private toggleConnect(): void {
     this.dismissKeyboard();
-    if (this.isConnected) {
-      this.releaseAllRemoteInputs();
-      this.stopAllAudio();
-      this.client?.disconnect();
-      this.isConnected = false;
-      this.statusText = '已断开';
+    if (this.isConnected || this.sshConnecting) {
+      this.disconnectAll('已断开');
+      return;
+    }
+    if (this.connectionMode === 'ssh') {
+      this.connectViaSsh();
     } else {
+      this.activeViaSsh = false;
+      this.sshTunnel?.stop();
       this.statusText = '连接中...';
       this.client?.connect(this.serverAddress);
     }
@@ -600,20 +730,23 @@ struct Index {
   private selectQuickHost(address: string): void {
     this.dismissKeyboard();
     const target = address.trim();
-    if (this.isConnected && this.serverAddress.trim() === target) {
+    this.connectionMode = 'direct';
+    this.sshErrorText = '';
+    if (this.isConnected && !this.activeViaSsh && this.serverAddress.trim() === target) {
       this.closeOverlays();
       return;
     }
     this.serverAddress = target;
-    if (this.isConnected) {
-      this.releaseAllRemoteInputs();
-      this.stopAllAudio();
-      this.client?.disconnect();
-      this.isConnected = false;
-      this.hostSummary = '';
+    if (this.isConnected || this.sshConnecting || this.activeViaSsh) {
+      this.disconnectAll('连接中...');
     }
     this.statusText = '连接中...';
     this.client?.connect(this.serverAddress);
+  }
+
+  private selectSshMode(): void {
+    this.dismissKeyboard();
+    this.connectionMode = 'ssh';
   }
 
   private syncStreamConfig(): void {
@@ -2216,44 +2349,6 @@ struct Index {
       .alignItems(VerticalAlign.Center)
 
       Row({ space: 8 }) {
-        TextInput({ text: this.serverAddress, placeholder: 'Mac mini IP:8765' })
-          .layoutWeight(1)
-          .height(36)
-          .fontSize(13)
-          .fontColor('#F8FAFC')
-          .placeholderColor('#64748B')
-          .backgroundColor('#1E293B')
-          .borderRadius(8)
-          .padding({ left: 10, right: 10 })
-          .onFocus(() => {
-            this.keyboardFocused = true;
-          })
-          .onBlur(() => {
-            this.keyboardFocused = false;
-          })
-          .onChange((val: string) => {
-            this.serverAddress = val;
-          })
-          .onSubmit(() => {
-            this.dismissKeyboard();
-            if (!this.isConnected) {
-              this.toggleConnect();
-            }
-          })
-
-        Button(this.isConnected ? '断开' : '连接')
-          .height(36)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor(this.isConnected ? '#DC2626' : '#2563EB')
-          .fontColor('#FFFFFF')
-          .borderRadius(8)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.toggleConnect())
-      }
-      .width('100%')
-
-      Row({ space: 8 }) {
         Text('常用主机')
           .fontSize(12)
           .fontColor('#94A3B8')
@@ -2261,15 +2356,249 @@ struct Index {
           Button(item.label)
             .height(28)
             .fontSize(12)
-            .backgroundColor(this.serverAddress.trim() === item.address ? '#0284C7' : '#1E293B')
+            .backgroundColor(
+              this.connectionMode === 'direct' && this.serverAddress.trim() === item.address
+                ? '#0284C7'
+                : '#1E293B'
+            )
             .fontColor('#F8FAFC')
             .borderRadius(7)
             .padding({ left: 12, right: 12 })
             .onClick(() => this.selectQuickHost(item.address))
         }, (item: QuickHostItem) => item.address)
+        Button('SSH 隧道')
+          .height(28)
+          .fontSize(12)
+          .backgroundColor(this.connectionMode === 'ssh' ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(7)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.selectSshMode())
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+
+      if (this.connectionMode === 'direct') {
+        Row({ space: 8 }) {
+          TextInput({ text: this.serverAddress, placeholder: 'Mac mini IP:8765' })
+            .layoutWeight(1)
+            .height(36)
+            .fontSize(13)
+            .fontColor('#F8FAFC')
+            .placeholderColor('#64748B')
+            .backgroundColor('#1E293B')
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onFocus(() => {
+              this.keyboardFocused = true;
+            })
+            .onBlur(() => {
+              this.keyboardFocused = false;
+            })
+            .onChange((val: string) => {
+              this.serverAddress = val;
+            })
+            .onSubmit(() => {
+              this.dismissKeyboard();
+              if (!this.isConnected) {
+                this.toggleConnect();
+              }
+            })
+
+          Button(this.isConnected ? '断开' : '连接')
+            .height(36)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor(this.isConnected ? '#DC2626' : '#2563EB')
+            .fontColor('#FFFFFF')
+            .borderRadius(8)
+            .padding({ left: 14, right: 14 })
+            .onClick(() => this.toggleConnect())
+        }
+        .width('100%')
+      } else {
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            TextInput({ text: this.sshHost, placeholder: '外网 IP 或域名' })
+              .layoutWeight(1)
+              .height(34)
+              .fontSize(12)
+              .fontColor('#F8FAFC')
+              .placeholderColor('#64748B')
+              .backgroundColor('#1E293B')
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onFocus(() => {
+                this.keyboardFocused = true;
+              })
+              .onBlur(() => {
+                this.keyboardFocused = false;
+              })
+              .onChange((val: string) => {
+                if (val.trim() !== this.sshHost.trim()) {
+                  this.sshHostFingerprint = '';
+                }
+                this.sshHost = val;
+              })
+
+            TextInput({ text: this.sshPortText, placeholder: 'SSH 端口' })
+              .width(86)
+              .height(34)
+              .fontSize(12)
+              .type(InputType.Number)
+              .fontColor('#F8FAFC')
+              .placeholderColor('#64748B')
+              .backgroundColor('#1E293B')
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onFocus(() => {
+                this.keyboardFocused = true;
+              })
+              .onBlur(() => {
+                this.keyboardFocused = false;
+              })
+              .onChange((val: string) => {
+                if (val.trim() !== this.sshPortText.trim()) {
+                  this.sshHostFingerprint = '';
+                }
+                this.sshPortText = val;
+              })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            TextInput({ text: this.sshUsername, placeholder: 'SSH 用户名 (如 hk)' })
+              .layoutWeight(1)
+              .height(34)
+              .fontSize(12)
+              .fontColor('#F8FAFC')
+              .placeholderColor('#64748B')
+              .backgroundColor('#1E293B')
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onFocus(() => {
+                this.keyboardFocused = true;
+              })
+              .onBlur(() => {
+                this.keyboardFocused = false;
+              })
+              .onChange((val: string) => {
+                this.sshUsername = val;
+              })
+
+            TextInput({ text: this.sshRemotePortText, placeholder: '服务端口' })
+              .width(86)
+              .height(34)
+              .fontSize(12)
+              .type(InputType.Number)
+              .fontColor('#F8FAFC')
+              .placeholderColor('#64748B')
+              .backgroundColor('#1E293B')
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onFocus(() => {
+                this.keyboardFocused = true;
+              })
+              .onBlur(() => {
+                this.keyboardFocused = false;
+              })
+              .onChange((val: string) => {
+                this.sshRemotePortText = val;
+              })
+          }
+          .width('100%')
+
+          TextArea({
+            text: this.sshPrivateKey,
+            placeholder: 'SSH 私钥 (粘贴 PEM 原文或 Base64)'
+          })
+            .width('100%')
+            .height(74)
+            .fontSize(11)
+            .fontColor('#F8FAFC')
+            .placeholderColor('#64748B')
+            .backgroundColor('#1E293B')
+            .borderRadius(8)
+            .padding(8)
+            .onFocus(() => {
+              this.keyboardFocused = true;
+            })
+            .onBlur(() => {
+              this.keyboardFocused = false;
+            })
+            .onChange((val: string) => {
+              this.sshPrivateKey = val;
+            })
+
+          Row({ space: 8 }) {
+            TextInput({ text: this.sshPassphrase, placeholder: '私钥口令 (无则留空)' })
+              .layoutWeight(1)
+              .height(34)
+              .fontSize(12)
+              .type(InputType.Password)
+              .fontColor('#F8FAFC')
+              .placeholderColor('#64748B')
+              .backgroundColor('#1E293B')
+              .borderRadius(8)
+              .padding({ left: 10, right: 10 })
+              .onFocus(() => {
+                this.keyboardFocused = true;
+              })
+              .onBlur(() => {
+                this.keyboardFocused = false;
+              })
+              .onChange((val: string) => {
+                this.sshPassphrase = val;
+              })
+
+            Button(this.isConnected ? '断开' : (this.sshConnecting ? '取消' : 'SSH 连接'))
+              .height(34)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .backgroundColor(this.isConnected || this.sshConnecting ? '#DC2626' : '#2563EB')
+              .fontColor('#FFFFFF')
+              .borderRadius(8)
+              .padding({ left: 14, right: 14 })
+              .onClick(() => this.toggleConnect())
+          }
+          .width('100%')
+
+          if (this.sshHostFingerprint.length > 0) {
+            Row({ space: 6 }) {
+              Text(`已信任指纹: ${this.sshHostFingerprint}`)
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .fontSize(10)
+                .fontColor('#64748B')
+              Button('重置')
+                .height(22)
+                .fontSize(10)
+                .backgroundColor('#1E293B')
+                .fontColor('#94A3B8')
+                .borderRadius(5)
+                .padding({ left: 6, right: 6 })
+                .onClick(() => {
+                  this.sshHostFingerprint = '';
+                  this.persistSshProfile();
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+
+          if (this.sshErrorText.length > 0) {
+            Text(this.sshErrorText)
+              .fontSize(11)
+              .fontColor('#FCA5A5')
+              .width('100%')
+              .padding(8)
+              .backgroundColor('#450A0A')
+              .borderRadius(8)
+          }
+        }
+        .width('100%')
+      }
 
       if (this.hostSummary.length > 0) {
         Text(this.hostSummary)
@@ -2306,7 +2635,7 @@ struct Index {
       .width('100%')
       .alignItems(VerticalAlign.Center)
     }
-    .width(380)
+    .width(this.connectionMode === 'ssh' ? 408 : 380)
     .padding(14)
     .backgroundColor('#0F172AF2')
     .border({ width: 1, color: '#334155' })

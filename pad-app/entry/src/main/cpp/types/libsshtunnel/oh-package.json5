@@ -1,0 +1,6 @@
+{
+  "name": "libsshtunnel.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Native SSH local port forwarding backed by libssh2 + mbedTLS"
+}
