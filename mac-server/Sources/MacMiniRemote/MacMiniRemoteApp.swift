@@ -320,6 +320,7 @@ struct MacMiniRemoteApp: App {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .font(.caption)
+                .disabled(!model.isClientConnected && !model.privacyCurtainEnabled)
 
                 Divider()
 

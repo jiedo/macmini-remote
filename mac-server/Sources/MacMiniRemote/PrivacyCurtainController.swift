@@ -10,6 +10,8 @@ final class PrivacyCurtainController {
     private var _windowIDs: Set<CGWindowID> = []
     private var windows: [NSWindow] = []
     private var screenObserver: NSObjectProtocol?
+    private var globalKeyMonitor: Any?
+    private var localKeyMonitor: Any?
 
     var onWindowIDsChange: ((_ ids: Set<CGWindowID>, _ onFilterApplied: @escaping () -> Void) -> Void)?
     var onStateChange: ((Bool) -> Void)?
@@ -37,6 +39,7 @@ final class PrivacyCurtainController {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
         }
+        removeEscapeMonitors()
         let existing = windows
         windows.removeAll()
         if !existing.isEmpty {
@@ -59,8 +62,10 @@ final class PrivacyCurtainController {
             guard changed else { return }
 
             if enabled {
+                self.installEscapeMonitors()
                 self.rebuildCurtainWindows(revealAfterFilter: true)
             } else {
+                self.removeEscapeMonitors()
                 self.tearDownCurtainWindows()
             }
             self.onStateChange?(enabled)
@@ -129,6 +134,37 @@ final class PrivacyCurtainController {
         onWindowIDsChange?([], {})
     }
 
+    private func installEscapeMonitors() {
+        removeEscapeMonitors()
+        let isEmergencyExit: (NSEvent) -> Bool = { event in
+            let mods = event.modifierFlags.intersection([.control, .option, .command])
+            return event.keyCode == 53 && mods == [.control, .option, .command] // Ctrl+Opt+Cmd+Esc
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if isEmergencyExit(event) {
+                self?.setEnabled(false)
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if isEmergencyExit(event) {
+                self?.setEnabled(false)
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeEscapeMonitors() {
+        if let globalKeyMonitor {
+            NSEvent.removeMonitor(globalKeyMonitor)
+            self.globalKeyMonitor = nil
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+    }
+
     private func makeCurtainWindow(for screen: NSScreen, initialAlpha: CGFloat) -> NSWindow {
         let frame = screen.frame
         let window = NSWindow(
@@ -158,7 +194,7 @@ final class PrivacyCurtainController {
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.black.cgColor
 
-        let label = NSTextField(labelWithString: "隐私遮罩已开启 · 正在远程控制")
+        let label = NSTextField(labelWithString: "隐私遮罩（按 ⌃⌥⌘Esc 退出）")
         label.font = NSFont.systemFont(ofSize: 15, weight: .medium)
         label.textColor = NSColor(white: 0.28, alpha: 1.0)
         label.alignment = .center
