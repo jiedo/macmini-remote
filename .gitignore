@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Swift / mac-server build artifacts
+mac-server/.build/
+mac-server/build/
+mac-server/.swiftpm/
+
+# HarmonyOS / DevEco Studio / pad-app build artifacts
+pad-app/.hvigor/
+pad-app/.idea/
+pad-app/build/
+pad-app/entry/build/
+pad-app/oh_modules/
+pad-app/entry/oh_modules/
+pad-app/local.properties
+*.hap
+*.hsp
+*.app
