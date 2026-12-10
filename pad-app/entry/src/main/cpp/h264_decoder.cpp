@@ -4,6 +4,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <hilog/log.h>
@@ -22,6 +23,61 @@
 
 namespace {
 
+constexpr int32_t kMaxSlots = 2; // 0 = base full-screen surface, 1 = ROI HD surface
+
+struct RenderedEvent {
+    int32_t slot;
+    int32_t generation;
+};
+
+std::mutex g_cbMutex;
+napi_threadsafe_function g_frameRenderedTsfn = nullptr;
+
+void CallJsFrameRendered(napi_env env, napi_value jsCb, void *context, void *data) {
+    (void)context;
+    auto *ev = static_cast<RenderedEvent *>(data);
+    if (ev == nullptr) {
+        return;
+    }
+    int32_t slot = ev->slot;
+    int32_t gen = ev->generation;
+    delete ev;
+
+    if (env == nullptr || jsCb == nullptr) {
+        return;
+    }
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_create_int32(env, slot, &argv[0]);
+    napi_create_int32(env, gen, &argv[1]);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    napi_call_function(env, undef, jsCb, 2, argv, nullptr);
+}
+
+void NotifyFrameRendered(int32_t slot, int32_t generation) {
+    std::lock_guard<std::mutex> lock(g_cbMutex);
+    if (g_frameRenderedTsfn == nullptr) {
+        return;
+    }
+    auto *ev = new RenderedEvent{slot, generation};
+    napi_status st = napi_call_threadsafe_function(g_frameRenderedTsfn, ev, napi_tsfn_nonblocking);
+    if (st != napi_ok) {
+        delete ev;
+    }
+}
+
+void ReleaseCallback() {
+    napi_threadsafe_function oldTsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_cbMutex);
+        oldTsfn = g_frameRenderedTsfn;
+        g_frameRenderedTsfn = nullptr;
+    }
+    if (oldTsfn != nullptr) {
+        napi_release_threadsafe_function(oldTsfn, napi_tsfn_abort);
+    }
+}
+
 struct InputSlot {
     uint32_t index;
     OH_AVBuffer *buffer;
@@ -31,10 +87,13 @@ struct PendingFrame {
     std::vector<uint8_t> data;
     bool isKeyFrame;
     int64_t ptsUs;
+    int32_t generation;
 };
 
 class NativeH264Decoder {
 public:
+    explicit NativeH264Decoder(int32_t slotId) : slotId_(slotId) {}
+
     ~NativeH264Decoder() {
         DetachSurface();
     }
@@ -47,12 +106,13 @@ public:
         OHNativeWindow *win = nullptr;
         int32_t ret = OH_NativeWindow_CreateNativeWindowFromSurfaceId(surfaceId, &win);
         if (ret != 0 || win == nullptr) {
-            OH_LOG_ERROR(LOG_APP, "CreateNativeWindowFromSurfaceId failed: %{public}d", ret);
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] CreateNativeWindowFromSurfaceId failed: %{public}d", slotId_, ret);
             return false;
         }
         window_ = win;
         surfaceId_ = surfaceId;
-        OH_LOG_INFO(LOG_APP, "Attached surfaceId=%{public}llu", static_cast<unsigned long long>(surfaceId));
+        OH_LOG_INFO(LOG_APP, "[slot %{public}d] Attached surfaceId=%{public}llu",
+                    slotId_, static_cast<unsigned long long>(surfaceId));
         return true;
     }
 
@@ -62,7 +122,7 @@ public:
         DestroyWindowLocked();
     }
 
-    bool DecodeFrame(const uint8_t *bytes, size_t size, bool isKeyFrame, int32_t width, int32_t height) {
+    bool DecodeFrame(const uint8_t *bytes, size_t size, bool isKeyFrame, int32_t width, int32_t height, int32_t generation) {
         if (bytes == nullptr || size == 0 || width <= 0 || height <= 0) {
             return false;
         }
@@ -75,7 +135,6 @@ public:
         bool needRecreate = (decoder_ == nullptr) || needsReset_ || (width_ != width) || (height_ != height);
         if (needRecreate) {
             if (!isKeyFrame) {
-                // Wait for an IDR keyframe (which includes SPS/PPS) before initializing/recreating
                 return false;
             }
             if (!InitDecoderLocked(width, height)) {
@@ -84,10 +143,8 @@ public:
         }
 
         if (isKeyFrame && !pendingFrames_.empty()) {
-            // Drop stale queued frames on a fresh keyframe to minimize glass-to-glass latency
             pendingFrames_.clear();
         } else if (pendingFrames_.size() >= 4) {
-            // Avoid unbounded queue growth if decoder is temporarily busy
             pendingFrames_.pop_front();
         }
 
@@ -95,6 +152,7 @@ public:
         frame.data.assign(bytes, bytes + size);
         frame.isKeyFrame = isKeyFrame;
         frame.ptsUs = ptsCounterUs_;
+        frame.generation = generation;
         ptsCounterUs_ += 33333;
         pendingFrames_.push_back(std::move(frame));
 
@@ -108,7 +166,7 @@ private:
         if (self == nullptr) {
             return;
         }
-        OH_LOG_ERROR(LOG_APP, "OH_VideoDecoder error: %{public}d", errorCode);
+        OH_LOG_ERROR(LOG_APP, "[slot %{public}d] OH_VideoDecoder error: %{public}d", self->slotId_, errorCode);
         std::lock_guard<std::mutex> lock(self->mutex_);
         if (self->decoder_ == codec) {
             self->needsReset_ = true;
@@ -117,13 +175,13 @@ private:
 
     static void OnStreamChanged(OH_AVCodec *codec, OH_AVFormat *format, void *userData) {
         (void)codec;
-        (void)userData;
-        if (format != nullptr) {
+        auto *self = static_cast<NativeH264Decoder *>(userData);
+        if (format != nullptr && self != nullptr) {
             int32_t w = 0;
             int32_t h = 0;
             OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &w);
             OH_AVFormat_GetIntValue(format, OH_MD_KEY_HEIGHT, &h);
-            OH_LOG_INFO(LOG_APP, "Stream changed: %{public}dx%{public}d", w, h);
+            OH_LOG_INFO(LOG_APP, "[slot %{public}d] Stream changed: %{public}dx%{public}d", self->slotId_, w, h);
         }
     }
 
@@ -141,17 +199,51 @@ private:
     }
 
     static void OnNewOutputBuffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *userData) {
-        (void)buffer;
         auto *self = static_cast<NativeH264Decoder *>(userData);
         if (self == nullptr) {
             return;
         }
+
+        int32_t gen = 0;
+        int64_t outPts = -1;
+        if (buffer != nullptr) {
+            OH_AVCodecBufferAttr attr;
+            if (OH_AVBuffer_GetBufferAttr(buffer, &attr) == AV_ERR_OK) {
+                outPts = attr.pts;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            if (self->decoder_ != codec) {
+                OH_VideoDecoder_FreeOutputBuffer(codec, index);
+                return;
+            }
+            gen = self->ResolveGenerationLocked(outPts);
+        }
+
         // Render directly to the bound XComponent Surface (zero-copy hardware path)
         OH_AVErrCode err = OH_VideoDecoder_RenderOutputBuffer(codec, index);
         if (err != AV_ERR_OK) {
-            OH_LOG_WARN(LOG_APP, "RenderOutputBuffer failed: %{public}d", static_cast<int32_t>(err));
+            OH_LOG_WARN(LOG_APP, "[slot %{public}d] RenderOutputBuffer failed: %{public}d",
+                        self->slotId_, static_cast<int32_t>(err));
             OH_VideoDecoder_FreeOutputBuffer(codec, index);
+            return;
         }
+
+        NotifyFrameRendered(self->slotId_, gen);
+    }
+
+    int32_t ResolveGenerationLocked(int64_t pts) {
+        if (pts >= 0) {
+            for (auto it = ptsGenerations_.begin(); it != ptsGenerations_.end(); ++it) {
+                if (it->first == pts) {
+                    int32_t g = it->second;
+                    ptsGenerations_.erase(ptsGenerations_.begin(), it + 1);
+                    return g;
+                }
+            }
+        }
+        return lastSubmittedGen_;
     }
 
     bool InitDecoderLocked(int32_t width, int32_t height) {
@@ -159,7 +251,7 @@ private:
 
         OH_AVCodec *codec = OH_VideoDecoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
         if (codec == nullptr) {
-            OH_LOG_ERROR(LOG_APP, "OH_VideoDecoder_CreateByMime(AVC) failed");
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] OH_VideoDecoder_CreateByMime(AVC) failed", slotId_);
             return false;
         }
 
@@ -171,7 +263,8 @@ private:
         };
         OH_AVErrCode ret = OH_VideoDecoder_RegisterCallback(codec, cb, this);
         if (ret != AV_ERR_OK) {
-            OH_LOG_ERROR(LOG_APP, "RegisterCallback failed: %{public}d", static_cast<int32_t>(ret));
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] RegisterCallback failed: %{public}d",
+                         slotId_, static_cast<int32_t>(ret));
             OH_VideoDecoder_Destroy(codec);
             return false;
         }
@@ -184,21 +277,24 @@ private:
         ret = OH_VideoDecoder_Configure(codec, format);
         OH_AVFormat_Destroy(format);
         if (ret != AV_ERR_OK) {
-            OH_LOG_ERROR(LOG_APP, "Configure failed: %{public}d", static_cast<int32_t>(ret));
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] Configure failed: %{public}d",
+                         slotId_, static_cast<int32_t>(ret));
             OH_VideoDecoder_Destroy(codec);
             return false;
         }
 
         ret = OH_VideoDecoder_SetSurface(codec, window_);
         if (ret != AV_ERR_OK) {
-            OH_LOG_ERROR(LOG_APP, "SetSurface failed: %{public}d", static_cast<int32_t>(ret));
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] SetSurface failed: %{public}d",
+                         slotId_, static_cast<int32_t>(ret));
             OH_VideoDecoder_Destroy(codec);
             return false;
         }
 
         ret = OH_VideoDecoder_Prepare(codec);
         if (ret != AV_ERR_OK) {
-            OH_LOG_ERROR(LOG_APP, "Prepare failed: %{public}d", static_cast<int32_t>(ret));
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] Prepare failed: %{public}d",
+                         slotId_, static_cast<int32_t>(ret));
             OH_VideoDecoder_Destroy(codec);
             return false;
         }
@@ -208,15 +304,18 @@ private:
         height_ = height;
         needsReset_ = false;
         ptsCounterUs_ = 0;
+        ptsGenerations_.clear();
 
         ret = OH_VideoDecoder_Start(codec);
         if (ret != AV_ERR_OK) {
-            OH_LOG_ERROR(LOG_APP, "Start failed: %{public}d", static_cast<int32_t>(ret));
+            OH_LOG_ERROR(LOG_APP, "[slot %{public}d] Start failed: %{public}d",
+                         slotId_, static_cast<int32_t>(ret));
             DestroyDecoderLocked();
             return false;
         }
 
-        OH_LOG_INFO(LOG_APP, "H264 hardware decoder started: %{public}dx%{public}d", width, height);
+        OH_LOG_INFO(LOG_APP, "[slot %{public}d] H264 hardware decoder started: %{public}dx%{public}d",
+                    slotId_, width, height);
         return true;
     }
 
@@ -233,8 +332,8 @@ private:
             uint8_t *dst = OH_AVBuffer_GetAddr(slot.buffer);
             int32_t cap = OH_AVBuffer_GetCapacity(slot.buffer);
             if (dst == nullptr || cap <= 0 || static_cast<size_t>(cap) < frame.data.size()) {
-                OH_LOG_WARN(LOG_APP, "Input buffer too small: cap=%{public}d, frame=%{public}zu", cap, frame.data.size());
-                // Put slot back and skip oversized frame
+                OH_LOG_WARN(LOG_APP, "[slot %{public}d] Input buffer too small: cap=%{public}d, frame=%{public}zu",
+                            slotId_, cap, frame.data.size());
                 freeInputSlots_.push_front(slot);
                 continue;
             }
@@ -247,9 +346,16 @@ private:
             attr.flags = frame.isKeyFrame ? AVCODEC_BUFFER_FLAGS_SYNC_FRAME : AVCODEC_BUFFER_FLAGS_NONE;
 
             OH_AVBuffer_SetBufferAttr(slot.buffer, &attr);
+            lastSubmittedGen_ = frame.generation;
+            ptsGenerations_.push_back({frame.ptsUs, frame.generation});
+            if (ptsGenerations_.size() > 24) {
+                ptsGenerations_.pop_front();
+            }
+
             OH_AVErrCode err = OH_VideoDecoder_PushInputBuffer(decoder_, slot.index);
             if (err != AV_ERR_OK) {
-                OH_LOG_ERROR(LOG_APP, "PushInputBuffer failed: %{public}d", static_cast<int32_t>(err));
+                OH_LOG_ERROR(LOG_APP, "[slot %{public}d] PushInputBuffer failed: %{public}d",
+                             slotId_, static_cast<int32_t>(err));
                 needsReset_ = true;
                 break;
             }
@@ -259,6 +365,7 @@ private:
     void DestroyDecoderLocked() {
         freeInputSlots_.clear();
         pendingFrames_.clear();
+        ptsGenerations_.clear();
         if (decoder_ != nullptr) {
             OH_AVCodec *codec = decoder_;
             decoder_ = nullptr;
@@ -278,6 +385,7 @@ private:
         surfaceId_ = 0;
     }
 
+    int32_t slotId_ = 0;
     std::mutex mutex_;
     OHNativeWindow *window_ = nullptr;
     uint64_t surfaceId_ = 0;
@@ -286,26 +394,29 @@ private:
     int32_t height_ = 0;
     bool needsReset_ = false;
     int64_t ptsCounterUs_ = 0;
+    int32_t lastSubmittedGen_ = 0;
+    std::deque<std::pair<int64_t, int32_t>> ptsGenerations_;
     std::deque<InputSlot> freeInputSlots_;
     std::deque<PendingFrame> pendingFrames_;
 };
 
-NativeH264Decoder g_decoder;
+NativeH264Decoder g_decoders[kMaxSlots] = {NativeH264Decoder(0), NativeH264Decoder(1)};
 
 napi_value AttachSurface(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1] = {nullptr};
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     bool ok = false;
-    if (argc >= 1) {
+    int32_t slot = 0;
+    if (argc >= 2 && napi_get_value_int32(env, args[0], &slot) == napi_ok && slot >= 0 && slot < kMaxSlots) {
         size_t strLen = 0;
-        if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &strLen) == napi_ok && strLen > 0) {
+        if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &strLen) == napi_ok && strLen > 0) {
             std::string idStr(strLen, '\0');
-            napi_get_value_string_utf8(env, args[0], &idStr[0], strLen + 1, &strLen);
+            napi_get_value_string_utf8(env, args[1], &idStr[0], strLen + 1, &strLen);
             uint64_t surfaceId = std::strtoull(idStr.c_str(), nullptr, 10);
             if (surfaceId > 0) {
-                ok = g_decoder.AttachSurface(surfaceId);
+                ok = g_decoders[slot].AttachSurface(surfaceId);
             }
         }
     }
@@ -315,34 +426,46 @@ napi_value AttachSurface(napi_env env, napi_callback_info info) {
 }
 
 napi_value DetachSurface(napi_env env, napi_callback_info info) {
-    (void)info;
-    g_decoder.DetachSurface();
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    int32_t slot = 0;
+    if (argc >= 1 && napi_get_value_int32(env, args[0], &slot) == napi_ok && slot >= 0 && slot < kMaxSlots) {
+        g_decoders[slot].DetachSurface();
+    }
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
     return undef;
 }
 
 napi_value DecodeFrame(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4] = {nullptr};
+    size_t argc = 6;
+    napi_value args[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     bool ok = false;
-    if (argc >= 4) {
+    if (argc >= 6) {
+        int32_t slot = 0;
         void *data = nullptr;
         size_t byteLength = 0;
         bool isKeyFrame = false;
         int32_t width = 0;
         int32_t height = 0;
+        int32_t generation = 0;
 
         bool isArrayBuffer = false;
-        napi_is_arraybuffer(env, args[0], &isArrayBuffer);
-        if (isArrayBuffer &&
-            napi_get_arraybuffer_info(env, args[0], &data, &byteLength) == napi_ok &&
-            napi_get_value_bool(env, args[1], &isKeyFrame) == napi_ok &&
-            napi_get_value_int32(env, args[2], &width) == napi_ok &&
-            napi_get_value_int32(env, args[3], &height) == napi_ok) {
-            ok = g_decoder.DecodeFrame(static_cast<const uint8_t *>(data), byteLength, isKeyFrame, width, height);
+        napi_is_arraybuffer(env, args[1], &isArrayBuffer);
+        if (napi_get_value_int32(env, args[0], &slot) == napi_ok &&
+            slot >= 0 && slot < kMaxSlots &&
+            isArrayBuffer &&
+            napi_get_arraybuffer_info(env, args[1], &data, &byteLength) == napi_ok &&
+            napi_get_value_bool(env, args[2], &isKeyFrame) == napi_ok &&
+            napi_get_value_int32(env, args[3], &width) == napi_ok &&
+            napi_get_value_int32(env, args[4], &height) == napi_ok &&
+            napi_get_value_int32(env, args[5], &generation) == napi_ok) {
+            ok = g_decoders[slot].DecodeFrame(
+                static_cast<const uint8_t *>(data), byteLength, isKeyFrame, width, height, generation);
         }
     }
     napi_value result = nullptr;
@@ -350,12 +473,50 @@ napi_value DecodeFrame(napi_env env, napi_callback_info info) {
     return result;
 }
 
+napi_value SetFrameRenderedCallback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    ReleaseCallback();
+    if (argc >= 1) {
+        napi_valuetype type = napi_undefined;
+        if (napi_typeof(env, args[0], &type) == napi_ok && type == napi_function) {
+            napi_value resourceName = nullptr;
+            napi_create_string_utf8(env, "H264FrameRendered", NAPI_AUTO_LENGTH, &resourceName);
+            napi_threadsafe_function tsfn = nullptr;
+            if (napi_create_threadsafe_function(
+                    env, args[0], nullptr, resourceName, 0, 1, nullptr, nullptr, nullptr,
+                    CallJsFrameRendered, &tsfn) == napi_ok) {
+                std::lock_guard<std::mutex> lock(g_cbMutex);
+                g_frameRenderedTsfn = tsfn;
+            }
+        }
+    }
+
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value ReleaseAll(napi_env env, napi_callback_info info) {
+    (void)info;
+    ReleaseCallback();
+    for (int32_t i = 0; i < kMaxSlots; ++i) {
+        g_decoders[i].DetachSurface();
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"attachSurface", nullptr, AttachSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachSurface", nullptr, DetachSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeFrame", nullptr, DecodeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"release", nullptr, DetachSurface, nullptr, nullptr, nullptr, napi_default, nullptr}
+        {"setFrameRenderedCallback", nullptr, SetFrameRenderedCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"release", nullptr, ReleaseAll, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

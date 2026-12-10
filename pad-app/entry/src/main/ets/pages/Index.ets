@@ -101,10 +101,10 @@ struct Index {
   @State pttPressed: boolean = false;
   @State downlinkAudioOn: boolean = false;
 
-  // Screen mirroring states (pure H.264 hardware stream + H.264 ROI)
+  // Screen mirroring states (dual-layer H.264: full-screen base + zero-flicker ROI overlay)
   @State autoHdEnabled: boolean = true;
   @State h264HasFrame: boolean = false;
-  @State h264RoiActive: boolean = false;
+  @State h264RoiVisible: boolean = false;
   @State h264RoiX: number = 0;
   @State h264RoiY: number = 0;
   @State h264RoiW: number = 1;
@@ -144,7 +144,10 @@ struct Index {
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
   private h264XComponentController: XComponentController = new XComponentController();
+  private h264RoiXComponentController: XComponentController = new XComponentController();
   private h264SurfaceReady: boolean = false;
+  private h264RoiSurfaceReady: boolean = false;
+  private h264RoiGen: number = 0;
   private lastTouchX: number = 0;
   private lastTouchY: number = 0;
   private touchMoved: boolean = false;
@@ -175,6 +178,17 @@ struct Index {
     } catch (_e) {
       // ignore
     }
+    h264Decoder.setFrameRenderedCallback((slot: number, generation: number) => {
+      if (slot === 0) {
+        if (!this.h264HasFrame) {
+          this.h264HasFrame = true;
+        }
+      } else if (slot === 1) {
+        if (generation === this.h264RoiGen && this.roiActive && this.screenScale > 1.05 && this.activeMode === 'screen') {
+          this.h264RoiVisible = true;
+        }
+      }
+    });
     this.client = new RemoteClient({
       onConnected: () => {
         this.isConnected = true;
@@ -187,7 +201,8 @@ struct Index {
         this.hostSummary = '';
         this.hasPermissionWarn = false;
         this.h264HasFrame = false;
-        this.h264RoiActive = false;
+        this.h264RoiVisible = false;
+        this.h264RoiGen += 1;
         this.h264RoiX = 0;
         this.h264RoiY = 0;
         this.h264RoiW = 1;
@@ -254,14 +269,10 @@ struct Index {
         if (!this.h264SurfaceReady) {
           return;
         }
-        const decoded = h264Decoder.decodeFrame(annexB, isKeyFrame, width, height);
+        const decoded = h264Decoder.decodeFrame(0, annexB, isKeyFrame, width, height, 0);
         if (decoded) {
-          if (this.h264RoiActive) {
-            this.h264RoiActive = false;
-            this.h264RoiX = 0;
-            this.h264RoiY = 0;
-            this.h264RoiW = 1;
-            this.h264RoiH = 1;
+          if (!this.roiActive && this.h264RoiVisible) {
+            this.h264RoiVisible = false;
           }
           if (!this.h264HasFrame) {
             this.h264HasFrame = true;
@@ -281,21 +292,32 @@ struct Index {
         width: number,
         height: number
       ) => {
-        if (!this.h264SurfaceReady) {
+        if (!this.h264RoiSurfaceReady || !this.roiActive || this.screenScale <= 1.05 || this.activeMode !== 'screen') {
           return;
         }
-        const decoded = h264Decoder.decodeFrame(annexB, isKeyFrame, width, height);
-        if (decoded) {
-          this.h264RoiActive = true;
+        const rectChanged = !this.h264RoiVisible
+          || Math.abs(x - this.h264RoiX) > 0.002
+          || Math.abs(y - this.h264RoiY) > 0.002
+          || Math.abs(w - this.h264RoiW) > 0.002
+          || Math.abs(h - this.h264RoiH) > 0.002;
+        if (rectChanged) {
+          if (!isKeyFrame) {
+            this.client?.sendRequestKeyFrame();
+            return;
+          }
+          // Hide ROI layer while decoding new rect so base full-screen layer shows seamlessly underneath
+          this.h264RoiVisible = false;
           this.h264RoiX = x;
           this.h264RoiY = y;
           this.h264RoiW = w;
           this.h264RoiH = h;
-          if (!this.h264HasFrame) {
-            this.h264HasFrame = true;
+          this.h264RoiGen += 1;
+          h264Decoder.decodeFrame(1, annexB, isKeyFrame, width, height, this.h264RoiGen);
+        } else {
+          const decoded = h264Decoder.decodeFrame(1, annexB, isKeyFrame, width, height, this.h264RoiGen);
+          if (!decoded && !isKeyFrame) {
+            this.client?.sendRequestKeyFrame();
           }
-        } else if (!isKeyFrame) {
-          this.client?.sendRequestKeyFrame();
         }
       },
       onTrafficStats: (stats: TrafficStats) => {
@@ -318,8 +340,10 @@ struct Index {
     this.client?.disconnect();
     h264Decoder.release();
     this.h264SurfaceReady = false;
+    this.h264RoiSurfaceReady = false;
     this.h264HasFrame = false;
-    this.h264RoiActive = false;
+    this.h264RoiVisible = false;
+    this.h264RoiGen += 1;
     this.h264RoiX = 0;
     this.h264RoiY = 0;
     this.h264RoiW = 1;
@@ -624,6 +648,8 @@ struct Index {
 
   private disableRoiOverlay(): void {
     this.clearRoiDebounce();
+    this.h264RoiGen += 1;
+    this.h264RoiVisible = false;
     if (this.roiActive) {
       this.roiActive = false;
       this.lastRequestedRoi = null;
@@ -1470,16 +1496,13 @@ struct Index {
             type: XComponentType.SURFACE,
             controller: this.h264XComponentController
           })
-            .width(this.h264RoiActive ? this.getDrawWidth() * this.h264RoiW : this.getDrawWidth())
-            .height(this.h264RoiActive ? this.getDrawHeight() * this.h264RoiH : this.getDrawHeight())
-            .position({
-              x: this.h264RoiActive ? this.getDrawWidth() * this.h264RoiX : 0,
-              y: this.h264RoiActive ? this.getDrawHeight() * this.h264RoiY : 0
-            })
+            .width('100%')
+            .height('100%')
+            .zIndex(0)
             .hitTestBehavior(HitTestMode.None)
             .onLoad(() => {
               const sid = this.h264XComponentController.getXComponentSurfaceId();
-              if (h264Decoder.attachSurface(sid)) {
+              if (h264Decoder.attachSurface(0, sid)) {
                 this.h264SurfaceReady = true;
                 this.client?.sendRequestKeyFrame();
               }
@@ -1487,12 +1510,35 @@ struct Index {
             .onDestroy(() => {
               this.h264SurfaceReady = false;
               this.h264HasFrame = false;
-              this.h264RoiActive = false;
-              this.h264RoiX = 0;
-              this.h264RoiY = 0;
-              this.h264RoiW = 1;
-              this.h264RoiH = 1;
-              h264Decoder.detachSurface();
+              h264Decoder.detachSurface(0);
+            })
+
+          XComponent({
+            id: 'h264RoiSurface',
+            type: XComponentType.SURFACE,
+            controller: this.h264RoiXComponentController
+          })
+            .width(this.getDrawWidth() * this.h264RoiW)
+            .height(this.getDrawHeight() * this.h264RoiH)
+            .position({
+              x: this.getDrawWidth() * this.h264RoiX,
+              y: this.getDrawHeight() * this.h264RoiY
+            })
+            .opacity(this.h264RoiVisible ? 1 : 0)
+            .visibility(this.h264RoiVisible ? Visibility.Visible : Visibility.Hidden)
+            .zIndex(1)
+            .hitTestBehavior(HitTestMode.None)
+            .onLoad(() => {
+              const sid = this.h264RoiXComponentController.getXComponentSurfaceId();
+              if (h264Decoder.attachSurface(1, sid)) {
+                this.h264RoiSurfaceReady = true;
+              }
+            })
+            .onDestroy(() => {
+              this.h264RoiSurfaceReady = false;
+              this.h264RoiVisible = false;
+              this.h264RoiGen += 1;
+              h264Decoder.detachSurface(1);
             })
         }
         .width(this.getDrawWidth())
@@ -1659,7 +1705,7 @@ struct Index {
                 this.screenPanMode = !this.screenPanMode;
               })
 
-            if (this.h264RoiActive) {
+            if (this.h264RoiVisible) {
               Text('ROI H.264 ●')
                 .fontSize(11)
                 .fontColor('#4ADE80')
