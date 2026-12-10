@@ -200,6 +200,40 @@ final class AudioRouter {
         }
     }
 
+    /// Decodes a self-contained 16kHz mono IMA-ADPCM packet directly into Float32 and enqueues into BlackHole 2ch.
+    func enqueueADPCM(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if !self.isStarted {
+                _ = self.configureUnlockedIfNeeded()
+                guard self.isStarted else { return }
+            }
+            if self.pendingBuffers >= self.maxPendingBuffers {
+                return
+            }
+
+            let sampleCount = ImaAdpcmCodec.decodedSampleCount(data)
+            guard sampleCount > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: self.inputFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+                  let floatChannel = buffer.floatChannelData?[0] else { return }
+
+            let written = ImaAdpcmCodec.decodeToFloat32(data, into: floatChannel, maxSamples: sampleCount)
+            guard written > 0 else { return }
+            buffer.frameLength = AVAudioFrameCount(written)
+
+            self.pendingBuffers += 1
+            if !self.playerNode.isPlaying {
+                self.playerNode.play()
+            }
+            self.playerNode.scheduleBuffer(buffer) { [weak self] in
+                self?.queue.async {
+                    guard let self else { return }
+                    self.pendingBuffers = max(0, self.pendingBuffers - 1)
+                }
+            }
+        }
+    }
+
     private func configureUnlockedIfNeeded() -> Bool {
         guard let target = activeDevice ?? Self.findBlackHoleDevice(),
               let audioUnit = engine.outputNode.audioUnit else { return false }

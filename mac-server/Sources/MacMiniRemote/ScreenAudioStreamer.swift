@@ -17,9 +17,15 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onVideoFrame: ((Data) -> Void)?
     var onRoiVideoFrame: ((CGRect, Data) -> Void)?
     var onAudioPCM16LE: ((Data) -> Void)?
+    var onAudioADPCM: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
     private let stateLock = NSLock()
+    private var useAdpcmAudio = false
+    private var adpcmStepIndex = 0
+    private var downlinkVadHangoverSamples = 0
+    private let downlinkVadPeakThreshold = 32
+    private let downlinkVadHangoverDurationSamples = 4_800 // 300ms @ 16kHz
     private var jpegQuality: CGFloat = 0.55
     private var appliedJpegQuality: CGFloat = 0.55
     private var sendVideo = false
@@ -92,6 +98,14 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
         if sendVideo || sendAudio {
             scheduleReconfigure(forceFilterUpdate: false)
+        }
+    }
+
+    func setUseAdpcmAudio(_ enabled: Bool) {
+        audioQueue.async { [weak self] in
+            self?.useAdpcmAudio = enabled
+            self?.adpcmStepIndex = 0
+            self?.downlinkVadHangoverSamples = 0
         }
     }
 
@@ -404,6 +418,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         var outSamples: [Int16] = []
         outSamples.reserveCapacity(numFrames / step + 1)
+        var peakAbs = 0
 
         if isNonInterleaved {
             guard let ch0Data = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
@@ -418,7 +433,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     sum += s
                 }
                 let avg = max(-1.0, min(1.0, sum / Float(count)))
-                outSamples.append(Int16(avg * 32767.0).littleEndian)
+                let sample = Int16(avg * 32767.0)
+                let absVal = abs(Int(sample))
+                if absVal > peakAbs { peakAbs = absVal }
+                outSamples.append(sample)
                 i += step
             }
         } else {
@@ -435,13 +453,37 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     sum += chSum / Float(channels)
                 }
                 let avg = max(-1.0, min(1.0, sum / Float(count)))
-                outSamples.append(Int16(avg * 32767.0).littleEndian)
+                let sample = Int16(avg * 32767.0)
+                let absVal = abs(Int(sample))
+                if absVal > peakAbs { peakAbs = absVal }
+                outSamples.append(sample)
                 i += step
             }
         }
 
-        if !outSamples.isEmpty {
-            let pcmData = outSamples.withUnsafeBytes { Data($0) }
+        guard !outSamples.isEmpty else { return }
+
+        // Lightweight downlink silence gate (0 KB/s when Mac is silent)
+        if peakAbs >= downlinkVadPeakThreshold {
+            downlinkVadHangoverSamples = downlinkVadHangoverDurationSamples
+        } else if downlinkVadHangoverSamples > 0 {
+            downlinkVadHangoverSamples = max(0, downlinkVadHangoverSamples - outSamples.count)
+        } else {
+            adpcmStepIndex = 0
+            return
+        }
+
+        if useAdpcmAudio {
+            let adpcmData = ImaAdpcmCodec.encode(outSamples, stepIndex: &adpcmStepIndex)
+            if !adpcmData.isEmpty {
+                onAudioADPCM?(adpcmData)
+            }
+        } else {
+            var leSamples = outSamples
+            for idx in leSamples.indices {
+                leSamples[idx] = leSamples[idx].littleEndian
+            }
+            let pcmData = leSamples.withUnsafeBytes { Data($0) }
             onAudioPCM16LE?(pcmData)
         }
     }

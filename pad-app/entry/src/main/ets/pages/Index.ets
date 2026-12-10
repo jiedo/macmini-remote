@@ -85,6 +85,7 @@ struct Index {
   @State hdH: number = 0;
   @State autoHdEnabled: boolean = true;
   @State serverSupportsRoi: boolean = false;
+  @State serverSupportsAdpcm: boolean = false;
   @State screenViewWidth: number = 1;
   @State screenViewHeight: number = 1;
   @State remoteScreenWidth: number = 1920;
@@ -146,6 +147,8 @@ struct Index {
         this.statusText = reason;
         this.hostSummary = '';
         this.serverSupportsRoi = false;
+        this.serverSupportsAdpcm = false;
+        this.audioBridge.setUplinkAdpcmEnabled(false);
         this.roiActive = false;
         this.lastRequestedRoi = null;
         this.clearRoiDebounce();
@@ -165,6 +168,8 @@ struct Index {
           return;
         }
         this.serverSupportsRoi = isVersionAtLeast(serverVer, 1, 3);
+        this.serverSupportsAdpcm = isVersionAtLeast(serverVer, 1, 4);
+        this.audioBridge.setUplinkAdpcmEnabled(this.serverSupportsAdpcm);
         const host = info.host ?? 'Mac mini';
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         this.remoteScreenWidth = info.screenWidth ?? 1920;
@@ -194,6 +199,9 @@ struct Index {
       },
       onDownlinkAudio: (pcm: ArrayBuffer) => {
         this.audioBridge.enqueueDownlinkPCM(pcm);
+      },
+      onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => {
+        this.audioBridge.enqueueDownlinkAdpcm(adpcm);
       },
       onScreenFrame: (jpeg: ArrayBuffer) => {
         this.decodeScreenFrame(jpeg);
@@ -313,8 +321,8 @@ struct Index {
         this.pttPressed = false;
         return;
       }
-      const ok = await this.audioBridge.startCapture(this.getAbilityContext(), (pcm: ArrayBuffer) => {
-        this.client?.sendUplinkAudio(pcm);
+      const ok = await this.audioBridge.startCapture(this.getAbilityContext(), (payload: ArrayBuffer, isAdpcm: boolean) => {
+        this.client?.sendUplinkAudio(payload, isAdpcm);
       });
       if (!ok) {
         this.statusText = '麦克风权限未授予';

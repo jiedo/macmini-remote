@@ -1,6 +1,7 @@
 import { audio } from '@kit.AudioKit';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { analyzePcm16LeEnergy, decodeImaAdpcmToPcm16Le, ImaAdpcmEncoder } from './ImaAdpcmCodec';
 
 const DOMAIN = 0x0002;
 const LOG_TAG = 'AudioBridge';
@@ -19,6 +20,20 @@ export class AudioBridge {
   private downlinkOffset: number = 0;
   private readonly maxQueuedChunks: number = 25;
 
+  // Low-power voice-recognition uplink codec & silence gate (VAD)
+  private uplinkAdpcmEnabled: boolean = true;
+  private adpcmEncoder: ImaAdpcmEncoder = new ImaAdpcmEncoder();
+  private preRollPcm: ArrayBuffer | null = null;
+  private vadHangoverSamples: number = 0;
+  private readonly vadPeakThreshold: number = 360;
+  private readonly vadMeanThreshold: number = 110;
+  private readonly vadHangoverDurationSamples: number = 6400; // 400ms @ 16kHz
+
+  public setUplinkAdpcmEnabled(enabled: boolean): void {
+    this.uplinkAdpcmEnabled = enabled;
+    this.adpcmEncoder.reset();
+  }
+
   public async ensureMicPermission(context: common.UIAbilityContext): Promise<boolean> {
     const atManager = abilityAccessCtrl.createAtManager();
     const permissions: Permissions[] = ['ohos.permission.MICROPHONE'];
@@ -33,7 +48,7 @@ export class AudioBridge {
 
   public async startCapture(
     context: common.UIAbilityContext,
-    onPCMChunk: (pcm: ArrayBuffer) => void
+    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
   ): Promise<boolean> {
     if (this.isCapturing) {
       return true;
@@ -42,6 +57,9 @@ export class AudioBridge {
     if (!granted) {
       return false;
     }
+    this.adpcmEncoder.reset();
+    this.preRollPcm = null;
+    this.vadHangoverSamples = 0;
 
     const streamInfo: audio.AudioStreamInfo = {
       samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
@@ -65,12 +83,13 @@ export class AudioBridge {
       this.capturer = cap;
       cap.on('readData', (buffer: ArrayBuffer) => {
         if (this.isCapturing && buffer.byteLength > 0) {
-          onPCMChunk(buffer.slice(0));
+          this.handleCapturedPcm(buffer.slice(0), onAudioPacket);
         }
       });
       await cap.start();
       this.isCapturing = true;
-      hilog.info(DOMAIN, LOG_TAG, 'Mic capture started (16kHz mono S16LE)');
+      hilog.info(DOMAIN, LOG_TAG, 'Mic capture started (16kHz mono, adpcm=%{public}s, VAD on)',
+        this.uplinkAdpcmEnabled ? 'true' : 'false');
       return true;
     } catch (err) {
       hilog.error(DOMAIN, LOG_TAG, 'Failed to start AudioCapturer: %{public}s', JSON.stringify(err));
@@ -79,8 +98,52 @@ export class AudioBridge {
     }
   }
 
+  private handleCapturedPcm(
+    pcm: ArrayBuffer,
+    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
+  ): void {
+    const stats = analyzePcm16LeEnergy(pcm);
+    if (stats.sampleCount <= 0) {
+      return;
+    }
+    const isVoice = stats.peakAbs >= this.vadPeakThreshold || stats.meanAbs >= this.vadMeanThreshold;
+    if (isVoice) {
+      const wasSilent = this.vadHangoverSamples <= 0;
+      this.vadHangoverSamples = this.vadHangoverDurationSamples;
+      if (wasSilent && this.preRollPcm !== null) {
+        this.emitUplinkChunk(this.preRollPcm, onAudioPacket);
+        this.preRollPcm = null;
+      }
+      this.emitUplinkChunk(pcm, onAudioPacket);
+    } else if (this.vadHangoverSamples > 0) {
+      this.vadHangoverSamples = Math.max(0, this.vadHangoverSamples - stats.sampleCount);
+      this.emitUplinkChunk(pcm, onAudioPacket);
+    } else {
+      // Silent: keep 1-frame pre-roll to preserve initial consonants when speech starts, send nothing (0 KB/s)
+      this.preRollPcm = pcm;
+      this.adpcmEncoder.reset();
+    }
+  }
+
+  private emitUplinkChunk(
+    pcm: ArrayBuffer,
+    onAudioPacket: (payload: ArrayBuffer, isAdpcm: boolean) => void
+  ): void {
+    if (this.uplinkAdpcmEnabled) {
+      const encoded = this.adpcmEncoder.encodePcm16Le(pcm);
+      if (encoded.byteLength > 0) {
+        onAudioPacket(encoded, true);
+      }
+    } else {
+      onAudioPacket(pcm, false);
+    }
+  }
+
   public async stopCapture(): Promise<void> {
     this.isCapturing = false;
+    this.preRollPcm = null;
+    this.vadHangoverSamples = 0;
+    this.adpcmEncoder.reset();
     const cap = this.capturer;
     this.capturer = null;
     if (cap !== null) {
@@ -149,6 +212,16 @@ export class AudioBridge {
       this.downlinkOffset = 0;
     }
     this.downlinkQueue.push(new Uint8Array(pcm));
+  }
+
+  public enqueueDownlinkAdpcm(adpcm: ArrayBuffer): void {
+    if (!this.isRendering || adpcm.byteLength === 0) {
+      return;
+    }
+    const pcm = decodeImaAdpcmToPcm16Le(adpcm);
+    if (pcm.byteLength > 0) {
+      this.enqueueDownlinkPCM(pcm);
+    }
   }
 
   private fillPlaybackBuffer(dest: Uint8Array): void {

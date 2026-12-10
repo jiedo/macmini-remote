@@ -18,9 +18,11 @@ import {
   SetRoiMessage,
   StreamConfigMessage,
   TAG_DOWNLINK_AUDIO,
+  TAG_DOWNLINK_AUDIO_ADPCM,
   TAG_SCREEN_FRAME,
   TAG_SCREEN_ROI_FRAME,
   TAG_UPLINK_AUDIO,
+  TAG_UPLINK_AUDIO_ADPCM,
   TextMessage
 } from './Protocol';
 
@@ -42,6 +44,7 @@ export interface RemoteClientCallbacks {
   onHello: (info: ServerHelloMessage) => void;
   onVersionMismatch?: (message: string) => void;
   onDownlinkAudio: (pcm: ArrayBuffer) => void;
+  onDownlinkAudioAdpcm?: (adpcm: ArrayBuffer) => void;
   onScreenFrame: (jpeg: ArrayBuffer) => void;
   onScreenRoiFrame?: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => void;
   onTrafficStats?: (stats: TrafficStats) => void;
@@ -275,6 +278,8 @@ export class RemoteClient {
     const tag = bytes[0];
     if (tag === TAG_DOWNLINK_AUDIO) {
       this.callbacks.onDownlinkAudio(buf.slice(1));
+    } else if (tag === TAG_DOWNLINK_AUDIO_ADPCM) {
+      this.callbacks.onDownlinkAudioAdpcm?.(buf.slice(1));
     } else if (tag === TAG_SCREEN_FRAME) {
       this.callbacks.onScreenFrame(buf.slice(1));
     } else if (tag === TAG_SCREEN_ROI_FRAME) {
@@ -303,11 +308,12 @@ export class RemoteClient {
     });
   }
 
-  public sendUplinkAudio(pcm: ArrayBuffer): void {
+  public sendUplinkAudio(payload: ArrayBuffer, isAdpcm: boolean = false): void {
     if (!this.connected || this.ws === null) {
       return;
     }
-    const packet = packBinaryMessage(TAG_UPLINK_AUDIO, pcm);
+    const tag = isAdpcm ? TAG_UPLINK_AUDIO_ADPCM : TAG_UPLINK_AUDIO;
+    const packet = packBinaryMessage(tag, payload);
     this.recordTx(packet.byteLength);
     this.ws.send(packet, (err: BusinessError) => {
       if (err) {

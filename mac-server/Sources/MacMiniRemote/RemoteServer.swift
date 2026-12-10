@@ -2,17 +2,19 @@ import Foundation
 import Network
 
 enum BinaryPacketTag: UInt8 {
-    case uplinkAudio = 0x01    // Pad Mic -> Mac BlackHole 2ch (16kHz mono PCM16LE)
-    case downlinkAudio = 0x02  // Mac System Audio -> Pad Speaker (16kHz mono PCM16LE)
-    case screenFrame = 0x03    // Mac Screen -> Pad Viewer (Full-screen JPEG)
-    case screenRoiFrame = 0x04 // Mac Screen ROI -> Pad Viewer (16B Float32LE rect + HD JPEG)
+    case uplinkAudio = 0x01         // Pad Mic -> Mac BlackHole 2ch (16kHz mono PCM16LE)
+    case downlinkAudio = 0x02       // Mac System Audio -> Pad Speaker (16kHz mono PCM16LE)
+    case screenFrame = 0x03         // Mac Screen -> Pad Viewer (Full-screen JPEG)
+    case screenRoiFrame = 0x04      // Mac Screen ROI -> Pad Viewer (16B Float32LE rect + HD JPEG)
+    case uplinkAudioAdpcm = 0x05    // Pad Mic -> Mac BlackHole 2ch (16kHz mono IMA-ADPCM)
+    case downlinkAudioAdpcm = 0x06  // Mac System Audio -> Pad Speaker (16kHz mono IMA-ADPCM)
 }
 
 final class RemoteServer {
     /// Semantic version (MAJOR.MINOR.PATCH).
     /// Same MAJOR version guarantees protocol compatibility between Pad and Server.
     /// Bump MAJOR only for breaking protocol changes.
-    static let appVersion = "1.3.0"
+    static let appVersion = "1.4.0"
     static let protocolMajor = 1
 
     private var listener: NWListener?
@@ -51,6 +53,9 @@ final class RemoteServer {
         }
         streamer.onAudioPCM16LE = { [weak self] pcmData in
             self?.sendBinary(tag: .downlinkAudio, payload: pcmData)
+        }
+        streamer.onAudioADPCM = { [weak self] adpcmData in
+            self?.sendBinary(tag: .downlinkAudioAdpcm, payload: adpcmData)
         }
         streamer.onError = { [weak self] message in
             guard let self else { return }
@@ -133,6 +138,7 @@ final class RemoteServer {
                     self.connectedClientVersion = nil
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
+                    self.streamer.setUseAdpcmAudio(false)
                     self.streamer.resetCrop()
                     Task { await self.streamer.stop() }
                     self.notifyState(status: "等待 MatePad 连接")
@@ -266,6 +272,8 @@ final class RemoteServer {
                     conn.cancel()
                 }
             } else {
+                let supportsAdpcm = Self.isVersionAtLeast(clientVer, minMajor: 1, minMinor: 4)
+                streamer.setUseAdpcmAudio(supportsAdpcm)
                 notifyState(status: "MatePad 已连接 (v\(clientVer))")
             }
 
@@ -283,6 +291,10 @@ final class RemoteServer {
         case .uplinkAudio:
             let pcm = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
             audioRouter.enqueuePCM16LE(pcm)
+            onUplinkActivity?()
+        case .uplinkAudioAdpcm:
+            let adpcm = data.subdata(in: (data.startIndex + 1)..<data.endIndex)
+            audioRouter.enqueueADPCM(adpcm)
             onUplinkActivity?()
         default:
             break
@@ -342,6 +354,7 @@ final class RemoteServer {
             "host": Host.current().localizedName ?? "Mac mini",
             "serverVersion": Self.appVersion,
             "protocolMajor": Self.protocolMajor,
+            "audioCodec": "ima_adpcm",
             "screenWidth": activeDisplay?.width ?? 1920,
             "screenHeight": activeDisplay?.height ?? 1080,
             "activeDisplayIndex": safeIdx,
@@ -430,5 +443,12 @@ final class RemoteServer {
 
     private func notifyState(status: String) {
         onStateChange?(isRunning, isClientConnected, status)
+    }
+
+    private static func isVersionAtLeast(_ version: String, minMajor: Int, minMinor: Int) -> Bool {
+        let parts = version.split(separator: ".")
+        let major = parts.count > 0 ? (Int(parts[0]) ?? 0) : 0
+        let minor = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
+        return major > minMajor || (major == minMajor && minor >= minMinor)
     }
 }

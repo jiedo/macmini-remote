@@ -1,7 +1,7 @@
 // Semantic version (MAJOR.MINOR.PATCH).
 // Same MAJOR version guarantees protocol compatibility between Pad and Server.
 // Bump MAJOR only when making breaking protocol changes.
-export const APP_VERSION: string = '1.3.0';
+export const APP_VERSION: string = '1.4.0';
 export const PROTOCOL_MAJOR: number = 1;
 
 export function parseMajorVersion(version?: string, explicitMajor?: number): number {
@@ -34,6 +34,8 @@ export const TAG_UPLINK_AUDIO: number = 0x01;
 export const TAG_DOWNLINK_AUDIO: number = 0x02;
 export const TAG_SCREEN_FRAME: number = 0x03;
 export const TAG_SCREEN_ROI_FRAME: number = 0x04;
+export const TAG_UPLINK_AUDIO_ADPCM: number = 0x05;
+export const TAG_DOWNLINK_AUDIO_ADPCM: number = 0x06;
 
 export interface RemoteDisplayInfo {
   index: number;
@@ -47,6 +49,7 @@ export interface ServerHelloMessage {
   host?: string;
   serverVersion?: string;
   protocolMajor?: number;
+  audioCodec?: string;
   screenWidth?: number;
   screenHeight?: number;
   activeDisplayIndex?: number;
