@@ -14,6 +14,8 @@ struct DisplayInfo: Identifiable, Hashable {
 }
 
 final class InputController {
+    private let eventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+        ?? CGEventSource(stateID: .combinedSessionState)
     private var leftButtonDown = false
     private var rightButtonDown = false
     private var middleButtonDown = false
@@ -26,6 +28,7 @@ final class InputController {
     private var lastClickPos: CGPoint = .zero
     private var lastClickButton: String = ""
     private var clickStateCount: Int64 = 1
+    private var currentMouseEventNumber: Int64 = 0
 
     static func isAccessibilityGranted(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
@@ -104,22 +107,37 @@ final class InputController {
         recordCursorLocation(next)
         let eventType: CGEventType
         let button: CGMouseButton
+        let buttonNumber: Int64
+        let isDragging: Bool
         if leftButtonDown {
             eventType = .leftMouseDragged
             button = .left
+            buttonNumber = 0
+            isDragging = true
         } else if rightButtonDown {
             eventType = .rightMouseDragged
             button = .right
+            buttonNumber = 1
+            isDragging = true
         } else if middleButtonDown {
             eventType = .otherMouseDragged
             button = .center
+            buttonNumber = 2
+            isDragging = true
         } else {
             eventType = .mouseMoved
             button = .left
+            buttonNumber = 0
+            isDragging = false
         }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
             ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
             ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+            if isDragging {
+                ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                ev.setIntegerValueField(.mouseEventClickState, value: 0)
+            }
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
             }
@@ -136,22 +154,37 @@ final class InputController {
         recordCursorLocation(next)
         let eventType: CGEventType
         let button: CGMouseButton
+        let buttonNumber: Int64
+        let isDragging: Bool
         if leftButtonDown {
             eventType = .leftMouseDragged
             button = .left
+            buttonNumber = 0
+            isDragging = true
         } else if rightButtonDown {
             eventType = .rightMouseDragged
             button = .right
+            buttonNumber = 1
+            isDragging = true
         } else if middleButtonDown {
             eventType = .otherMouseDragged
             button = .center
+            buttonNumber = 2
+            isDragging = true
         } else {
             eventType = .mouseMoved
             button = .left
+            buttonNumber = 0
+            isDragging = false
         }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
             ev.setIntegerValueField(.mouseEventDeltaX, value: Int64((next.x - prev.x).rounded()))
             ev.setIntegerValueField(.mouseEventDeltaY, value: Int64((next.y - prev.y).rounded()))
+            if isDragging {
+                ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                ev.setIntegerValueField(.mouseEventClickState, value: 0)
+            }
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
             }
@@ -171,23 +204,30 @@ final class InputController {
         lastClickTime = now
         lastClickPos = loc
         lastClickButton = button
+        currentMouseEventNumber += 1
 
         let type: CGEventType
         let cgButton: CGMouseButton
+        let buttonNumber: Int64
         if button == "right" {
             rightButtonDown = true
             type = .rightMouseDown
             cgButton = .right
+            buttonNumber = 1
         } else if button == "middle" {
             middleButtonDown = true
             type = .otherMouseDown
             cgButton = .center
+            buttonNumber = 2
         } else {
             leftButtonDown = true
             type = .leftMouseDown
             cgButton = .left
+            buttonNumber = 0
         }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+            ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
             ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
@@ -200,20 +240,26 @@ final class InputController {
         let loc = currentMouseLocation()
         let type: CGEventType
         let cgButton: CGMouseButton
+        let buttonNumber: Int64
         if button == "right" {
             rightButtonDown = false
             type = .rightMouseUp
             cgButton = .right
+            buttonNumber = 1
         } else if button == "middle" {
             middleButtonDown = false
             type = .otherMouseUp
             cgButton = .center
+            buttonNumber = 2
         } else {
             leftButtonDown = false
             type = .leftMouseUp
             cgButton = .left
+            buttonNumber = 0
         }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+            ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
             ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
@@ -227,29 +273,38 @@ final class InputController {
         let downType: CGEventType
         let upType: CGEventType
         let cgButton: CGMouseButton
+        let buttonNumber: Int64
         if button == "right" {
             downType = .rightMouseDown
             upType = .rightMouseUp
             cgButton = .right
+            buttonNumber = 1
         } else if button == "middle" {
             downType = .otherMouseDown
             upType = .otherMouseUp
             cgButton = .center
+            buttonNumber = 2
         } else {
             downType = .leftMouseDown
             upType = .leftMouseUp
             cgButton = .left
+            buttonNumber = 0
         }
 
         for clickState in 1...max(1, min(count, 3)) {
-            if let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgButton) {
+            currentMouseEventNumber += 1
+            if let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgButton) {
+                down.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+                down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
                 if !activeModifiers.isEmpty {
                     down.flags = activeModifiers
                 }
                 down.post(tap: .cghidEventTap)
             }
-            if let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgButton) {
+            if let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgButton) {
+                up.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
+                up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
                 if !activeModifiers.isEmpty {
                     up.flags = activeModifiers
@@ -260,14 +315,23 @@ final class InputController {
     }
 
     func scroll(dx: Double, dy: Double) {
+        let pixelY: Int32 = dy == 0 ? 0 : (Int32(dy.rounded()) != 0 ? Int32(dy.rounded()) : (dy > 0 ? 1 : -1))
+        let pixelX: Int32 = dx == 0 ? 0 : (Int32(dx.rounded()) != 0 ? Int32(dx.rounded()) : (dx > 0 ? 1 : -1))
+        guard pixelY != 0 || pixelX != 0 else { return }
         if let ev = CGEvent(
-            scrollWheelEvent2Source: nil,
+            scrollWheelEvent2Source: eventSource,
             units: .pixel,
             wheelCount: 2,
-            wheel1: Int32(dy),
-            wheel2: Int32(dx),
+            wheel1: pixelY,
+            wheel2: pixelX,
             wheel3: 0
         ) {
+            ev.location = currentMouseLocation()
+            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(pixelY))
+            ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pixelX))
+            ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(pixelY))
+            ev.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(pixelX))
             if !activeModifiers.isEmpty {
                 ev.flags = activeModifiers
             }

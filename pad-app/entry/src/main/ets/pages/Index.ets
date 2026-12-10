@@ -3,6 +3,7 @@ import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AudioBridge } from '../services/AudioBridge';
 import { isModifierKeyCode, mapKeyCodeToMac } from '../services/KeyMapper';
 import {
@@ -191,6 +192,7 @@ struct Index {
   private rawCtrlHeld: boolean = false;
   private rawAltHeld: boolean = false;
   private activeMouseButton: string | null = null;
+  private lastKeyEventSig: string = '';
 
   aboutToAppear(): void {
     try {
@@ -879,12 +881,22 @@ struct Index {
     }
   }
 
-  private handleHardwareKeyEvent(event: KeyEvent): void {
+  private handleHardwareKeyEvent(event: KeyEvent): boolean {
     if (this.activeMode !== 'screen' || this.keyboardFocused || this.showFloatingInput || this.activePopover === 'connection') {
-      return;
+      return false;
     }
+
+    // Deduplicate when both onKeyPreIme and onKeyEventDispatch/onKeyEvent see the same event
+    const sig = `${event.timestamp}_${event.keyCode}_${event.type}`;
+    if (sig === this.lastKeyEventSig) {
+      event.stopPropagation();
+      return true;
+    }
+    this.lastKeyEventSig = sig;
+
     const isDown = event.type === KeyType.Down;
     const keyCode = event.keyCode;
+    hilog.info(0x0002, 'KeyInput', 'keyCode=%{public}d type=%{public}d connected=%{public}s', keyCode, event.type, `${this.isConnected}`);
 
     // Track raw Ctrl & Alt for local escape hotkey (Ctrl + Alt + Esc)
     if (keyCode === KeyCode.KEYCODE_CTRL_LEFT || keyCode === KeyCode.KEYCODE_CTRL_RIGHT) {
@@ -900,16 +912,16 @@ struct Index {
       } else {
         this.enterImmersive();
       }
-      return;
+      return true;
     }
 
     if (!this.isConnected) {
-      return;
+      return false;
     }
 
     const macKey = mapKeyCodeToMac(keyCode, this.swapCtrlCmd);
     if (macKey === null) {
-      return;
+      return false;
     }
 
     event.stopPropagation();
@@ -923,7 +935,7 @@ struct Index {
       if (this.serverSupportsKeyEvents) {
         this.client?.sendKeyEvent(macKey, isDown);
       }
-      return;
+      return true;
     }
 
     const mods: string[] = Array.from(this.heldMacModifiers);
@@ -932,6 +944,7 @@ struct Index {
     } else if (isDown) {
       this.client?.sendKey(macKey, mods);
     }
+    return true;
   }
 
   private handleTouchpadEvent(event: TouchEvent): void {
@@ -1179,16 +1192,15 @@ struct Index {
       this.showImmersiveHud();
     }
 
-    if (event.action === MouseAction.Press) {
-      if (this.keyboardFocused) {
-        this.dismissKeyboard();
-      }
-      this.focusScreenCanvas();
+    if (event.action === MouseAction.Press && this.keyboardFocused) {
+      this.dismissKeyboard();
     }
 
     if (!this.isConnected) {
       return;
     }
+
+    event.stopPropagation();
 
     const mapped = this.mapScreenPoint(event.x, event.y);
     const nx = mapped[0];
@@ -1210,6 +1222,7 @@ struct Index {
       if (btn !== null) {
         this.activeMouseButton = btn;
         this.lastMouseMoveSent = Date.now();
+        hilog.info(0x0002, 'MouseInput', 'Press btn=%{public}s nx=%{public}f ny=%{public}f', btn, nx, ny);
         this.client?.sendMouseAbs(nx, ny);
         this.client?.sendMouseDown(btn);
       }
@@ -1217,10 +1230,13 @@ struct Index {
       const btn = this.mapMouseButton(event.button) ?? this.activeMouseButton;
       if (btn !== null) {
         this.activeMouseButton = null;
+        hilog.info(0x0002, 'MouseInput', 'Release btn=%{public}s nx=%{public}f ny=%{public}f', btn, nx, ny);
         this.client?.sendMouseAbs(nx, ny);
         this.client?.sendMouseUp(btn);
       }
+      this.focusScreenCanvas();
     } else if (event.action === MouseAction.CANCEL) {
+      hilog.info(0x0002, 'MouseInput', 'Cancel activeBtn=%{public}s', this.activeMouseButton ?? 'none');
       if (this.activeMouseButton !== null) {
         const btn = this.activeMouseButton;
         this.activeMouseButton = null;
@@ -1260,14 +1276,17 @@ struct Index {
   }
 
   private handleMouseWheel(event: AxisEvent): void {
-    if (!this.isConnected) {
+    if (!this.isConnected || event.action === AxisAction.END) {
       return;
     }
     const v = event.getVerticalAxisValue();
     const h = event.getHorizontalAxisValue();
     if (v !== 0 || h !== 0) {
       const dir = this.invertScroll ? 1 : -1;
-      this.client?.sendScroll(h * 4.0 * dir, v * 4.0 * dir);
+      const scaleV = Math.abs(v) <= 2 ? 32.0 : 4.0;
+      const scaleH = Math.abs(h) <= 2 ? 32.0 : 4.0;
+      hilog.info(0x0002, 'MouseInput', 'Axis action=%{public}d v=%{public}f h=%{public}f', event.action, v, h);
+      this.client?.sendScroll(h * scaleH * dir, v * scaleV * dir);
     }
   }
 
@@ -1675,6 +1694,7 @@ struct Index {
     }
     .id(SCREEN_CANVAS_ID)
     .focusable(true)
+    .focusOnTouch(true)
     .defaultFocus(true)
     .width('100%')
     .layoutWeight(1)
@@ -1690,7 +1710,10 @@ struct Index {
         this.scheduleRoiUpdate(220);
       }
     })
-    .onKeyEvent((event: KeyEvent) => this.handleHardwareKeyEvent(event))
+    .onKeyPreIme((event: KeyEvent): boolean => this.handleHardwareKeyEvent(event))
+    .onKeyEvent((event: KeyEvent) => {
+      this.handleHardwareKeyEvent(event);
+    })
     .onTouch((event: TouchEvent) => this.handleScreenTouch(event))
     .onMouse((event: MouseEvent) => this.handleScreenMouse(event))
     .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
@@ -2529,5 +2552,10 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor(this.isImmersive ? '#000000' : '#090D16')
+    .focusable(true)
+    .onKeyEventDispatch((event: KeyEvent): boolean => this.handleHardwareKeyEvent(event))
+    .onKeyEvent((event: KeyEvent) => {
+      this.handleHardwareKeyEvent(event);
+    })
   }
 }
