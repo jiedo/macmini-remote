@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
+import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
+import { inputMethod } from '@kit.IMEKit';
 import { AudioBridge } from '../services/AudioBridge';
 import {
   APP_VERSION,
@@ -71,6 +73,7 @@ struct Index {
   // Touchpad & input states
   @State dragLocked: boolean = false;
   @State textInput: string = '';
+  @State keyboardFocused: boolean = false;
 
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
@@ -91,6 +94,11 @@ struct Index {
   private lastPadMouseY: number = -1;
 
   aboutToAppear(): void {
+    try {
+      this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+    } catch (_e) {
+      // ignore
+    }
     this.client = new RemoteClient({
       onConnected: () => {
         this.isConnected = true;
@@ -168,7 +176,22 @@ struct Index {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
+  private dismissKeyboard(): void {
+    this.keyboardFocused = false;
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (_e) {
+      // ignore
+    }
+    try {
+      inputMethod.getController().stopInputSession();
+    } catch (_e) {
+      // ignore
+    }
+  }
+
   private toggleConnect(): void {
+    this.dismissKeyboard();
     if (this.isConnected) {
       this.stopAllAudio();
       this.client?.disconnect();
@@ -189,6 +212,7 @@ struct Index {
   }
 
   private switchMode(mode: string): void {
+    this.dismissKeyboard();
     if (this.activeMode === mode) {
       return;
     }
@@ -289,6 +313,9 @@ struct Index {
   }
 
   private handleTouchpadEvent(event: TouchEvent): void {
+    if (event.type === TouchType.Down && this.keyboardFocused) {
+      this.dismissKeyboard();
+    }
     if (!this.isConnected || event.touches.length === 0 || event.source === SourceType.Mouse) {
       return;
     }
@@ -434,6 +461,9 @@ struct Index {
   }
 
   private handleScreenTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Down && this.keyboardFocused) {
+      this.dismissKeyboard();
+    }
     if (!this.isConnected || event.touches.length === 0 || event.source === SourceType.Mouse) {
       return;
     }
@@ -521,6 +551,9 @@ struct Index {
   }
 
   private handleScreenMouse(event: MouseEvent): void {
+    if (event.action === MouseAction.Press && this.keyboardFocused) {
+      this.dismissKeyboard();
+    }
     if (!this.isConnected) {
       return;
     }
@@ -551,6 +584,9 @@ struct Index {
   }
 
   private handleTouchpadMouse(event: MouseEvent): void {
+    if (event.action === MouseAction.Press && this.keyboardFocused) {
+      this.dismissKeyboard();
+    }
     if (!this.isConnected) {
       return;
     }
@@ -606,8 +642,20 @@ struct Index {
         .backgroundColor('#1E293B')
         .borderRadius(8)
         .padding({ left: 10, right: 10 })
+        .onFocus(() => {
+          this.keyboardFocused = true;
+        })
+        .onBlur(() => {
+          this.keyboardFocused = false;
+        })
         .onChange((val: string) => {
           this.serverAddress = val;
+        })
+        .onSubmit(() => {
+          this.dismissKeyboard();
+          if (!this.isConnected) {
+            this.toggleConnect();
+          }
         })
 
       Button(this.isConnected ? '断开' : '连接')
@@ -618,6 +666,14 @@ struct Index {
         .fontColor('#FFFFFF')
         .borderRadius(8)
         .onClick(() => this.toggleConnect())
+
+      Button('收起键盘')
+        .height(34)
+        .fontSize(12)
+        .backgroundColor(this.keyboardFocused ? '#D97706' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(8)
+        .onClick(() => this.dismissKeyboard())
 
       // Mode Switcher
       Row({ space: 4 }) {
@@ -992,6 +1048,12 @@ struct Index {
           .backgroundColor('#1E293B')
           .borderRadius(10)
           .padding({ left: 12, right: 12 })
+          .onFocus(() => {
+            this.keyboardFocused = true;
+          })
+          .onBlur(() => {
+            this.keyboardFocused = false;
+          })
           .onChange((val: string) => {
             this.textInput = val;
           })
