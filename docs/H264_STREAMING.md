@@ -1,6 +1,6 @@
-# H.264 硬件投屏与 4G 低带宽优化设计文档（v1.6.0）
+# H.264 硬件投屏、局部 ROI 与 4G 低带宽优化设计文档（v2.0.0）
 
-本文档记录 `macmini-remote` 从全屏逐帧 JPEG（MJPEG）升级为 **端到端 H.264 硬件编解码流** 的背景、协议设计、核心实现、功耗与流量分析及后续演进方向。
+本文档记录 `macmini-remote` 全面升级为 **端到端纯 H.264 硬件编解码流（全屏 + 局部 ROI）与纯 IMA-ADPCM 语音** 的背景、协议设计、核心实现、零闪屏双缓冲架构与流量分析。
 
 ---
 
@@ -25,25 +25,28 @@
 ```text
 Mac mini (mac-server)                                       MatePad Mini (pad-app)
 ───────────────────────────────────────────────────         ───────────────────────────────────────────────
-ScreenCaptureKit (NV12 420v, 跳过 .idle/.blank 帧)          WebSocket 接收 0x07 二进制帧
-        │                                                           │
-        ▼                                                           ▼
-H264HardwareEncoder (VideoToolbox 硬编)                     libh264decoder.so (C++ NAPI 非阻塞队列)
+ScreenCaptureKit (NV12 420v, captureResolution=.best)       WebSocket 接收 0x07 (全屏) / 0x08 (局部 ROI)
+  - 跳过 .idle/.blank 帧（静止 0 流量）                              │
+  - 双指放大时仅采集 sourceRect，长边最高 2560px（横竖屏通用）        ▼
+        │                                                   libh264decoder.so (C++ NAPI 三槽位非阻塞硬解)
+        ▼                                                     - Slot 0: 全屏底图 (h264ScreenSurface)
+H264HardwareEncoder (VideoToolbox High Profile 硬编)          - Slot 1/2: 乒乓双缓冲 ROI (Surface A/B)
   - 关 B 帧 / RealTime / 长 GOP (600帧)                             │
-  - 每 IDR 内联 Annex-B SPS + PPS                                   ▼
-        │                                                   OH_VideoDecoder (低延迟硬件解码)
-        ▼                                                           │ (零拷贝 Surface)
-RemoteServer (WebSocket 0x07 + 背压 IDR 恢复) ──── 4G/LAN ──► XComponent (OHNativeWindow)
-                                                                    ▲
-                                                            双指放大时叠加高清 ROI JPEG 覆盖层
+  - 每 IDR 内联 Annex-B SPS + PPS + 帧级 sourceFrameRefcon          ▼
+  - 按像素总面积算码率，IDR 突发上限 ≥ 220 KB/s             OH_VideoDecoder (低延迟硬解直出 GPU 纹理)
+        │                                                           │ (零拷贝 XComponentType.TEXTURE)
+        ▼                                                           ▼
+RemoteServer (WebSocket 0x07/0x08 + 背压 IDR 恢复) ────────► ArkUI 1:1 物理尺寸合成 + RenderOutputBuffer 回调原子切层
 ```
 
 ---
 
-## 3. 协议变更（v1.6.0，向后兼容 `protocolMajor = 1`）
+## 3. 协议设计（v2.0.0，`protocolMajor = 2`，已清理所有旧版 JPEG/PCM 兼容）
 
-### 3.1 新增二进制帧类型
-- **`0x07`（`TAG_SCREEN_H264_FRAME`）**：Mac → Pad 实时 H.264 视频帧
+### 3.1 二进制帧类型（仅保留最优编码）
+- **`0x05`（`TAG_UPLINK_AUDIO_ADPCM`）**：Pad 麦克风 → Mac `BlackHole 2ch`（16kHz 单声道 IMA-ADPCM + VAD 静音门控）
+- **`0x06`（`TAG_DOWNLINK_AUDIO_ADPCM`）**：Mac 系统音频 → Pad 扬声器（16kHz 单声道 IMA-ADPCM + VAD 静音门控）
+- **`0x07`（`TAG_SCREEN_H264_FRAME`）**：Mac → Pad 全屏 H.264 视频帧
 
 | 字节偏移 | 长度 | 类型 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -53,10 +56,26 @@ RemoteServer (WebSocket 0x07 + 背压 IDR 恢复) ──── 4G/LAN ──► 
 | `4..5` | 2B | `UInt16LE` | 编码画面高度（像素） |
 | `6..` | N | `Bytes` | Annex-B 格式 H.264 NAL 单元流（`00 00 00 01` 起始码） |
 
-### 3.2 新增/扩展 JSON 控制消息
-- **`hello`（Server → Pad）**：新增 `"videoCodecs": ["h264", "jpeg"]`，供客户端探测服务端能力。
-- **`stream_config`（Pad → Server）**：新增可选字段 `"codec": "h264" | "jpeg"`（默认 `"jpeg"`，保证与旧版客户端完全兼容）。
-- **`request_keyframe`（Pad → Server）**：客户端在 `XComponent` Surface 就绪、切回投屏或解码器需恢复时，主动请求服务端立即输出一个 IDR 关键帧。
+- **`0x08`（`TAG_SCREEN_H264_ROI_FRAME`）**：Mac → Pad 局部放大高清 ROI H.264 视频帧
+
+| 字节偏移 | 长度 | 类型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0` | 1B | `UInt8` | 包类型 Tag = `0x08` |
+| `1` | 1B | `UInt8` | `flags`：bit 0 (`0x01`) = 是否为 IDR 关键帧（含内联 SPS/PPS） |
+| `2..3` | 2B | `UInt16LE` | 编码画面宽度（像素） |
+| `4..5` | 2B | `UInt16LE` | 编码画面高度（像素） |
+| `6..9` | 4B | `Float32LE` | 归一化 ROI 左上角 `x` (`0..1`) |
+| `10..13` | 4B | `Float32LE` | 归一化 ROI 左上角 `y` (`0..1`) |
+| `14..17` | 4B | `Float32LE` | 归一化 ROI 宽度 `w` (`0..1`) |
+| `18..21` | 4B | `Float32LE` | 归一化 ROI 高度 `h` (`0..1`) |
+| `22..` | N | `Bytes` | Annex-B 格式 H.264 NAL 单元流（`00 00 00 01` 起始码） |
+
+### 3.2 核心 JSON 控制消息
+- **`hello` / `client_hello`**：校验 `protocolMajor = 2`，下发显示器列表、当前活跃屏幕与权限状态。
+- **`stream_config`**：控制 `screen`、`downlinkAudio`、`width`、`fps`、`quality`、`showsCursor`。
+- **`set_roi`**：双指放大/拖动结束后下发可见区域 `(active, x, y, w, h)`，服务端切换 `sourceRect` 并维持 H.264 编码。
+- **`select_display`**：切换多显示器（服务端持久化追踪 `appliedDisplayID`，避免重配任务取消导致漏切）。
+- **`request_keyframe`**：客户端在 `XComponent` 就绪或解码器恢复时主动请求 IDR 关键帧。
 
 ---
 
@@ -64,26 +83,27 @@ RemoteServer (WebSocket 0x07 + 背压 IDR 恢复) ──── 4G/LAN ──► 
 
 ### 4.1 Mac 服务端（`mac-server`）
 - **`mac-server/Sources/MacMiniRemote/H264HardwareEncoder.swift`**
-  - 基于 `VTCompressionSession` 创建硬件 H.264 编码器（`kVTProfileLevel_H264_Main_AutoLevel`）。
+  - 基于 `VTCompressionSession` 创建硬件 H.264 High Profile 编码器（`kVTProfileLevel_H264_High_AutoLevel`），支持 8×8 变换与 CABAC，文字边缘更锐利。
   - 关键低延迟参数：`RealTime = true`、`AllowFrameReordering = false`（禁用 B 帧）、`MaxKeyFrameInterval = 600`、`MaxKeyFrameIntervalDuration = 60s`。
-  - 根据 `width`、`fps`、`quality` 自动计算 4G 友好码率（180 Kbps – 4 Mbps），并通过 `DataRateLimits` 将 1 秒短时峰值限制在平均码率的约 1.6 倍，避免 4G 突发拥塞。
-  - 在编码回调中自动将 AVCC 长度前缀转换为 **Annex-B 起始码**，并在每个 IDR 关键帧前内联写入 SPS/PPS。
+  - 通过 `VTCompressionSessionEncodeFrame` 的 `sourceFrameRefcon` 为每一帧精确绑定 `isRoi` 与 `roiRect` 元数据，确保切区域/平移时画面与坐标严格 1:1 对齐。
+  - 按总像素面积（`width × height` 相对 `1280×720`）计算目标码率（横竖屏一致），并为 ROI 提高清晰度预算（下限 `1.4 Mbps`）及放宽 1 秒 `DataRateLimits` 突发上限（`≥ 220 KB/s`），保证放大后的第一帧 IDR 关键帧即刻锐利清晰，同时静止仍保持 0 流量。
+  - 在编码回调中将 AVCC 长度前缀转换为 **Annex-B 起始码**，并在每个 IDR 关键帧前内联写入 SPS/PPS。
 - **`mac-server/Sources/MacMiniRemote/ScreenAudioStreamer.swift`**
-  - 检查 `SCStreamFrameInfo.status`，跳过 `.idle` / `.blank` / `.suspended` 等非 `.complete` 帧，实现**屏幕静止时 0 帧输出、0 带宽占用**。
-  - H.264 模式下使用 `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`（NV12）零拷贝送入硬编；双指局部放大触发 ROI 时自动切回高清局部 JPEG 覆盖层，退出 ROI 后切回 H.264 并强制发 IDR。
+  - 全程固定 `NV12`（`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`）零拷贝送入硬编；显式设置 `captureResolution = .best` 与 `scalesToFit = true`，确保 Retina / 4K HiDPI 屏幕按物理原生像素采集。
+  - ROI 模式不区分横竖屏，按长边上限 `min(2560, max(targetWidth, 1920))` 保留 1:1 原生 Retina 像素（避免竖屏 4K 显示器被横屏高度上限压糊）。
+  - 持久化追踪 `appliedDisplayID`，确保多屏切换（`updateContentFilter`）在连续 `stream_config` 重配时永不丢失。
+  - 检查 `SCStreamFrameInfo.status`，跳过 `.idle` / `.blank` / `.suspended` 帧，实现屏幕静止 0 带宽占用。
 - **`mac-server/Sources/MacMiniRemote/RemoteServer.swift`**
-  - 实现 H.264 专用背压策略：若上一帧 WebSocket 尚未发完（`videoInFlight == true`），丢弃当前帧并置 `waitingForH264KeyFrame = true`，同时调用 `streamer.requestKeyFrame()`，直到下一个干净的 IDR 到达才恢复发送，彻底避免弱网丢 P 帧导致的花屏/绿屏。
+  - 统一通过 `0x07`（全屏）与 `0x08`（局部 ROI）发送 H.264 帧，并共用背压丢帧 + IDR 恢复策略，彻底避免弱网丢 P 帧导致的花屏/绿屏。
 
 ### 4.2 MatePad 客户端（`pad-app`）
 - **`pad-app/entry/src/main/cpp/h264_decoder.cpp`** & **`CMakeLists.txt`**
-  - 构建原生共享库 `libh264decoder.so`，暴露 `attachSurface(surfaceId)`、`detachSurface()`、`decodeFrame(data, isKeyFrame, width, height)`、`release()` 四个 NAPI 接口。
-  - 使用 `OH_NativeWindow_CreateNativeWindowFromSurfaceId` 直接将 ArkUI `XComponent` 的 `surfaceId` 绑定到 `OH_VideoDecoder`。
-  - 开启 `OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY = 1`；通过异步输入/待解码双队列实现非阻塞喂帧（不卡 ArkTS 主线程）；输出回调直接调用 `OH_VideoDecoder_RenderOutputBuffer` 零拷贝渲染到屏幕。
-  - 分辨率变更或解码器异常时，自动在下一个 IDR 关键帧处平滑重建解码器。
+  - 构建原生共享库 `libh264decoder.so`，支持 **3 槽位独立硬件解码器**（Slot 0 全屏底图、Slot 1 ROI 缓冲 A、Slot 2 ROI 缓冲 B），暴露 `attachSurface(slot, surfaceId)`、`detachSurface(slot)`、`decodeFrame(slot, data, isKeyFrame, width, height, generation)`、`setFrameRenderedCallback(cb)`、`release()`。
+  - 开启 `OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY = 1`；输出回调执行 `OH_VideoDecoder_RenderOutputBuffer` 真正上屏后，通过 `napi_threadsafe_function` 回传 `(slot, generation)` 通知 ArkTS。
 - **`pad-app/entry/src/main/ets/pages/Index.ets`**
-  - 投屏画布在 H.264 模式下渲染 `XComponent(SURFACE)`，其上叠放局部高清 ROI `Image` 层。
-  - 在「设置」面板新增 **「视频编码: H.264 硬编 / JPEG 兼容」** 实时切换开关，支持随时与旧版 JPEG 对比或降级。
-  - 禁用 H.264 模式下的基于 FPS 降档逻辑（避免因静止零帧导致误降画质）。
+  - 所有视频层使用 **`XComponentType.TEXTURE`**（零拷贝 GPU 纹理并由 ArkUI 同帧合成，彻底消除独立 `SURFACE` 图层在缩放/拖动时的抖动与打架）。
+  - **乒乓双缓冲 ROI + 1:1 实际尺寸渲染**：将 ROI `XComponent` A/B 置于 `.scale()` 容器之外并按真实屏幕尺寸布局（避免先按极小布局尺寸降采样再被 `.scale()` 拉糊）；拖动或缩放松手收到新 ROI 时，保持当前前缓冲可见、新帧在隐藏后缓冲解码，待 `RenderOutputBuffer` 回调确认上屏后再单帧原子切换，彻底消除闪屏。
+  - 底部 `ROI H.264 ●` 徽章绑定稳定的 `roiActive` 状态，拖动与缩放过程中不闪烁、不导致工具栏位移。
 
 ---
 

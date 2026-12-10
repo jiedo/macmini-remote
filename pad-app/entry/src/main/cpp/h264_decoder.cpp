@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr int32_t kMaxSlots = 2; // 0 = base full-screen surface, 1 = ROI HD surface
+constexpr int32_t kMaxSlots = 3; // 0 = base full-screen, 1 = ROI buffer A, 2 = ROI buffer B
 
 struct RenderedEvent {
     int32_t slot;
@@ -400,7 +400,7 @@ private:
     std::deque<PendingFrame> pendingFrames_;
 };
 
-NativeH264Decoder g_decoders[kMaxSlots] = {NativeH264Decoder(0), NativeH264Decoder(1)};
+NativeH264Decoder g_decoders[kMaxSlots] = {NativeH264Decoder(0), NativeH264Decoder(1), NativeH264Decoder(2)};
 
 napi_value AttachSurface(napi_env env, napi_callback_info info) {
     size_t argc = 2;

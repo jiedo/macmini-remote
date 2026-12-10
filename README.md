@@ -6,8 +6,8 @@
 
 ```
 macmini-remote/
-├── mac-server/    # Mac mini 原生 Swift 菜单栏常驻 App（WebSocket + CoreAudio + ScreenCaptureKit + CGEvent）
-└── pad-app/       # HarmonyOS MatePad Mini 客户端（ArkTS + AudioKit + NetworkKit + ImageKit）
+├── mac-server/    # Mac mini 原生 Swift 菜单栏常驻 App（WebSocket + CoreAudio + ScreenCaptureKit + VideoToolbox H.264 + CGEvent）
+└── pad-app/       # HarmonyOS MatePad Mini 客户端（ArkTS + C++ NAPI OH_VideoDecoder + AudioKit + NetworkKit）
 ```
 
 ## 核心功能
@@ -16,12 +16,13 @@ macmini-remote/
    - 大面积多点触控板：单指移动光标、轻点左键、双击、双指滚动、双指轻点右键、拖拽锁定。
    - Vibe Coding 常用快捷键面板：`Esc`、`Tab`、`⌃C`、`⌘K`、`⌘L`、`⌘C/V/Z/S/A`、`⌘Space`、`Enter`、方向键与退格。
    - 底部文本输入栏：支持中文及平板自带语音输入法，一键注入到 Mac mini 当前焦点窗口。
-2. **实时投屏模式**
-   - Mac 端使用 `ScreenCaptureKit` 硬件采集主屏幕并压缩为 JPEG 帧流式传输至 MatePad。
-   - 在平板画面上直接点击 / 双击 / 拖动即可精准控制 Mac mini 光标与点击。
-3. **双向语音转发（配合 BlackHole 2ch）**
-   - **上行（Pad 麦克风 → Mac `BlackHole 2ch`）**：支持「按住说话 (PTT)」与「麦克风常开」两种模式；Mac 端通过 `CoreAudio` + `AVAudioEngine` 将平板采集的 16kHz PCM 实时播放到 `BlackHole 2ch`，在 macOS 语音输入/听写/AI 语音工具（如 Typeless、Wispr Flow、Superwhisper、macOS 听写等）中将麦克风设为 **`BlackHole 2ch`** 即可使用。
-   - **下行（Mac 系统声音 → Pad 扬声器）**：点击平板「Mac 声音: 开」，Mac 端通过 `ScreenCaptureKit` 采集系统音频（自动设置 `excludesCurrentProcessAudio = true` 排除自身写入 BlackHole 的声音，避免啸叫与回声）并实时推送到平板播放。
+2. **实时投屏模式（端到端 H.264 硬编硬解 + 局部高清 ROI）**
+   - Mac 端使用 `ScreenCaptureKit`（NV12 + Retina 原生分辨率采集，静止帧自动跳过实现 0 流量）与 `VideoToolbox` H.264 High Profile 硬件编码实时推送至 MatePad。
+   - MatePad 端通过原生 C++ `OH_VideoDecoder` 三槽位硬件解码直出 `XComponentType.TEXTURE` GPU 纹理；双指局部放大仅采集并传输放大区域的 H.264 流，并通过乒乓双缓冲实现零闪屏 1:1 Retina 清晰度。
+   - 支持多显示器切换、沉浸式全屏 KVM、蓝牙外接键盘直通与外接鼠标绝对定位。
+3. **双向语音转发（配合 BlackHole 2ch，IMA-ADPCM + VAD 静音门控）**
+   - **上行（Pad 麦克风 → Mac `BlackHole 2ch`）**：支持「按住说话 (PTT)」与「麦克风常开」两种模式；平板采集 16kHz 音频经 VAD 静音门控与 IMA-ADPCM 压缩后实时发往 Mac，由 `CoreAudio` + `AVAudioEngine` 解码播放到 `BlackHole 2ch`，在 macOS 语音输入/听写/AI 语音工具（如 Typeless、Wispr Flow、Superwhisper、macOS 听写等）中将麦克风设为 **`BlackHole 2ch`** 即可使用。
+   - **下行（Mac 系统声音 → Pad 扬声器）**：点击平板「Mac 声音: 开」，Mac 端通过 `ScreenCaptureKit` 采集系统音频（自动设置 `excludesCurrentProcessAudio = true` 排除自身写入 BlackHole 的声音，避免啸叫与回声）并经 IMA-ADPCM 压缩推送到平板播放。
 
 ---
 
@@ -73,10 +74,13 @@ cd macmini-remote/mac-server
 
 ---
 
-## 三、通信协议简述（WebSocket `ws://<IP>:8765`）
+## 三、通信协议简述（WebSocket `ws://<IP>:8765`，v2.0.0）
 
-- **Text 帧（JSON 控制指令）**：`mouse_move`、`mouse_abs`、`mouse_click`、`mouse_down`、`mouse_up`、`scroll`、`text`、`key`、`stream_config`、`hello`、`ping`/`pong`。
+- **Text 帧（JSON 控制指令）**：`mouse_move`、`mouse_abs`、`mouse_click`、`mouse_down`、`mouse_up`、`scroll`、`text`、`key`、`key_event`、`release_all`、`stream_config`、`set_roi`、`select_display`、`request_keyframe`、`hello`/`client_hello`、`ping`/`pong`。
 - **Binary 帧（1 字节 Tag + Payload）**：
-  - `0x01`：上行语音（Pad → Mac `BlackHole 2ch`，16kHz / Mono / S16LE PCM）
-  - `0x02`：下行语音（Mac 系统音频 → Pad，16kHz / Mono / S16LE PCM）
-  - `0x03`：实时屏幕帧（Mac → Pad，JPEG）
+  - `0x05`：上行语音（Pad → Mac `BlackHole 2ch`，16kHz / Mono IMA-ADPCM）
+  - `0x06`：下行语音（Mac 系统音频 → Pad，16kHz / Mono IMA-ADPCM）
+  - `0x07`：全屏 H.264 视频帧（Mac → Pad，flags + width + height + Annex-B H.264）
+  - `0x08`：局部高清 ROI H.264 视频帧（Mac → Pad，flags + width + height + 16B Float32LE rect + Annex-B H.264）
+
+更多架构与优化细节见 [docs/H264_STREAMING.md](docs/H264_STREAMING.md) 与 [docs/IMMERSIVE_KVM_UI.md](docs/IMMERSIVE_KVM_UI.md)。

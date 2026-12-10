@@ -101,15 +101,20 @@ struct Index {
   @State pttPressed: boolean = false;
   @State downlinkAudioOn: boolean = false;
 
-  // Screen mirroring states (dual-layer H.264: full-screen base + zero-flicker ROI overlay)
+  // Screen mirroring states (triple-surface H.264: full-screen base + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
   @State roiActive: boolean = false;
   @State h264HasFrame: boolean = false;
-  @State h264RoiVisible: boolean = false;
-  @State h264RoiX: number = 0;
-  @State h264RoiY: number = 0;
-  @State h264RoiW: number = 1;
-  @State h264RoiH: number = 1;
+  // 0 = none visible (show base), 1 = ROI buffer A visible, 2 = ROI buffer B visible
+  @State activeRoiSlot: number = 0;
+  @State roiAX: number = 0;
+  @State roiAY: number = 0;
+  @State roiAW: number = 1;
+  @State roiAH: number = 1;
+  @State roiBX: number = 0;
+  @State roiBY: number = 0;
+  @State roiBW: number = 1;
+  @State roiBH: number = 1;
   @State screenViewWidth: number = 1;
   @State screenViewHeight: number = 1;
   @State remoteScreenWidth: number = 1920;
@@ -145,10 +150,13 @@ struct Index {
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
   private h264XComponentController: XComponentController = new XComponentController();
-  private h264RoiXComponentController: XComponentController = new XComponentController();
+  private h264RoiAXComponentController: XComponentController = new XComponentController();
+  private h264RoiBXComponentController: XComponentController = new XComponentController();
   private h264SurfaceReady: boolean = false;
-  private h264RoiSurfaceReady: boolean = false;
+  private h264RoiASurfaceReady: boolean = false;
+  private h264RoiBSurfaceReady: boolean = false;
   private h264RoiGen: number = 0;
+  private pendingRoiSlot: number = 0;
   private lastTouchX: number = 0;
   private lastTouchY: number = 0;
   private touchMoved: boolean = false;
@@ -190,9 +198,11 @@ struct Index {
         if (!this.h264HasFrame) {
           this.h264HasFrame = true;
         }
-      } else if (slot === 1) {
-        if (generation === this.h264RoiGen && this.roiActive && this.screenScale > 1.05 && this.activeMode === 'screen') {
-          this.h264RoiVisible = true;
+      } else if (slot === 1 || slot === 2) {
+        if (slot === this.pendingRoiSlot && generation === this.h264RoiGen
+          && this.roiActive && this.screenScale > 1.05 && this.activeMode === 'screen') {
+          // Atomic ping-pong swap: back-buffer is already rendered, promote it without hiding front-buffer first
+          this.activeRoiSlot = slot;
         }
       }
     });
@@ -208,12 +218,17 @@ struct Index {
         this.hostSummary = '';
         this.hasPermissionWarn = false;
         this.h264HasFrame = false;
-        this.h264RoiVisible = false;
+        this.activeRoiSlot = 0;
+        this.pendingRoiSlot = 0;
         this.h264RoiGen += 1;
-        this.h264RoiX = 0;
-        this.h264RoiY = 0;
-        this.h264RoiW = 1;
-        this.h264RoiH = 1;
+        this.roiAX = 0;
+        this.roiAY = 0;
+        this.roiAW = 1;
+        this.roiAH = 1;
+        this.roiBX = 0;
+        this.roiBY = 0;
+        this.roiBW = 1;
+        this.roiBH = 1;
         this.roiActive = false;
         this.lastRequestedRoi = null;
         this.clearHeldInputState();
@@ -278,8 +293,8 @@ struct Index {
         }
         const decoded = h264Decoder.decodeFrame(0, annexB, isKeyFrame, width, height, 0);
         if (decoded) {
-          if (!this.roiActive && this.h264RoiVisible) {
-            this.h264RoiVisible = false;
+          if (!this.roiActive && this.activeRoiSlot !== 0) {
+            this.activeRoiSlot = 0;
           }
           if (!this.h264HasFrame) {
             this.h264HasFrame = true;
@@ -299,29 +314,50 @@ struct Index {
         width: number,
         height: number
       ) => {
-        if (!this.h264RoiSurfaceReady || !this.roiActive || this.screenScale <= 1.05 || this.activeMode !== 'screen') {
+        if (!this.roiActive || this.screenScale <= 1.05 || this.activeMode !== 'screen') {
           return;
         }
-        const rectChanged = !this.h264RoiVisible
-          || Math.abs(x - this.h264RoiX) > 0.002
-          || Math.abs(y - this.h264RoiY) > 0.002
-          || Math.abs(w - this.h264RoiW) > 0.002
-          || Math.abs(h - this.h264RoiH) > 0.002;
+        const curSlot = this.activeRoiSlot;
+        const curX = curSlot === 1 ? this.roiAX : (curSlot === 2 ? this.roiBX : -1);
+        const curY = curSlot === 1 ? this.roiAY : (curSlot === 2 ? this.roiBY : -1);
+        const curW = curSlot === 1 ? this.roiAW : (curSlot === 2 ? this.roiBW : 0);
+        const curH = curSlot === 1 ? this.roiAH : (curSlot === 2 ? this.roiBH : 0);
+        const rectChanged = curSlot === 0
+          || Math.abs(x - curX) > 0.002
+          || Math.abs(y - curY) > 0.002
+          || Math.abs(w - curW) > 0.002
+          || Math.abs(h - curH) > 0.002;
         if (rectChanged) {
           if (!isKeyFrame) {
             this.client?.sendRequestKeyFrame();
             return;
           }
-          // Hide ROI layer while decoding new rect so base full-screen layer shows seamlessly underneath
-          this.h264RoiVisible = false;
-          this.h264RoiX = x;
-          this.h264RoiY = y;
-          this.h264RoiW = w;
-          this.h264RoiH = h;
+          // Decode new ROI into the hidden back-buffer while keeping the current ROI visible (zero flicker)
+          let targetSlot = curSlot === 1 ? 2 : 1;
+          if (targetSlot === 1 && !this.h264RoiASurfaceReady) {
+            targetSlot = this.h264RoiBSurfaceReady ? 2 : 0;
+          } else if (targetSlot === 2 && !this.h264RoiBSurfaceReady) {
+            targetSlot = this.h264RoiASurfaceReady ? 1 : 0;
+          }
+          if (targetSlot === 0) {
+            return;
+          }
+          if (targetSlot === 1) {
+            this.roiAX = x;
+            this.roiAY = y;
+            this.roiAW = w;
+            this.roiAH = h;
+          } else {
+            this.roiBX = x;
+            this.roiBY = y;
+            this.roiBW = w;
+            this.roiBH = h;
+          }
           this.h264RoiGen += 1;
-          h264Decoder.decodeFrame(1, annexB, isKeyFrame, width, height, this.h264RoiGen);
+          this.pendingRoiSlot = targetSlot;
+          h264Decoder.decodeFrame(targetSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
         } else {
-          const decoded = h264Decoder.decodeFrame(1, annexB, isKeyFrame, width, height, this.h264RoiGen);
+          const decoded = h264Decoder.decodeFrame(curSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
           if (!decoded && !isKeyFrame) {
             this.client?.sendRequestKeyFrame();
           }
@@ -347,14 +383,12 @@ struct Index {
     this.client?.disconnect();
     h264Decoder.release();
     this.h264SurfaceReady = false;
-    this.h264RoiSurfaceReady = false;
+    this.h264RoiASurfaceReady = false;
+    this.h264RoiBSurfaceReady = false;
     this.h264HasFrame = false;
-    this.h264RoiVisible = false;
+    this.activeRoiSlot = 0;
+    this.pendingRoiSlot = 0;
     this.h264RoiGen += 1;
-    this.h264RoiX = 0;
-    this.h264RoiY = 0;
-    this.h264RoiW = 1;
-    this.h264RoiH = 1;
   }
 
   private clearHeldInputState(): void {
@@ -658,7 +692,8 @@ struct Index {
   private disableRoiOverlay(): void {
     this.clearRoiDebounce();
     this.h264RoiGen += 1;
-    this.h264RoiVisible = false;
+    this.pendingRoiSlot = 0;
+    this.activeRoiSlot = 0;
     if (this.roiActive) {
       this.roiActive = false;
       this.lastRequestedRoi = null;
@@ -1258,6 +1293,10 @@ struct Index {
   private handleMouseWheelPanStart(event: GestureEvent): void {
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
+    if (this.touchWheelActive) {
+      hilog.info(0x0001, 'MouseInput', 'PanWheelStart ox=%{public}s oy=%{public}s',
+        event.offsetX.toFixed(1), event.offsetY.toFixed(1));
+    }
   }
 
   private handleMouseWheelPanUpdate(event: GestureEvent): void {
@@ -1270,10 +1309,10 @@ struct Index {
       this.lastWheelPanY = event.offsetY;
       return;
     }
-    // Only handle mouse-wheel pan (not active mouse button dragging, not finger touch)
     const axisV = event.axisVertical ?? 0;
     const axisH = event.axisHorizontal ?? 0;
-    const isWheelSource = (axisV !== 0 || axisH !== 0) ||
+    const isWheelSource = this.touchWheelActive ||
+      (axisV !== 0 || axisH !== 0) ||
       (event.source === SourceType.Mouse && this.activeMouseButton === null && !this.touchMouseDragging);
     if (!isWheelSource) {
       this.lastWheelPanX = event.offsetX;
@@ -1284,10 +1323,10 @@ struct Index {
     const dy = event.offsetY - this.lastWheelPanY;
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
-    const scrollX = axisH !== 0 ? axisH * (Math.abs(axisH) <= 2 ? 32.0 : 4.0) : dx * 2.5;
-    const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.5;
+    const scrollX = axisH !== 0 ? axisH * (Math.abs(axisH) <= 2 ? 32.0 : 4.0) : dx * 2.2;
+    const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.2;
     if (scrollX !== 0 || scrollY !== 0) {
-      const dir = this.invertScroll ? 1 : -1;
+      const dir = this.touchWheelActive ? (this.invertScroll ? -1 : 1) : (this.invertScroll ? 1 : -1);
       hilog.info(0x0001, 'MouseInput', 'PanWheel src=%{public}d dx=%{public}s dy=%{public}s av=%{public}s',
         event.source, dx.toFixed(1), dy.toFixed(1), axisV.toFixed(2));
       this.client?.sendScroll(scrollX * dir, scrollY * dir);
@@ -1673,33 +1712,64 @@ struct Index {
         .scale({ x: this.screenScale, y: this.screenScale })
         .translate({ x: this.screenOffsetX, y: this.screenOffsetY })
 
-        // Render ROI surface at full 1:1 on-screen layout size (outside .scale())
-        // so XComponentType.TEXTURE is never downsampled to a tiny pre-scale box and stretched up.
+        // Ping-pong double-buffered ROI surfaces at 1:1 on-screen size (outside .scale()):
+        // New ROI decodes into the hidden back-buffer while the front-buffer stays visible, then swaps atomically.
         XComponent({
-          id: 'h264RoiSurface',
+          id: 'h264RoiSurfaceA',
           type: XComponentType.TEXTURE,
-          controller: this.h264RoiXComponentController
+          controller: this.h264RoiAXComponentController
         })
-          .width(this.getDrawWidth() * this.h264RoiW * this.screenScale)
-          .height(this.getDrawHeight() * this.h264RoiH * this.screenScale)
+          .width(this.getDrawWidth() * this.roiAW * this.screenScale)
+          .height(this.getDrawHeight() * this.roiAH * this.screenScale)
           .position({
-            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.h264RoiX - 0.5) * this.getDrawWidth() * this.screenScale,
-            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.h264RoiY - 0.5) * this.getDrawHeight() * this.screenScale
+            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.roiAX - 0.5) * this.getDrawWidth() * this.screenScale,
+            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.roiAY - 0.5) * this.getDrawHeight() * this.screenScale
           })
-          .opacity(this.h264RoiVisible ? 1 : 0)
-          .zIndex(1)
+          .opacity(this.activeRoiSlot === 1 ? 1 : 0)
+          .zIndex(this.activeRoiSlot === 1 ? 2 : 1)
           .hitTestBehavior(HitTestMode.None)
           .onLoad(() => {
-            const sid = this.h264RoiXComponentController.getXComponentSurfaceId();
+            const sid = this.h264RoiAXComponentController.getXComponentSurfaceId();
             if (h264Decoder.attachSurface(1, sid)) {
-              this.h264RoiSurfaceReady = true;
+              this.h264RoiASurfaceReady = true;
             }
           })
           .onDestroy(() => {
-            this.h264RoiSurfaceReady = false;
-            this.h264RoiVisible = false;
+            this.h264RoiASurfaceReady = false;
+            if (this.activeRoiSlot === 1) {
+              this.activeRoiSlot = 0;
+            }
             this.h264RoiGen += 1;
             h264Decoder.detachSurface(1);
+          })
+
+        XComponent({
+          id: 'h264RoiSurfaceB',
+          type: XComponentType.TEXTURE,
+          controller: this.h264RoiBXComponentController
+        })
+          .width(this.getDrawWidth() * this.roiBW * this.screenScale)
+          .height(this.getDrawHeight() * this.roiBH * this.screenScale)
+          .position({
+            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.roiBX - 0.5) * this.getDrawWidth() * this.screenScale,
+            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.roiBY - 0.5) * this.getDrawHeight() * this.screenScale
+          })
+          .opacity(this.activeRoiSlot === 2 ? 1 : 0)
+          .zIndex(this.activeRoiSlot === 2 ? 2 : 1)
+          .hitTestBehavior(HitTestMode.None)
+          .onLoad(() => {
+            const sid = this.h264RoiBXComponentController.getXComponentSurfaceId();
+            if (h264Decoder.attachSurface(2, sid)) {
+              this.h264RoiBSurfaceReady = true;
+            }
+          })
+          .onDestroy(() => {
+            this.h264RoiBSurfaceReady = false;
+            if (this.activeRoiSlot === 2) {
+              this.activeRoiSlot = 0;
+            }
+            this.h264RoiGen += 1;
+            h264Decoder.detachSurface(2);
           })
 
         if (!this.h264HasFrame) {

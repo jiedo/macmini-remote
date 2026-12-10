@@ -64,21 +64,20 @@ final class H264HardwareEncoder {
         }
     }
 
-    /// Compute a balanced 4G-friendly target bitrate (bps) from width, fps, quality (0.15...0.90), and ROI mode.
-    static func targetBitrate(width: Int, fps: Int, quality: CGFloat, isRoi: Bool = false) -> Int {
-        // Base bitrate scales smoothly with pixel width and quality:
-        // H.264 P-frames on desktop content stay tiny (0 KB/s static, 20-80 KB/s active),
-        // while a healthy bitrate budget ensures the initial IDR keyframe renders crisp text immediately.
-        let wFactor = Double(max(width, 320)) / 1280.0
+    /// Compute a balanced 4G-friendly target bitrate (bps) from frame dimensions, fps, quality (0.15...0.90), and ROI mode.
+    static func targetBitrate(width: Int, height: Int, fps: Int, quality: CGFloat, isRoi: Bool = false) -> Int {
+        // Use pixel area relative to 1280x720 so portrait and landscape frames get equal bitrate per pixel.
+        let areaRatio = Double(max(width * height, 320 * 180)) / (1280.0 * 720.0)
+        let dimFactor = sqrt(areaRatio)
         let qClamped = min(max(Double(quality), 0.15), 0.90)
         // Map quality [0.15, 0.90] -> multiplier [0.45, 2.00]
         let qFactor = 0.45 + (qClamped - 0.15) * (1.55 / 0.75)
         // Gentle FPS factor (H.264 P-frames scale sub-linearly with FPS for desktop content)
         let fpsFactor = 0.70 + 0.30 * min(max(Double(fps), 1.0), 30.0) / 15.0
         let roiMultiplier = isRoi ? 1.85 : 1.0
-        let rawBps = 900_000.0 * (wFactor * wFactor * 0.7 + wFactor * 0.3) * qFactor * fpsFactor * roiMultiplier
-        let minBps = isRoi ? 1_200_000 : 280_000
-        return min(max(Int(rawBps), minBps), 5_000_000)
+        let rawBps = 900_000.0 * (dimFactor * dimFactor * 0.7 + dimFactor * 0.3) * qFactor * fpsFactor * roiMultiplier
+        let minBps = isRoi ? 1_400_000 : 280_000
+        return min(max(Int(rawBps), minBps), 6_000_000)
     }
 
     /// Encode a CVPixelBuffer (NV12 or BGRA) synchronously or asynchronously via VideoToolbox.
@@ -94,7 +93,7 @@ final class H264HardwareEncoder {
     ) {
         let evenW = max(64, (width / 2) * 2)
         let evenH = max(64, (height / 2) * 2)
-        let bitrate = Self.targetBitrate(width: evenW, fps: fps, quality: quality, isRoi: isRoi)
+        let bitrate = Self.targetBitrate(width: evenW, height: evenH, fps: fps, quality: quality, isRoi: isRoi)
 
         guard let activeSession = ensureSession(width: evenW, height: evenH, fps: fps, bitrate: bitrate) else {
             return

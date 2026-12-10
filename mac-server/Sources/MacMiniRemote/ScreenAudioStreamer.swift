@@ -206,9 +206,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
                 let roiNativeW = srcW * backingScaleX
                 let roiNativeH = srcH * backingScaleY
-                let roiMaxW = Double(min(1600, max(targetWidth, 1280)))
-                let roiMaxH = Double(min(1200, max(Int(Double(targetWidth) * 0.85), 960)))
-                let scaleFactor = min(roiMaxW / max(roiNativeW, 1.0), roiMaxH / max(roiNativeH, 1.0), 1.0)
+                // Orientation-agnostic ROI pixel cap: match full-screen's display aspect so portrait 4K
+                // monitors aren't crushed by a landscape-only height cap (always keep 1:1 Retina pixels up to 2560px).
+                let maxDim = Double(min(2560, max(targetWidth, 1920)))
+                let scaleFactor = min(maxDim / max(roiNativeW, 1.0), maxDim / max(roiNativeH, 1.0), 1.0)
                 scaledW = max(64, (Int(round(roiNativeW * scaleFactor)) / 2) * 2)
                 scaledH = max(64, (Int(round(roiNativeH * scaleFactor)) / 2) * 2)
 
@@ -230,6 +231,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
             config.width = scaledW
             config.height = scaledH
+            config.scalesToFit = true
+            if #available(macOS 14.0, *) {
+                config.captureResolution = .best
+            }
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             config.queueDepth = 3
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
