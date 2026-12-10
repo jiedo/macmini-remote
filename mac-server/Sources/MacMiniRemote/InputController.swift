@@ -30,6 +30,16 @@ final class InputController {
     private var clickStateCount: Int64 = 1
     private var currentMouseEventNumber: Int64 = 0
 
+    // 120Hz smooth-scroll interpolator (turns quantized wheel ticks into silky continuous scrolling)
+    private let scrollLock = NSLock()
+    private let scrollQueue = DispatchQueue(label: "com.macminiremote.smoothscroll", qos: .userInteractive)
+    private var scrollTimer: DispatchSourceTimer?
+    private var pendingScrollX: Double = 0
+    private var pendingScrollY: Double = 0
+    private var scrollFracX: Double = 0
+    private var scrollFracY: Double = 0
+    private var scrollPhaseActive: Bool = false
+
     static func isAccessibilityGranted(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
@@ -315,9 +325,95 @@ final class InputController {
     }
 
     func scroll(dx: Double, dy: Double) {
-        let pixelY: Int32 = dy == 0 ? 0 : (Int32(dy.rounded()) != 0 ? Int32(dy.rounded()) : (dy > 0 ? 1 : -1))
-        let pixelX: Int32 = dx == 0 ? 0 : (Int32(dx.rounded()) != 0 ? Int32(dx.rounded()) : (dx > 0 ? 1 : -1))
-        guard pixelY != 0 || pixelX != 0 else { return }
+        guard dx != 0 || dy != 0 else { return }
+        scrollLock.lock()
+        // If user reverses direction, cancel residual glide in opposite direction immediately
+        if (dx > 0 && pendingScrollX < 0) || (dx < 0 && pendingScrollX > 0) {
+            pendingScrollX = 0
+            scrollFracX = 0
+        }
+        if (dy > 0 && pendingScrollY < 0) || (dy < 0 && pendingScrollY > 0) {
+            pendingScrollY = 0
+            scrollFracY = 0
+        }
+        pendingScrollX += dx
+        pendingScrollY += dy
+        // Cap backlog so fast free-spins never lag behind stopping
+        pendingScrollX = min(max(pendingScrollX, -1200), 1200)
+        pendingScrollY = min(max(pendingScrollY, -1200), 1200)
+        let needsStart = (scrollTimer == nil)
+        scrollLock.unlock()
+
+        if needsStart {
+            startSmoothScrollTimer()
+        }
+    }
+
+    private func startSmoothScrollTimer() {
+        scrollQueue.async { [weak self] in
+            guard let self else { return }
+            self.scrollLock.lock()
+            if self.scrollTimer != nil {
+                self.scrollLock.unlock()
+                return
+            }
+            let timer = DispatchSource.makeTimerSource(queue: self.scrollQueue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in
+                self?.tickSmoothScroll()
+            }
+            self.scrollTimer = timer
+            self.scrollLock.unlock()
+            timer.resume()
+        }
+    }
+
+    private func tickSmoothScroll() {
+        scrollLock.lock()
+        let remX = pendingScrollX
+        let remY = pendingScrollY
+        if abs(remX) < 0.35 && abs(remY) < 0.35 {
+            pendingScrollX = 0
+            pendingScrollY = 0
+            scrollFracX = 0
+            scrollFracY = 0
+            scrollPhaseActive = false
+            let timer = scrollTimer
+            scrollTimer = nil
+            scrollLock.unlock()
+            timer?.cancel()
+            return
+        }
+
+        // Exponential easing: ~26% per 8ms frame -> responsive yet silky smooth
+        let gain = 0.26
+        var stepX = remX * gain
+        var stepY = remY * gain
+        if abs(remX) >= 0.35 && abs(stepX) < 0.8 {
+            stepX = remX > 0 ? min(remX, 0.8) : max(remX, -0.8)
+        }
+        if abs(remY) >= 0.35 && abs(stepY) < 0.8 {
+            stepY = remY > 0 ? min(remY, 0.8) : max(remY, -0.8)
+        }
+
+        pendingScrollX -= stepX
+        pendingScrollY -= stepY
+
+        scrollFracX += stepX
+        scrollFracY += stepY
+        let emitX = Int32(scrollFracX.rounded(.towardZero))
+        let emitY = Int32(scrollFracY.rounded(.towardZero))
+        scrollFracX -= Double(emitX)
+        scrollFracY -= Double(emitY)
+        scrollPhaseActive = true
+        scrollLock.unlock()
+
+        if emitX != 0 || emitY != 0 {
+            postScrollEvent(pixelX: emitX, pixelY: emitY)
+        }
+    }
+
+    private func postScrollEvent(pixelX: Int32, pixelY: Int32) {
         if let ev = CGEvent(
             scrollWheelEvent2Source: eventSource,
             units: .pixel,
@@ -433,6 +529,17 @@ final class InputController {
     }
 
     func releaseAllInputs() {
+        scrollLock.lock()
+        pendingScrollX = 0
+        pendingScrollY = 0
+        scrollFracX = 0
+        scrollFracY = 0
+        scrollPhaseActive = false
+        let timer = scrollTimer
+        scrollTimer = nil
+        scrollLock.unlock()
+        timer?.cancel()
+
         if leftButtonDown {
             mouseUp(button: "left")
         }
