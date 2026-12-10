@@ -25,6 +25,7 @@ final class RemoteServer {
     let privacyCurtain = PrivacyCurtainController()
     private let displayWakeController = DisplayWakeController()
     private var wakeRecoveryWorkItem: DispatchWorkItem?
+    private var lastSentDisplaySignature: String = ""
 
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
@@ -65,7 +66,10 @@ final class RemoteServer {
             self.notifyState(status: message)
         }
         displayWakeController.onDisplayDidWake = { [weak self] in
-            self?.scheduleDisplayWakeRecovery()
+            self?.scheduleDisplayWakeRecovery(forceRecoverStream: true)
+        }
+        displayWakeController.onDisplaysChanged = { [weak self] in
+            self?.scheduleDisplayWakeRecovery(forceRecoverStream: false)
         }
         privacyCurtain.onWindowIDsChange = { [weak self] ids, onApplied in
             guard let self else {
@@ -94,13 +98,28 @@ final class RemoteServer {
         privacyCurtain.setEnabled(enabled)
     }
 
-    private func scheduleDisplayWakeRecovery() {
+    private func displayTopologySignature(_ displays: [DisplayInfo]) -> String {
+        displays.map { "\($0.id):\($0.x),\($0.y),\($0.width)x\($0.height)" }.joined(separator: "|")
+    }
+
+    private func scheduleDisplayWakeRecovery(forceRecoverStream: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
             self.wakeRecoveryWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self,
-                      self.isClientConnected,
+                      let conn = self.activeConnection,
+                      self.isClientConnected else { return }
+
+                let displays = Array(InputController.listDisplays().prefix(ScreenAudioStreamer.maxDisplays))
+                let signature = self.displayTopologySignature(displays)
+                let topologyChanged = (signature != self.lastSentDisplaySignature)
+
+                if topologyChanged {
+                    self.sendHello(to: conn)
+                }
+
+                guard (forceRecoverStream || topologyChanged),
                       (self.clientWantsScreen || self.clientWantsDownlinkAudio) else { return }
                 if self.clientWantsScreen {
                     self.sendLock.withLock {
@@ -112,7 +131,7 @@ final class RemoteServer {
                 self.streamer.recoverAfterDisplayWake()
             }
             self.wakeRecoveryWorkItem = item
-            // Give WindowServer a brief moment to bring displays online after wake
+            // Give WindowServer a brief moment to bring displays online after wake / link training
             self.queue.asyncAfter(deadline: .now() + 0.35, execute: item)
         }
     }
@@ -187,6 +206,8 @@ final class RemoteServer {
             switch state {
             case .ready:
                 self.isClientConnected = true
+                self.lastSentDisplaySignature = ""
+                self.displayWakeController.setPreventDisplaySleep(true)
                 self.displayWakeController.declareUserActivity(force: true)
                 self.notifyState(status: "MatePad 已连接")
                 self.sendHello(to: conn)
@@ -195,10 +216,14 @@ final class RemoteServer {
                 if self.activeConnection === conn {
                     self.activeConnection = nil
                     self.isClientConnected = false
+                    self.lastSentDisplaySignature = ""
                     self.connectedClientVersion = nil
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
                     self.clientShowsCursor = true
+                    self.wakeRecoveryWorkItem?.cancel()
+                    self.wakeRecoveryWorkItem = nil
+                    self.displayWakeController.release()
                     self.sendLock.withLock {
                         self.videoInFlightCount = 0
                         self.waitingForH264KeyFrame.removeAll()
@@ -327,6 +352,7 @@ final class RemoteServer {
                 clientShowsCursor = showsCursor
             }
             if screen {
+                displayWakeController.setPreventDisplaySleep(true)
                 displayWakeController.declareUserActivity(force: true)
                 sendLock.withLock {
                     for idx in 0..<ScreenAudioStreamer.maxDisplays {
@@ -373,6 +399,12 @@ final class RemoteServer {
         case "set_privacy_curtain":
             let enabled = json["enabled"] as? Bool ?? false
             privacyCurtain.setEnabled(enabled)
+
+        case "lock_screen":
+            inputController.releaseAllInputs()
+            if !displayWakeController.lockScreen() {
+                inputController.pressKey(code: "q", modifiers: ["ctrl", "cmd"])
+            }
 
         case "client_hello":
             let clientVer = json["clientVersion"] as? String ?? "1.0.0"
@@ -436,6 +468,7 @@ final class RemoteServer {
 
     private func sendHello(to conn: NWConnection) {
         let displays = Array(InputController.listDisplays().prefix(ScreenAudioStreamer.maxDisplays))
+        lastSentDisplaySignature = displayTopologySignature(displays)
         let safeIdx = min(max(activeDisplayIndex, 0), max(displays.count - 1, 0))
         activeDisplayIndex = safeIdx
         let activeDisplay = displays.indices.contains(safeIdx) ? displays[safeIdx] : nil

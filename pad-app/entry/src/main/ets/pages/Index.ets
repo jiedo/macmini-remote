@@ -342,6 +342,9 @@ struct Index {
         this.hostName = info.host ?? 'Mac mini';
         this.privacyCurtainOn = info.privacyCurtain === true;
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
+        const prevDisplayCount = this.displays.length;
+        const prevDesktopW = this.desktopWidth;
+        const prevDesktopH = this.desktopHeight;
         this.desktopX = info.desktopX ?? 0;
         this.desktopY = info.desktopY ?? 0;
         this.desktopWidth = Math.max(info.desktopWidth ?? info.screenWidth ?? 1920, 1);
@@ -357,6 +360,12 @@ struct Index {
             width: this.desktopWidth,
             height: this.desktopHeight
           }];
+        }
+        if (prevDisplayCount !== this.displays.length
+          || prevDesktopW !== this.desktopWidth
+          || prevDesktopH !== this.desktopHeight) {
+          this.disableRoiOverlay();
+          this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
         }
         let warn = '';
         this.hasPermissionWarn = false;
@@ -842,6 +851,16 @@ struct Index {
     const next = !this.privacyCurtainOn;
     this.privacyCurtainOn = next;
     this.client?.sendSetPrivacyCurtain(next);
+  }
+
+  private lockRemoteScreen(): void {
+    if (!this.isConnected) {
+      this.statusText = '请先连接 Mac mini';
+      return;
+    }
+    this.releaseAllRemoteInputs();
+    this.client?.sendLockScreen();
+    this.client?.sendKey('q', ['ctrl', 'cmd']);
   }
 
   private stopAllAudio(): void {
@@ -1653,6 +1672,19 @@ struct Index {
             this.togglePrivacyCurtain();
           })
 
+        // One-Click Lock Mac Screen
+        Button('🔒')
+          .height(38)
+          .fontSize(14)
+          .backgroundColor('#111827')
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => {
+            this.lockRemoteScreen();
+          })
+
         // On-Demand Command & Voice/Text Input Dock Trigger
         Button('⌨')
           .height(38)
@@ -1733,7 +1765,7 @@ struct Index {
                   h264Decoder.detachSurface(slot);
                 }
               })
-          }, (disp: RemoteDisplayInfo) => `disp_${disp.index}`)
+          }, (disp: RemoteDisplayInfo) => `disp_${disp.index}_${disp.x}_${disp.y}_${disp.width}_${disp.height}`)
         }
         .width(this.getDrawWidth())
         .height(this.getDrawHeight())
@@ -1843,9 +1875,7 @@ struct Index {
     .defaultFocus(true)
     .width('100%')
     .layoutWeight(1)
-    .backgroundColor(this.isImmersive ? '#000000' : '#020617')
-    .border({ width: this.isImmersive ? 0 : 1, color: '#1E293B' })
-    .borderRadius(this.isImmersive ? 0 : 12)
+    .backgroundColor('#000000')
     .clip(true)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.screenViewWidth = Number(newVal.width);
@@ -1878,7 +1908,6 @@ struct Index {
     }
     .width('100%')
     .layoutWeight(1)
-    .padding(this.isImmersive ? 0 : { left: 8, right: 8, top: 6, bottom: 8 })
   }
 
   // ==================== Immersive Floating HUD ====================
@@ -1956,6 +1985,18 @@ struct Index {
             this.scheduleHudAutoHide(3000);
           })
 
+        Button('🔒')
+          .height(30)
+          .fontSize(13)
+          .backgroundColor('#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
+          .onClick(() => {
+            this.lockRemoteScreen();
+            this.scheduleHudAutoHide(3000);
+          })
+
         Button('⌨')
           .height(30)
           .fontSize(14)
@@ -2010,13 +2051,13 @@ struct Index {
           Row({ space: 6 }) {
             ForEach(QUICK_CMD_SHORTCUTS, (item: ShortcutItem) => {
               Button(item.label)
-                .height(32)
-                .fontSize(12)
+                .height(38)
+                .fontSize(14)
                 .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
                 .backgroundColor(item.accent ? '#1D4ED8' : '#1E293B')
                 .fontColor('#F8FAFC')
                 .border({ width: 1, color: item.accent ? '#3B82F6' : '#334155' })
-                .borderRadius(8)
+                .borderRadius(10)
                 .padding({ left: 10, right: 10 })
                 .onClick(() => this.client?.sendKey(item.code, item.modifiers))
             }, (item: ShortcutItem) => item.label)
@@ -2030,132 +2071,132 @@ struct Index {
 
       // Primary Row: Touch-Emergency Keys + Nav Arrows + Cmd Drawer Toggle
       Scroll() {
-        Row({ space: 6 }) {
+        Row({ space: 5 }) {
           Button('Esc')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
+            .borderRadius(10)
+            .padding({ left: 9, right: 9 })
             .onClick(() => this.client?.sendKey('escape', []))
 
           Button('Tab')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
+            .borderRadius(10)
+            .padding({ left: 9, right: 9 })
             .onClick(() => this.client?.sendKey('tab', []))
 
           Button('⌃C')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .backgroundColor('#991B1B')
             .fontColor('#FEF2F2')
             .border({ width: 1, color: '#DC2626' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
+            .borderRadius(10)
+            .padding({ left: 9, right: 9 })
             .onClick(() => this.client?.sendKey('c', ['ctrl']))
 
           Divider()
             .vertical(true)
-            .height(20)
+            .height(24)
             .color('#334155')
 
           Button('←')
-            .height(34)
-            .fontSize(13)
+            .height(42)
+            .fontSize(16)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 11, right: 11 })
             .onClick(() => this.client?.sendKey('left', []))
 
           Button('↑')
-            .height(34)
-            .fontSize(13)
+            .height(42)
+            .fontSize(16)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 11, right: 11 })
             .onClick(() => this.client?.sendKey('up', []))
 
           Button('↓')
-            .height(34)
-            .fontSize(13)
+            .height(42)
+            .fontSize(16)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 11, right: 11 })
             .onClick(() => this.client?.sendKey('down', []))
 
           Button('→')
-            .height(34)
-            .fontSize(13)
+            .height(42)
+            .fontSize(16)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 11, right: 11 })
             .onClick(() => this.client?.sendKey('right', []))
 
           Divider()
             .vertical(true)
-            .height(20)
+            .height(24)
             .color('#334155')
 
           Button('⌫')
-            .height(34)
-            .fontSize(13)
+            .height(42)
+            .fontSize(16)
             .backgroundColor('#1E293B')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 11, right: 11 })
             .onClick(() => this.client?.sendKey('backspace', []))
 
           Button('Enter ↵')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .backgroundColor('#1D4ED8')
             .fontColor('#FFFFFF')
             .border({ width: 1, color: '#3B82F6' })
-            .borderRadius(8)
-            .padding({ left: 11, right: 11 })
+            .borderRadius(10)
+            .padding({ left: 10, right: 10 })
             .onClick(() => this.client?.sendKey('enter', []))
 
           Button('右键')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .backgroundColor('#1E293B')
             .fontColor('#E2E8F0')
             .border({ width: 1, color: '#334155' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
+            .borderRadius(10)
+            .padding({ left: 9, right: 9 })
             .onClick(() => this.client?.sendClick('right', 1))
 
           Divider()
             .vertical(true)
-            .height(20)
+            .height(24)
             .color('#334155')
 
           Button(this.showCmdShortcuts ? '⌘ ▴' : '⌘ ▾')
-            .height(34)
-            .fontSize(12)
+            .height(42)
+            .fontSize(14)
             .backgroundColor(this.showCmdShortcuts ? '#0284C7' : '#111827')
             .fontColor('#F8FAFC')
             .border({ width: 1, color: this.showCmdShortcuts ? '#38BDF8' : '#334155' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
+            .borderRadius(10)
+            .padding({ left: 9, right: 9 })
             .onClick(() => {
               this.showCmdShortcuts = !this.showCmdShortcuts;
             })
@@ -2167,11 +2208,11 @@ struct Index {
       .width('100%')
 
       // Bottom Row: Text / Voice IME Injection Bar
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac（支持平板语音输入法）' })
           .layoutWeight(1)
-          .height(36)
-          .fontSize(13)
+          .height(42)
+          .fontSize(14)
           .fontColor('#F8FAFC')
           .placeholderColor('#64748B')
           .backgroundColor('#1E293B')
@@ -2189,8 +2230,8 @@ struct Index {
           .onSubmit(() => this.sendTypedText(true, true))
 
         Button('发送')
-          .height(36)
-          .fontSize(12)
+          .height(42)
+          .fontSize(14)
           .backgroundColor('#334155')
           .fontColor('#F8FAFC')
           .borderRadius(10)
@@ -2198,8 +2239,8 @@ struct Index {
           .onClick(() => this.sendTypedText(false, true))
 
         Button('发送 ↵')
-          .height(36)
-          .fontSize(12)
+          .height(42)
+          .fontSize(14)
           .fontWeight(FontWeight.Medium)
           .backgroundColor('#2563EB')
           .fontColor('#FFFFFF')
@@ -2208,23 +2249,23 @@ struct Index {
           .onClick(() => this.sendTypedText(true, true))
 
         Button('✕')
-          .height(36)
-          .fontSize(13)
+          .height(42)
+          .fontSize(15)
           .backgroundColor('#1E293B')
           .fontColor('#94A3B8')
           .borderRadius(10)
-          .padding({ left: 10, right: 10 })
+          .padding({ left: 11, right: 11 })
           .onClick(() => this.toggleCommandDock())
       }
       .width('100%')
     }
-    .width('86%')
-    .constraintSize({ maxWidth: 740 })
-    .padding(10)
-    .margin({ bottom: 14 })
+    .width('97%')
+    .constraintSize({ maxWidth: 960 })
+    .padding(8)
+    .margin({ bottom: 8 })
     .backgroundColor('#0F172AF0')
     .border({ width: 1, color: '#334155' })
-    .borderRadius(14)
+    .borderRadius(12)
     .shadow({ radius: 22, color: '#000000AA', offsetX: 0, offsetY: 6 })
   }
 

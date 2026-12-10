@@ -145,6 +145,10 @@ export interface SetPrivacyCurtainMessage {
   enabled: boolean;
 }
 
+export interface LockScreenMessage {
+  type: string;
+}
+
 export function packBinaryMessage(tag: number, payload: ArrayBuffer): ArrayBuffer {
   const src = new Uint8Array(payload);
   const out = new Uint8Array(src.byteLength + 1);

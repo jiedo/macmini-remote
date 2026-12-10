@@ -6,6 +6,7 @@ import {
   ClientHelloMessage,
   KeyEventMessage,
   KeyMessage,
+  LockScreenMessage,
   MouseAbsMessage,
   MouseButtonMessage,
   MouseClickMessage,
@@ -455,6 +456,13 @@ export class RemoteClient {
     const msg: SetPrivacyCurtainMessage = {
       type: 'set_privacy_curtain',
       enabled
+    };
+    this.sendJson(msg);
+  }
+
+  public sendLockScreen(): void {
+    const msg: LockScreenMessage = {
+      type: 'lock_screen'
     };
     this.sendJson(msg);
   }
