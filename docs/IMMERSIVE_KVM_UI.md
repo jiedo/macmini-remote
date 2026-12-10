@@ -86,9 +86,11 @@
      - `TouchType.Up / Cancel`：补发最终 `sendMouseAbs(nx, ny)` + `sendMouseUp('left')` 精准对齐落点。
    - 在 `onMouse` 中保留原生 `Press / Move / Release / CANCEL` 处理（兼容右键、中键及 PC 模式左键），并将 `focusScreenCanvas()` 延后到 `Release` 执行，避免按下瞬间焦点变化打断拖拽。
    - 画布内图层（`XComponent` / `Image`）统一设置 `.hitTestBehavior(HitTestMode.None)`（`Image` 需加 `.draggable(false)` 防止触发系统图片拖拽），过滤黑边（Letterbox）区域误触。
-2. **鼠标滚轮（三路兜底，不误移动光标）**：
-   - **主路径（平板模式）**：在 `onMouse` 中持续记录最新光标位置 `(lastHoverX, lastHoverY)`；当 `onTouch` 收到单指 `TouchType.Down`（`src=2, tool=1`）且落点与 `(lastHoverX, lastHoverY)` 偏差 `≤ 3vp` 时，判定为系统转换的鼠标滚轮事件（`touchWheelActive = true`），后续 `TouchType.Move` 的 `(dx, dy)` 直接换算为 `sendScroll(dx * 3.0 * dir, dy * 3.0 * dir)`，彻底杜绝滚轮误移动光标的问题。
-   - **兼容路径（PC 模式 / 触控板）**：同时保留 `onAxisEvent`（过滤 `AxisAction.END`，按步进自适应缩放 `≤2 → 32x`，`>2 → 4x`）与 `GestureGroup(GestureMode.Parallel, PinchGesture, PanGesture)`，并通过 `lastAxisEventTime` 去重避免重复滚动。
+2. **鼠标滚轮（60Hz 无损连续滚动，不误移动光标）**：
+   - **主路径（平板模式，由 `PanGesture` 统一发射）**：实机连续注入验证发现，一旦第 1 个滚轮脉冲触发 `PAN RACC`，HarmonyOS 会将后续所有连续脉冲以 **60Hz（16ms/帧）平滑流** 发给 `PanGesture.onActionUpdate` 并停止发给 `onTouch`（若只在 `onTouch` 处理会导致 80% 连续脉冲丢失）。因此：
+     - `onTouch` 在 `src=2, tool=1` 且落点接近光标 `(lastHoverX, lastHoverY)`（≤6vp）或 `t.id >= 10000` 时仅标记 `touchWheelActive = true` 拦截光标误移动，不重复发滚动；
+     - `PanGesture`（`onActionStart / Update / End / Cancel`）作为唯一无损发射口发送 `sendScroll`；同时以 `offsetX === 0 && Math.abs(offsetY) >= 2` 兜底，确保刚移完鼠标立刻滚动也不漏判。
+   - **兼容路径（PC 模式 / 触控板）**：同时保留 `onAxisEvent`（过滤 `AxisAction.END`，按步进自适应缩放 `≤2 → 32x`，`>2 → 4x`），并通过 `lastAxisEventTime` 去重。
 
 ### 4.3 macOS 端：满足 WindowServer 窗口拖拽与滚轮识别条件
 在 [InputController.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/InputController.swift) 中：
@@ -170,6 +172,9 @@
 
 ## 8. 后续演进方向
 
+- **滚轮手感进一步逼近直连 Mac**：
+  - 去掉 Mac 端 `InputController.swift` 的 120Hz 二次缓动插值，改为 0 延迟直通（避免与 HarmonyOS `PanGesture` 自带的 60Hz 缓动叠加产生“波浪感”）。
+  - 在平板端加入 macOS 风格非线性滚轮加速曲线（慢拨精细 `×1.0~1.2`，连续高速滚动平滑加速至 `×3.0`）。
 - **交互瞬时提帧（Interactive Boost）**：在自动画质模式下，检测到键鼠活动时短暂拉高 FPS，静止 2–3 秒后平滑回落省流。
 - **物理键绑定语音 PTT**：支持自定义某颗物理键（如 `F12` 或 `Right Option`）按住说话，无需抬手触屏。
 - **偏好持久化**：将「隐藏远程光标」「滚轮反转」「`Ctrl→⌘` 映射」「画质档位」持久化到本地 `Preferences`，重开 App 自动恢复。
