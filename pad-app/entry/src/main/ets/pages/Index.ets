@@ -171,6 +171,9 @@ struct Index {
   private rawAltHeld: boolean = false;
   private activeMouseButton: string | null = null;
   private touchMouseDragging: boolean = false;
+  private touchWheelActive: boolean = false;
+  private lastHoverX: number = -9999;
+  private lastHoverY: number = -9999;
   private lastWheelPanX: number = 0;
   private lastWheelPanY: number = 0;
   private lastAxisEventTime: number = 0;
@@ -360,6 +363,7 @@ struct Index {
     this.rawAltHeld = false;
     this.activeMouseButton = null;
     this.touchMouseDragging = false;
+    this.touchWheelActive = false;
   }
 
   private releaseAllRemoteInputs(): void {
@@ -959,9 +963,12 @@ struct Index {
 
     const t = event.touches[0];
 
-    // On HarmonyOS tablets, external mouse left-click & drag may be converted to TouchEvent (source === SourceType.Mouse)
-    // without triggering onMouse Press/Release. Handle it here when onMouse didn't already capture it.
-    if (event.source === SourceType.Mouse) {
+    // On HarmonyOS tablets, external mouse left-click & drag is delivered to onTouch with
+    // source=TouchScreen(2) and sourceTool=MOUSE(7 or SourceTool.MOUSE), bypassing onMouse Press/Release.
+    const isMouseTool = event.source === SourceType.Mouse ||
+      event.sourceTool === SourceTool.MOUSE ||
+      event.sourceTool === 7;
+    if (isMouseTool) {
       if (this.activeMouseButton !== null) {
         return;
       }
@@ -992,6 +999,34 @@ struct Index {
           this.client?.sendMouseAbs(mnx, mny);
           this.client?.sendMouseUp('left');
         }
+      }
+      return;
+    }
+
+    // On HarmonyOS tablets, external mouse scroll wheel (axis-begin/update/end) is converted into
+    // a synthetic single-finger TouchEvent (src=2, tool=1) starting at the exact mouse cursor position.
+    if (event.touches.length === 1 && event.type === TouchType.Down) {
+      if (Math.abs(t.x - this.lastHoverX) <= 3 && Math.abs(t.y - this.lastHoverY) <= 3) {
+        this.touchWheelActive = true;
+        this.lastTouchX = t.x;
+        this.lastTouchY = t.y;
+        hilog.info(0x0001, 'MouseInput', 'TouchWheelBegin x=%{public}s y=%{public}s', t.x.toFixed(1), t.y.toFixed(1));
+        return;
+      }
+    }
+    if (this.touchWheelActive) {
+      if (event.type === TouchType.Move) {
+        const dx = t.x - this.lastTouchX;
+        const dy = t.y - this.lastTouchY;
+        this.lastTouchX = t.x;
+        this.lastTouchY = t.y;
+        if (dx !== 0 || dy !== 0) {
+          const dir = this.invertScroll ? -1 : 1;
+          hilog.info(0x0001, 'MouseInput', 'TouchWheelScroll dx=%{public}s dy=%{public}s', dx.toFixed(1), dy.toFixed(1));
+          this.client?.sendScroll(dx * 2.2 * dir, dy * 2.2 * dir);
+        }
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.touchWheelActive = false;
       }
       return;
     }
@@ -1106,6 +1141,10 @@ struct Index {
   }
 
   private handleScreenMouse(event: MouseEvent): void {
+    // Record latest external mouse cursor coordinates for detecting wheel-to-touch events
+    this.lastHoverX = event.x;
+    this.lastHoverY = event.y;
+
     // Top-edge hover reveals floating HUD in immersive fullscreen
     if (this.isImmersive && event.action === MouseAction.Move && event.y <= 6 && !this.hudExpanded) {
       this.showImmersiveHud();
