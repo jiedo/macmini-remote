@@ -142,7 +142,6 @@ struct Index {
   @State desktopWidth: number = 1920;
   @State desktopHeight: number = 1080;
   @State displays: RemoteDisplayInfo[] = [];
-  @State focusedDisplayIndex: number = -1;
   @State screenScale: number = 1.0;
   @State screenOffsetX: number = 0;
   @State screenOffsetY: number = 0;
@@ -1127,32 +1126,10 @@ struct Index {
   }
 
   private resetZoom(): void {
-    this.focusedDisplayIndex = -1;
     this.screenScale = 1.0;
     this.screenOffsetX = 0;
     this.screenOffsetY = 0;
     this.disableRoiOverlay();
-  }
-
-  private focusDisplay(disp: RemoteDisplayInfo): void {
-    const drawW = this.getDrawWidth();
-    const drawH = this.getDrawHeight();
-    const dw = Math.max(this.desktopWidth, 1);
-    const dh = Math.max(this.desktopHeight, 1);
-    const dispDrawW = Math.max((disp.width / dw) * drawW, 1);
-    const dispDrawH = Math.max((disp.height / dh) * drawH, 1);
-    const dispCenterNormX = (disp.x - this.desktopX + disp.width / 2) / dw;
-    const dispCenterNormY = (disp.y - this.desktopY + disp.height / 2) / dh;
-
-    const fitScale = Math.min(this.screenViewWidth / dispDrawW, this.screenViewHeight / dispDrawH);
-    const targetScale = Math.min(Math.max(fitScale, 1.0), 6.0);
-    const targetOx = -(dispCenterNormX - 0.5) * drawW * targetScale;
-    const targetOy = -(dispCenterNormY - 0.5) * drawH * targetScale;
-
-    this.focusedDisplayIndex = disp.index;
-    this.screenScale = targetScale;
-    this.clampScreenOffset(targetOx, targetOy, targetScale);
-    this.scheduleRoiUpdate(80);
   }
 
   private isPointInsideVideoRect(px: number, py: number): boolean {
@@ -1320,7 +1297,6 @@ struct Index {
           const cy = this.screenViewHeight / 2;
           const nextOx = (midX - cx) - ((this.twoFingerStartMidX - cx) - this.pinchStartOffsetX) * ratio;
           const nextOy = (midY - cy) - ((this.twoFingerStartMidY - cy) - this.pinchStartOffsetY) * ratio;
-          this.focusedDisplayIndex = -1;
           this.screenScale = next;
           this.clampScreenOffset(nextOx, nextOy, next);
         } else if (this.twoFingerMode === 'scroll') {
@@ -1403,7 +1379,6 @@ struct Index {
         this.clearLongPressTimer();
       }
       if (this.touchMoved && this.screenScale > 1.01) {
-        this.focusedDisplayIndex = -1;
         this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
@@ -1592,10 +1567,8 @@ struct Index {
 
   @Builder
   TopNavBar() {
-    Stack({ alignContent: Alignment.Center }) {
-      // Base Row: Left Connection Pill + Right Compact Action Controls
-      Row() {
-        // Left: Compact Connection Status Pill (fixed-width bandwidth prevents horizontal jitter)
+    Row() {
+      // Left: Compact Connection Status Pill (fixed-width bandwidth prevents horizontal jitter)
         Row({ space: 8 }) {
           Circle({ width: 8, height: 8 })
             .fill(this.isConnected ? (this.hasPermissionWarn ? '#F59E0B' : '#22C55E') : '#64748B')
@@ -1713,47 +1686,13 @@ struct Index {
             .padding({ left: 12, right: 12 })
             .onClick(() => this.enterImmersive())
         }
-      }
-      .width('100%')
-      .height('100%')
-      .alignItems(VerticalAlign.Center)
-
-      // Center: Absolutely centered static Multi-Display Switcher (zero shift from left/right changes)
-      if (this.displays.length > 1) {
-        Row({ space: 2 }) {
-          Button('全览')
-            .height(28)
-            .fontSize(12)
-            .fontWeight(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? FontWeight.Medium : FontWeight.Normal)
-            .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : Color.Transparent)
-            .fontColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#FFFFFF' : '#94A3B8')
-            .borderRadius(13)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.resetZoom())
-
-          ForEach(this.displays, (disp: RemoteDisplayInfo) => {
-            Button(`屏${disp.index + 1}`)
-              .height(28)
-              .fontSize(12)
-              .fontWeight(this.focusedDisplayIndex === disp.index ? FontWeight.Medium : FontWeight.Normal)
-              .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : Color.Transparent)
-              .fontColor(this.focusedDisplayIndex === disp.index ? '#FFFFFF' : '#94A3B8')
-              .borderRadius(13)
-              .padding({ left: 11, right: 11 })
-              .onClick(() => this.focusDisplay(disp))
-          }, (disp: RemoteDisplayInfo) => `top_${disp.index}`)
-        }
-        .padding(2)
-        .backgroundColor('#111827')
-        .border({ width: 1, color: '#1E293B' })
-        .borderRadius(16)
-      }
     }
     .width('100%')
     .height(46)
     .padding({ left: 14, right: 14 })
     .backgroundColor('#0B1120')
     .border({ width: { bottom: 1 }, color: '#1E293B' })
+    .alignItems(VerticalAlign.Center)
   }
 
   // ==================== Unified Live Screen Canvas ====================
@@ -1983,34 +1922,6 @@ struct Index {
         }
         .padding({ left: 6, right: 4 })
         .onClick(() => this.togglePopover('connection'))
-
-        if (this.displays.length > 1) {
-          Button('全览')
-            .height(26)
-            .fontSize(11)
-            .backgroundColor(this.focusedDisplayIndex === -1 && this.screenScale <= 1.05 ? '#2563EB' : '#1E293B')
-            .fontColor('#F8FAFC')
-            .borderRadius(13)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => {
-              this.resetZoom();
-              this.scheduleHudAutoHide(3000);
-            })
-
-          ForEach(this.displays, (disp: RemoteDisplayInfo) => {
-            Button(`屏${disp.index + 1}`)
-              .height(26)
-              .fontSize(11)
-              .backgroundColor(this.focusedDisplayIndex === disp.index ? '#2563EB' : '#1E293B')
-              .fontColor('#F8FAFC')
-              .borderRadius(13)
-              .padding({ left: 9, right: 9 })
-              .onClick(() => {
-                this.focusDisplay(disp);
-                this.scheduleHudAutoHide(3000);
-              })
-          }, (disp: RemoteDisplayInfo) => `hud_${disp.index}`)
-        }
 
         Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
           .height(26)
