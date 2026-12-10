@@ -540,19 +540,25 @@ final class ScreenAudioStreamer {
                     )
                 }
                 let appliedExclude = excludeSelfApp && (!excludedApps.isEmpty || !excludedWindows.isEmpty)
-                try await session.configure(
-                    display: target.scDisplay,
-                    filter: filter,
-                    excludeSelfApp: appliedExclude,
-                    captureVideo: captureVideo,
-                    captureAudio: isPrimaryAudioHost && captureAudio,
-                    fps: fps,
-                    targetWidth: targetWidth,
-                    wantRoi: sessionWantRoi,
-                    roiRect: sessionWantRoi ? roiRect : CGRect(x: 0, y: 0, width: 1, height: 1),
-                    baseQuality: baseQuality,
-                    captureCursor: captureCursor
-                )
+                do {
+                    try await session.configure(
+                        display: target.scDisplay,
+                        filter: filter,
+                        excludeSelfApp: appliedExclude,
+                        captureVideo: captureVideo,
+                        captureAudio: isPrimaryAudioHost && captureAudio,
+                        fps: fps,
+                        targetWidth: targetWidth,
+                        wantRoi: sessionWantRoi,
+                        roiRect: sessionWantRoi ? roiRect : CGRect(x: 0, y: 0, width: 1, height: 1),
+                        baseQuality: baseQuality,
+                        captureCursor: captureCursor
+                    )
+                } catch {
+                    if !Task.isCancelled {
+                        onError?("屏幕 \(target.index + 1) 采集启动失败: \(error.localizedDescription)")
+                    }
+                }
             }
         } catch {
             if !Task.isCancelled {
