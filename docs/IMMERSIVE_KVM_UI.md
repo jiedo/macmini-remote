@@ -66,27 +66,41 @@
 
 ---
 
-## 4. 外接鼠标底层适配与踩坑总结
+## 4. 外接鼠标底层适配与踩坑总结（真机实证版）
 
-### 4.1 HarmonyOS 端：修复 `Image` 劫持鼠标拖拽
-- **问题**：HarmonyOS ArkUI 的 `Image` 组件默认 `draggable(true)`。当外接鼠标在投屏画面上按下左键并拖动时，系统原生图片拖拽框架会直接拦截事件流，导致后续 `MouseAction.Move` / `Release` 中断，无法远程拖拽 Mac 窗口或框选文字。
-- **解决**：
-  - 为主画面与 ROI 覆盖层 `Image` 显式设置 `.draggable(false)` 与 `.hitTestBehavior(HitTestMode.None)`，所有指针事件统一由外层 `ScreenCanvas` 接管。
-  - 在 `onMouse` 中调用 `event.stopPropagation()`，将 `focusScreenCanvas()` 延后到 `MouseAction.Release` 执行，避免按下瞬间焦点变化打断拖拽。
-  - 拖拽期间将移动节流从 `12ms` 缩短至 `8ms`，并在 `Release` 前补发一次最终 `mouse_abs` 对齐落点；同时监听 `MouseAction.CANCEL` 自动释放鼠标键。
-  - 过滤黑边（Letterbox）区域的点击，防止误触 Mac 屏幕边缘。
+### 4.1 HarmonyOS 平板端真实鼠标事件路由机制
+在 MatePad Mini（HarmonyOS 6.1.1 / 平板模式，非 PC 桌面模式）上，系统多模态输入子系统（MMI / ArkUI）对蓝牙鼠标做了**触屏兼容转换**，**并非所有鼠标事件都走 `onMouse` / `onAxisEvent`**。通过真机 `InputKeyFlow` 与 `hilog` 实测确认的真实路由如下：
 
-### 4.2 macOS 端：满足 WindowServer 窗口拖拽与滚轮识别条件
+| 物理鼠标操作 | MMI 原始事件 | ArkUI 实际触发回调 | `event.source` / `event.sourceTool` | 备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| **悬停移动** | `ac: move` | `onMouse (Move)` | `Mouse` | 正常触发，同步记录 `(lastHoverX, lastHoverY)` |
+| **右键按下/抬起** | `ac: button-down/up BI:1` | `onMouse (Press/Release)` | `MouseButton.Right` | 正常触发 |
+| **左键按下/拖动/抬起** | `ac: button-down/up BI:0` | **`onTouch (Down/Move/Up)`** | **`src=2 (TouchScreen)` + `tool=7 (MOUSE)`** | **不触发 `onMouse Press/Release`！** |
+| **滚轮滚动** | `ac: axis-begin/update/end` | **`onTouch (Down/Move/Up)` + `PanGesture`** | **`src=2 (TouchScreen)` + `tool=1 (Finger)`** | **不触发 `onAxisEvent`！** 起点固定在当前光标 `(lastHoverX, lastHoverY)` |
+
+### 4.2 HarmonyOS 端完整处理策略（[Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets)）
+1. **左键点击与拖拽（覆盖平板模式 + PC 模式）**：
+   - 在 `onTouch` 中识别 `event.source === SourceType.Mouse || event.sourceTool === SourceTool.MOUSE || event.sourceTool === 7`（当 `onMouse` 未已接管时）：
+     - `TouchType.Down`（落在视频画面内）：发送 `sendMouseAbs(nx, ny)` + `sendMouseDown('left')`，进入 `touchMouseDragging = true`。
+     - `TouchType.Move`：按 `8ms` 节流连续发送 `sendMouseAbs(nx, ny)`。
+     - `TouchType.Up / Cancel`：补发最终 `sendMouseAbs(nx, ny)` + `sendMouseUp('left')` 精准对齐落点。
+   - 在 `onMouse` 中保留原生 `Press / Move / Release / CANCEL` 处理（兼容右键、中键及 PC 模式左键），并将 `focusScreenCanvas()` 延后到 `Release` 执行，避免按下瞬间焦点变化打断拖拽。
+   - 画布内图层（`XComponent` / `Image`）统一设置 `.hitTestBehavior(HitTestMode.None)`（`Image` 需加 `.draggable(false)` 防止触发系统图片拖拽），过滤黑边（Letterbox）区域误触。
+2. **鼠标滚轮（三路兜底，不误移动光标）**：
+   - **主路径（平板模式）**：在 `onMouse` 中持续记录最新光标位置 `(lastHoverX, lastHoverY)`；当 `onTouch` 收到单指 `TouchType.Down`（`src=2, tool=1`）且落点与 `(lastHoverX, lastHoverY)` 偏差 `≤ 3vp` 时，判定为系统转换的鼠标滚轮事件（`touchWheelActive = true`），后续 `TouchType.Move` 的 `(dx, dy)` 直接换算为 `sendScroll(dx * 3.0 * dir, dy * 3.0 * dir)`，彻底杜绝滚轮误移动光标的问题。
+   - **兼容路径（PC 模式 / 触控板）**：同时保留 `onAxisEvent`（过滤 `AxisAction.END`，按步进自适应缩放 `≤2 → 32x`，`>2 → 4x`）与 `GestureGroup(GestureMode.Parallel, PinchGesture, PanGesture)`，并通过 `lastAxisEventTime` 去重避免重复滚动。
+
+### 4.3 macOS 端：满足 WindowServer 窗口拖拽与滚轮识别条件
 在 [InputController.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/InputController.swift) 中：
 - **持久化事件源**：使用 `CGEventSource(stateID: .hidSystemState)`（回退 `.combinedSessionState`）替代 `nil`，确保同一操作序列属于同一 HID 会话。
 - **窗口拖动与多击**：
-  - 维护递增的 `mouseEventNumber`，在一次 `mouseDown → mouseDragged → mouseUp` 周期内复用同一编号，并正确写入 `mouseEventButtonNumber`（左 `0` / 右 `1` / 中 `2`）、`mouseEventDeltaX/Y` 与 `mouseEventClickState`（按下/抬起按时间与距离统计 1~3 击，拖动过程置 `0`）。
+  - 维护递增的 `mouseEventNumber`，在一次 `mouseDown → mouseDragged → mouseUp` 周期内复用同一编号，并正确写入 `mouseEventButtonNumber`（左 `0` / 右 `1` / 中 `2`）与 `mouseEventDeltaX/Y`。
+  - **关键踩坑**：`mouseEventClickState` 在 `.leftMouseDragged` 期间**必须保持为 `clickStateCount`（≥ 1）而不能置 `0`**，否则 macOS WindowServer 会忽略标题栏窗口拖拽追踪；同时按下/抬起按时间与距离统计 1~3 击，原生支持双击选词与三击选行。
   - 缓存最近一次 `mouse_abs` 目标坐标供紧随其后的 `mouseDown/Up` 直接复用，避免读取到 WindowServer 尚未刷新的旧光标坐标。
   - 补齐鼠标中键（`.otherMouseDown/Up/Dragged`）与右键拖拽（`.rightMouseDragged`）。
 - **平滑滚轮**：
   - `CGEvent(scrollWheelEvent2Source:)` 显式绑定 `eventSource` 与 `ev.location = currentMouseLocation()`。
-  - 补齐 `scrollWheelEventIsContinuous = 1`、`scrollWheelEventPointDeltaAxis1/2` 与 `scrollWheelEventFixedPtDeltaAxis1/2`，确保浏览器、Finder、终端与 Electron 应用均可正常滚动。
-  - Pad 端 [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) 过滤 `AxisAction.END`，并对不同蓝牙鼠标的滚轮步进值做自适应缩放（小步进 `≤2` 按 `32x`，大步进按 `4x`），支持反转滚轮方向。
+  - 设置 `scrollWheelEventIsContinuous = 1` 与 `scrollWheelEventPointDeltaAxis1/2`；**注意不要用 `setDoubleValueField` 覆盖 `scrollWheelEventFixedPtDeltaAxis1/2`**（该字段为 16.16 定点数，CoreGraphics 构造时会自动填充，错误写入会破坏滚轮事件）。
 
 ---
 
@@ -98,30 +112,63 @@
   - 在页面根 `Stack` 上挂载 `.onKeyEventDispatch(...)` 与 `.onKeyEvent(...)`，只要处于投屏模式且当前未在输入框打字，在根节点直接拦截并消费所有物理按键（防止 `Tab` / 方向键 / `Enter` / `Space` 触发 ArkUI 焦点切换）。
   - 同时为 `ScreenCanvas` 挂载 `.focusOnTouch(true)` 与 `.onKeyPreIme(...)`（在输入法之前捕获按键），并用 `timestamp + keyCode + type` 去重防止重复发送。
 
-### 5.2 键位映射与修饰键防卡键
+### 5.2 键位映射、全局热键标志位与防卡键
 - 在 [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) 中完整映射：
   - 主键盘字母、数字、标点、编辑与导航键、`F1–F12`、`CapsLock`、`Insert`。
   - **PC 扩展功能键 → Mac 功能键**：`PrintScreen`（`SYSRQ`/`PRINT`/`F13`）→ `f13`（105）、`ScrollLock`（`SCROLL_LOCK`/`F14`）→ `f14`（107）、`Pause/Break`（`BREAK`/`F15`）→ `f15`（113），以及 `F16–F20`。
   - **完整小键盘区**：`NumLock`（Clear 71）、`0–9`、`.`、`+`、`-`、`*`、`/`、`=`、`,`、小键盘 `Enter`。
+- **关键踩坑（F13/F14/F15 无法触发 macOS 系统输入法切换或全局监听）**：
+  - 通过 `defaults read com.apple.symbolichotkeys` 实证，macOS 对功能键（如 F14 输入法切换 `parameters = (65535, 107, 8388608)`）要求必须携带 **`CGEventFlags.maskSecondaryFn`（`0x800000`）**；小键盘键需携带 **`.maskNumericPad`（`0x200000`）**；方向键需同时携带 `[.maskSecondaryFn, .maskNumericPad]`。
+  - 若 `ev.flags = flags` 直接清零，系统快捷键和全局热键监听程序会因标志位不匹配而忽略。现已在 `InputController.swift` 中按按键类型自动补齐固有标志位，并统一使用 `eventSource`。
 - **系统热键兼容**：提供 `Ctrl ↔ ⌘` 互换开关，解决通用蓝牙键盘在 HarmonyOS 上 `Win/Meta` 键容易被系统桌面劫持的问题。
 - **防卡键兜底**：Mac 端通过 `.flagsChanged` 维护 `activeModifiers` 并附加到所有键盘、鼠标点击/拖动与滚轮事件；在 Pad `onPageHide`、`aboutToDisappear`、退出全屏、切换模式及服务端断连时均自动触发 `releaseAllInputs()`。
 
 ---
 
-## 6. 核心文件清单
+## 6. 真机闭环排障方法论与工程经验
 
-| 端 | 文件 | 职责 |
-| :--- | :--- | :--- |
-| Mac 服务端 | [InputController.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/InputController.swift) | HID 事件源、鼠标拖拽/中键/多击/滚轮、`keyEvent`、修饰键同步与防卡键释放、完整键码表 |
-| Mac 服务端 | [ScreenAudioStreamer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/ScreenAudioStreamer.swift) | 支持动态开关 `showsCursor`（隐藏/显示远程光标） |
-| Mac 服务端 | [RemoteServer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/RemoteServer.swift) | 协议 v1.5.0、`key_event` / `release_all` / `showsCursor` 路由与断连释放 |
-| MatePad 端 | [Protocol.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/Protocol.ets) / [RemoteClient.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/RemoteClient.ets) | v1.5.0 协议定义与 `sendKeyEvent` / `sendReleaseAll` / `showsCursor` 发送封装 |
-| MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
-| MatePad 端 | [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) | 专业化 Dark Pro UI、无遮罩毛玻璃浮层、沉浸式全屏与悬浮胶囊、键鼠事件处理 |
+在本次鼠标拖拽、滚轮和 F14 全局快捷键的排查过程中，前几轮“凭文档/经验盲猜 → 让用户反复手动验证”效率极低且容易走偏；最终通过**端到端真机观测 + 注入闭环**一次性精准根治。沉淀以下可复用的工作方法：
+
+1. **禁止盲猜，先看两端的真实原始事件**
+   - **HarmonyOS 侧**：不要假设 SDK 文档里的 `onMouse` / `onAxisEvent` 在平板模式下一定会按桌面习惯触发。第一时间用 `hdc` 拉取系统多模态输入流与业务埋点日志：
+     ```bash
+     # 查看当前进程 PID 与应用自定义日志（注意使用与业务一致的 domain，如 0x0001）
+     hdc -t <device> shell "pidof com.example.macminiremote"
+     hdc -t <device> shell "hilog -x -P <pid> | grep -E 'InputKeyFlow|MouseInput|KeyInput' | tail -n 50"
+     ```
+     通过 `InputKeyFlow` 可以直接看到 MMI 层的原始动作（`ac: button-down BI:0`、`ac: axis-begin`）、ArkUI 命中树（`TTHNI`）和手势识别器（`TTHRTI`），一眼就能分辨事件是“没命中控件”、“被系统转成 Touch”还是“参数不符合预期”。
+   - **macOS 侧**：不要凭印象猜系统热键或服务状态，直接检查真实运行环境：
+     ```bash
+     # 核对实际运行中的服务端进程与启动时间（防止测到旧版常驻进程）
+     ps aux | grep -i MacMiniRemote | grep -v grep
+     # 查看 macOS 实际存储的系统快捷键参数（键码 + 修饰位掩码）
+     defaults read com.apple.symbolichotkeys AppleSymbolicHotKeys
+     ```
+2. **善用 `hdc shell uinput` 做硬件级自测闭环**
+   - HarmonyOS 真机自带 `uinput` 工具，可以直接注入真实的虚拟鼠标移动、左/右键按下抬起、拖拽和滚轮事件，无需用户配合手工点按：
+     ```bash
+     hdc -t <device> shell "uinput -M -m 500 500 && uinput -M -d 0 && uinput -M -m 150 0 && uinput -M -u 0 && uinput -M -s 30"
+     ```
+   - 配合紧随其后的 `hilog` 抓取，形成 **「改代码 → 编译安装 → `uinput` 实机注入 → 查日志确认命中路径」** 的自动化闭环，验证通过后再交付用户复测。
+3. **核对 SDK 枚举与真机运行时值**
+   - 直接检索本地 DevEco Studio SDK 的 `.d.ts`（如 `common.d.ts`、`@ohos.multimodalInput.keyCode.d.ts`）确认 API 签名与枚举名称；同时对运行时可能存在差异的底层枚举（如真机 `sourceTool = 7` 与 `SourceTool.MOUSE`）通过实机日志打印真实数值做双保险兼容。
 
 ---
 
-## 7. 后续演进方向
+## 7. 核心文件清单
+
+| 端 | 文件 | 职责 |
+| :--- | :--- | :--- |
+| Mac 服务端 | [InputController.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/InputController.swift) | HID 事件源、鼠标拖拽/中键/多击/滚轮、`keyEvent`、功能键/小键盘固有标志位、修饰键同步与防卡键释放 |
+| Mac 服务端 | [ScreenAudioStreamer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/ScreenAudioStreamer.swift) | 支持动态开关 `showsCursor`（隐藏/显示远程光标） |
+| Mac 服务端 | [RemoteServer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/RemoteServer.swift) | 协议扩展、`key_event` / `release_all` / `showsCursor` 路由与断连释放 |
+| MatePad 端 | [Protocol.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/Protocol.ets) / [RemoteClient.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/RemoteClient.ets) | 协议定义与 `sendKeyEvent` / `sendReleaseAll` / `showsCursor` 发送封装 |
+| MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
+| MatePad 端 | [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) | 专业化 Dark Pro UI、无遮罩毛玻璃浮层、沉浸式全屏与悬浮胶囊、平板鼠标/滚轮/键盘完整适配 |
+
+---
+
+## 8. 后续演进方向
 
 - **交互瞬时提帧（Interactive Boost）**：在自动画质模式下，检测到键鼠活动时短暂拉高 FPS，静止 2–3 秒后平滑回落省流。
 - **物理键绑定语音 PTT**：支持自定义某颗物理键（如 `F12` 或 `Right Option`）按住说话，无需抬手触屏。
