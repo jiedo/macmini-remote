@@ -700,15 +700,21 @@ gen_publickey_from_rsa(LIBSSH2_SESSION *session,
                        mbedtls_rsa_context *rsa,
                        size_t *keylen)
 {
+    uint32_t e_raw, n_raw;
+    uint32_t e_pad, n_pad;
     uint32_t e_bytes, n_bytes;
     uint32_t len;
     unsigned char *key;
     unsigned char *p;
 
-    e_bytes = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(E));
-    n_bytes = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(N));
+    e_raw = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(E));
+    n_raw = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(N));
+    e_pad = (e_raw > 0 && (mbedtls_mpi_bitlen(&rsa->MBEDTLS_PRIVATE(E)) % 8) == 0) ? 1 : 0;
+    n_pad = (n_raw > 0 && (mbedtls_mpi_bitlen(&rsa->MBEDTLS_PRIVATE(N)) % 8) == 0) ? 1 : 0;
+    e_bytes = e_raw + e_pad;
+    n_bytes = n_raw + n_pad;
 
-    /* Key form is "ssh-rsa" + e + n. */
+    /* Key form is "ssh-rsa" + mpint(e) + mpint(n). */
     len = 4 + 7 + 4 + e_bytes + 4 + n_bytes;
 
     key = LIBSSH2_ALLOC(session, len);
@@ -726,11 +732,19 @@ gen_publickey_from_rsa(LIBSSH2_SESSION *session,
 
     _libssh2_htonu32(p, e_bytes);
     p += 4;
-    mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(E), p, e_bytes);
+    if(e_pad) {
+        *p++ = 0;
+    }
+    mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(E), p, e_raw);
+    p += e_raw;
 
     _libssh2_htonu32(p, n_bytes);
     p += 4;
-    mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(N), p, n_bytes);
+    if(n_pad) {
+        *p++ = 0;
+    }
+    mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(N), p, n_raw);
+    p += n_raw;
 
     *keylen = (size_t)(p - key);
     return key;
@@ -746,7 +760,7 @@ _libssh2_mbedtls_pub_priv_key(LIBSSH2_SESSION *session,
 {
     unsigned char *key = NULL, *mth = NULL;
     size_t keylen = 0, mthlen = 0;
-    int ret;
+    int ret = 0;
     mbedtls_rsa_context *rsa;
 
     if(mbedtls_pk_get_type(pkey) != MBEDTLS_PK_RSA) {
