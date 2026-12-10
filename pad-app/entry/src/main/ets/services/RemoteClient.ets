@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import {
   APP_VERSION,
   ClientHelloMessage,
+  KeyEventMessage,
   KeyMessage,
   MouseAbsMessage,
   MouseButtonMessage,
@@ -11,6 +12,7 @@ import {
   MouseMoveMessage,
   packBinaryMessage,
   PROTOCOL_MAJOR,
+  ReleaseAllMessage,
   ScrollMessage,
   SelectDisplayMessage,
   ServerHelloMessage,
@@ -365,14 +367,34 @@ export class RemoteClient {
     this.sendJson(msg);
   }
 
-  public sendStreamConfig(screen: boolean, downlinkAudio: boolean, fps: number = 15, quality: number = 0.55, width: number = 1280): void {
+  public sendKeyEvent(code: string, down: boolean, modifiers?: string[]): void {
+    const msg: KeyEventMessage = modifiers !== undefined
+      ? { type: 'key_event', code, down, modifiers }
+      : { type: 'key_event', code, down };
+    this.sendJson(msg);
+  }
+
+  public sendReleaseAll(): void {
+    const msg: ReleaseAllMessage = { type: 'release_all' };
+    this.sendJson(msg);
+  }
+
+  public sendStreamConfig(
+    screen: boolean,
+    downlinkAudio: boolean,
+    fps: number = 15,
+    quality: number = 0.55,
+    width: number = 1280,
+    showsCursor: boolean = true
+  ): void {
     const msg: StreamConfigMessage = {
       type: 'stream_config',
       screen,
       downlinkAudio,
       fps,
       quality,
-      width
+      width,
+      showsCursor
     };
     this.sendJson(msg);
   }

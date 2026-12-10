@@ -14,7 +14,7 @@ final class RemoteServer {
     /// Semantic version (MAJOR.MINOR.PATCH).
     /// Same MAJOR version guarantees protocol compatibility between Pad and Server.
     /// Bump MAJOR only for breaking protocol changes.
-    static let appVersion = "1.4.0"
+    static let appVersion = "1.5.0"
     static let protocolMajor = 1
 
     private var listener: NWListener?
@@ -44,6 +44,7 @@ final class RemoteServer {
     private(set) var streamQuality: Double = 0.45
     private var clientWantsScreen = false
     private var clientWantsDownlinkAudio = false
+    private var clientShowsCursor = true
 
     init() {
         streamer.onVideoFrame = { [weak self] jpegData in
@@ -108,6 +109,7 @@ final class RemoteServer {
     }
 
     func stop() {
+        inputController.releaseAllInputs()
         Task { await streamer.stop() }
         audioRouter.stop()
         activeConnection?.cancel()
@@ -139,6 +141,8 @@ final class RemoteServer {
                     self.connectedClientVersion = nil
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
+                    self.clientShowsCursor = true
+                    self.inputController.releaseAllInputs()
                     self.streamer.setUseAdpcmAudio(false)
                     self.streamer.resetCrop()
                     Task { await self.streamer.stop() }
@@ -223,6 +227,16 @@ final class RemoteServer {
                 inputController.pressKey(code: code, modifiers: modifiers)
             }
 
+        case "key_event":
+            if let code = json["code"] as? String {
+                let down = json["down"] as? Bool ?? true
+                let modifiers = json["modifiers"] as? [String]
+                inputController.keyEvent(code: code, down: down, modifiers: modifiers)
+            }
+
+        case "release_all":
+            inputController.releaseAllInputs()
+
         case "stream_config":
             let screen = json["screen"] as? Bool ?? false
             let downlinkAudio = json["downlinkAudio"] as? Bool ?? false
@@ -239,6 +253,9 @@ final class RemoteServer {
             if let reqQuality = json["quality"] as? Double {
                 streamQuality = min(max(reqQuality, 0.15), 0.9)
             }
+            if let showsCursor = json["showsCursor"] as? Bool {
+                clientShowsCursor = showsCursor
+            }
             clientWantsScreen = screen
             clientWantsDownlinkAudio = downlinkAudio
             onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
@@ -247,7 +264,8 @@ final class RemoteServer {
                 downlinkAudio: downlinkAudio,
                 fps: streamFPS,
                 quality: streamQuality,
-                width: streamWidth
+                width: streamWidth,
+                showsCursor: clientShowsCursor
             )
 
         case "select_display":
@@ -328,7 +346,8 @@ final class RemoteServer {
                     downlinkAudio: self.clientWantsDownlinkAudio,
                     fps: self.streamFPS,
                     quality: self.streamQuality,
-                    width: self.streamWidth
+                    width: self.streamWidth,
+                    showsCursor: self.clientShowsCursor
                 )
             }
         }

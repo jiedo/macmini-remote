@@ -37,6 +37,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var currentDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
+    private var showsCursor: Bool = true
     private var normalizedCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var roiActive = false
     private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -113,13 +114,14 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         roiActive = false
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        showsCursor = true
         stateLock.lock()
         appliedRoiActive = false
         appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         stateLock.unlock()
     }
 
-    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int) {
+    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil) {
         sendVideo = screen
         sendAudio = downlinkAudio
         jpegQuality = CGFloat(min(max(quality, 0.15), 0.9))
@@ -127,6 +129,9 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let clampedWidth = min(max(width, 320), 1920)
         lastFPS = clampedFPS
         lastWidth = clampedWidth
+        if let showsCursor {
+            self.showsCursor = showsCursor
+        }
         minInterval = 1.0 / Double(clampedFPS)
 
         if !screen && !downlinkAudio {
@@ -148,6 +153,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let roiRect = normalizedRoiRect
         let cropRect = normalizedCropRect
         let baseQuality = jpegQuality
+        let captureCursor = showsCursor
         reconfigureTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.startOrReconfigure(
@@ -158,6 +164,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 roiRect: roiRect,
                 cropRect: cropRect,
                 baseQuality: baseQuality,
+                captureCursor: captureCursor,
                 forceFilterUpdate: forceFilterUpdate
             )
         }
@@ -171,6 +178,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         roiRect: CGRect,
         cropRect: CGRect,
         baseQuality: CGFloat,
+        captureCursor: Bool,
         forceFilterUpdate: Bool
     ) async {
         do {
@@ -248,7 +256,7 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             config.queueDepth = 3
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.showsCursor = true
+            config.showsCursor = captureCursor
             config.capturesAudio = captureAudio
             config.excludesCurrentProcessAudio = true
             config.sampleRate = 48_000

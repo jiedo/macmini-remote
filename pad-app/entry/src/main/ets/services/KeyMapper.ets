@@ -1,0 +1,121 @@
+import { KeyCode } from '@kit.InputKit';
+
+export function isModifierKeyCode(keyCode: number): boolean {
+  return keyCode === KeyCode.KEYCODE_SHIFT_LEFT ||
+    keyCode === KeyCode.KEYCODE_SHIFT_RIGHT ||
+    keyCode === KeyCode.KEYCODE_CTRL_LEFT ||
+    keyCode === KeyCode.KEYCODE_CTRL_RIGHT ||
+    keyCode === KeyCode.KEYCODE_ALT_LEFT ||
+    keyCode === KeyCode.KEYCODE_ALT_RIGHT ||
+    keyCode === KeyCode.KEYCODE_META_LEFT ||
+    keyCode === KeyCode.KEYCODE_META_RIGHT;
+}
+
+export function mapKeyCodeToMac(keyCode: number, swapCtrlCmd: boolean): string | null {
+  switch (keyCode) {
+    // Modifiers
+    case KeyCode.KEYCODE_SHIFT_LEFT:
+    case KeyCode.KEYCODE_SHIFT_RIGHT:
+      return 'shift';
+    case KeyCode.KEYCODE_CTRL_LEFT:
+    case KeyCode.KEYCODE_CTRL_RIGHT:
+      return swapCtrlCmd ? 'cmd' : 'ctrl';
+    case KeyCode.KEYCODE_META_LEFT:
+    case KeyCode.KEYCODE_META_RIGHT:
+      return swapCtrlCmd ? 'ctrl' : 'cmd';
+    case KeyCode.KEYCODE_ALT_LEFT:
+    case KeyCode.KEYCODE_ALT_RIGHT:
+      return 'opt';
+
+    // Letters
+    case KeyCode.KEYCODE_A: return 'a';
+    case KeyCode.KEYCODE_B: return 'b';
+    case KeyCode.KEYCODE_C: return 'c';
+    case KeyCode.KEYCODE_D: return 'd';
+    case KeyCode.KEYCODE_E: return 'e';
+    case KeyCode.KEYCODE_F: return 'f';
+    case KeyCode.KEYCODE_G: return 'g';
+    case KeyCode.KEYCODE_H: return 'h';
+    case KeyCode.KEYCODE_I: return 'i';
+    case KeyCode.KEYCODE_J: return 'j';
+    case KeyCode.KEYCODE_K: return 'k';
+    case KeyCode.KEYCODE_L: return 'l';
+    case KeyCode.KEYCODE_M: return 'm';
+    case KeyCode.KEYCODE_N: return 'n';
+    case KeyCode.KEYCODE_O: return 'o';
+    case KeyCode.KEYCODE_P: return 'p';
+    case KeyCode.KEYCODE_Q: return 'q';
+    case KeyCode.KEYCODE_R: return 'r';
+    case KeyCode.KEYCODE_S: return 's';
+    case KeyCode.KEYCODE_T: return 't';
+    case KeyCode.KEYCODE_U: return 'u';
+    case KeyCode.KEYCODE_V: return 'v';
+    case KeyCode.KEYCODE_W: return 'w';
+    case KeyCode.KEYCODE_X: return 'x';
+    case KeyCode.KEYCODE_Y: return 'y';
+    case KeyCode.KEYCODE_Z: return 'z';
+
+    // Digits
+    case KeyCode.KEYCODE_0: return '0';
+    case KeyCode.KEYCODE_1: return '1';
+    case KeyCode.KEYCODE_2: return '2';
+    case KeyCode.KEYCODE_3: return '3';
+    case KeyCode.KEYCODE_4: return '4';
+    case KeyCode.KEYCODE_5: return '5';
+    case KeyCode.KEYCODE_6: return '6';
+    case KeyCode.KEYCODE_7: return '7';
+    case KeyCode.KEYCODE_8: return '8';
+    case KeyCode.KEYCODE_9: return '9';
+
+    // Punctuation & symbols
+    case KeyCode.KEYCODE_MINUS: return '-';
+    case KeyCode.KEYCODE_EQUALS: return '=';
+    case KeyCode.KEYCODE_LEFT_BRACKET: return '[';
+    case KeyCode.KEYCODE_RIGHT_BRACKET: return ']';
+    case KeyCode.KEYCODE_BACKSLASH: return '\\';
+    case KeyCode.KEYCODE_SEMICOLON: return ';';
+    case KeyCode.KEYCODE_APOSTROPHE: return '\'';
+    case KeyCode.KEYCODE_GRAVE: return '`';
+    case KeyCode.KEYCODE_COMMA: return ',';
+    case KeyCode.KEYCODE_PERIOD: return '.';
+    case KeyCode.KEYCODE_SLASH: return '/';
+
+    // Control & whitespace
+    case KeyCode.KEYCODE_ENTER:
+    case KeyCode.KEYCODE_NUMPAD_ENTER:
+      return 'enter';
+    case KeyCode.KEYCODE_TAB: return 'tab';
+    case KeyCode.KEYCODE_SPACE: return 'space';
+    case KeyCode.KEYCODE_DEL: return 'backspace';
+    case KeyCode.KEYCODE_FORWARD_DEL: return 'forwarddelete';
+    case KeyCode.KEYCODE_ESCAPE: return 'escape';
+    case KeyCode.KEYCODE_CAPS_LOCK: return 'capslock';
+
+    // Navigation
+    case KeyCode.KEYCODE_DPAD_LEFT: return 'left';
+    case KeyCode.KEYCODE_DPAD_RIGHT: return 'right';
+    case KeyCode.KEYCODE_DPAD_UP: return 'up';
+    case KeyCode.KEYCODE_DPAD_DOWN: return 'down';
+    case KeyCode.KEYCODE_MOVE_HOME: return 'home';
+    case KeyCode.KEYCODE_MOVE_END: return 'end';
+    case KeyCode.KEYCODE_PAGE_UP: return 'pageup';
+    case KeyCode.KEYCODE_PAGE_DOWN: return 'pagedown';
+
+    // Function keys
+    case KeyCode.KEYCODE_F1: return 'f1';
+    case KeyCode.KEYCODE_F2: return 'f2';
+    case KeyCode.KEYCODE_F3: return 'f3';
+    case KeyCode.KEYCODE_F4: return 'f4';
+    case KeyCode.KEYCODE_F5: return 'f5';
+    case KeyCode.KEYCODE_F6: return 'f6';
+    case KeyCode.KEYCODE_F7: return 'f7';
+    case KeyCode.KEYCODE_F8: return 'f8';
+    case KeyCode.KEYCODE_F9: return 'f9';
+    case KeyCode.KEYCODE_F10: return 'f10';
+    case KeyCode.KEYCODE_F11: return 'f11';
+    case KeyCode.KEYCODE_F12: return 'f12';
+
+    default:
+      return null;
+  }
+}

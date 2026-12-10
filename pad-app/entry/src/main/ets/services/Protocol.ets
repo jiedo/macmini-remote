@@ -1,7 +1,7 @@
 // Semantic version (MAJOR.MINOR.PATCH).
 // Same MAJOR version guarantees protocol compatibility between Pad and Server.
 // Bump MAJOR only when making breaking protocol changes.
-export const APP_VERSION: string = '1.4.0';
+export const APP_VERSION: string = '1.5.0';
 export const PROTOCOL_MAJOR: number = 1;
 
 export function parseMajorVersion(version?: string, explicitMajor?: number): number {
@@ -112,6 +112,17 @@ export interface KeyMessage {
   modifiers: string[];
 }
 
+export interface KeyEventMessage {
+  type: string;
+  code: string;
+  down: boolean;
+  modifiers?: string[];
+}
+
+export interface ReleaseAllMessage {
+  type: string;
+}
+
 export interface StreamConfigMessage {
   type: string;
   screen: boolean;
@@ -119,6 +130,7 @@ export interface StreamConfigMessage {
   fps: number;
   quality: number;
   width: number;
+  showsCursor?: boolean;
 }
 
 export interface SetCropMessage {

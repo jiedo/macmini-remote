@@ -16,7 +16,16 @@ struct DisplayInfo: Identifiable, Hashable {
 final class InputController {
     private var leftButtonDown = false
     private var rightButtonDown = false
+    private var middleButtonDown = false
+    private var activeModifiers: CGEventFlags = []
+    private var pressedKeys: Set<CGKeyCode> = []
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var lastCursorPos: CGPoint? = nil
+    private var lastCursorPosTime: CFAbsoluteTime = 0
+    private var lastClickTime: CFAbsoluteTime = 0
+    private var lastClickPos: CGPoint = .zero
+    private var lastClickButton: String = ""
+    private var clickStateCount: Int64 = 1
 
     static func isAccessibilityGranted(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
@@ -65,7 +74,15 @@ final class InputController {
     }
 
     private func currentMouseLocation() -> CGPoint {
-        CGEvent(source: nil)?.location ?? .zero
+        if let pos = lastCursorPos, (CFAbsoluteTimeGetCurrent() - lastCursorPosTime) < 0.25 {
+            return pos
+        }
+        return CGEvent(source: nil)?.location ?? .zero
+    }
+
+    private func recordCursorLocation(_ point: CGPoint) {
+        lastCursorPos = point
+        lastCursorPosTime = CFAbsoluteTimeGetCurrent()
     }
 
     private func clampedToAllDisplays(_ point: CGPoint) -> CGPoint {
@@ -84,6 +101,7 @@ final class InputController {
     func moveMouseRelative(dx: Double, dy: Double) {
         let cur = currentMouseLocation()
         let next = clampedToAllDisplays(CGPoint(x: cur.x + dx, y: cur.y + dy))
+        recordCursorLocation(next)
         let eventType: CGEventType
         let button: CGMouseButton
         if leftButtonDown {
@@ -92,62 +110,150 @@ final class InputController {
         } else if rightButtonDown {
             eventType = .rightMouseDragged
             button = .right
+        } else if middleButtonDown {
+            eventType = .otherMouseDragged
+            button = .center
         } else {
             eventType = .mouseMoved
             button = .left
         }
         if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+            ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+            if !activeModifiers.isEmpty {
+                ev.flags = activeModifiers
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
 
     func moveMouseNormalized(nx: Double, ny: Double) {
+        let prev = currentMouseLocation()
         let bounds = activeDisplayBounds()
         let x = bounds.minX + min(max(nx, 0), 1) * max(bounds.width - 1, 1)
         let y = bounds.minY + min(max(ny, 0), 1) * max(bounds.height - 1, 1)
         let next = CGPoint(x: x, y: y)
-        let eventType: CGEventType = leftButtonDown ? .leftMouseDragged : .mouseMoved
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: next, mouseButton: .left) {
+        recordCursorLocation(next)
+        let eventType: CGEventType
+        let button: CGMouseButton
+        if leftButtonDown {
+            eventType = .leftMouseDragged
+            button = .left
+        } else if rightButtonDown {
+            eventType = .rightMouseDragged
+            button = .right
+        } else if middleButtonDown {
+            eventType = .otherMouseDragged
+            button = .center
+        } else {
+            eventType = .mouseMoved
+            button = .left
+        }
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: next, mouseButton: button) {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: Int64((next.x - prev.x).rounded()))
+            ev.setIntegerValueField(.mouseEventDeltaY, value: Int64((next.y - prev.y).rounded()))
+            if !activeModifiers.isEmpty {
+                ev.flags = activeModifiers
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
 
     func mouseDown(button: String) {
         let loc = currentMouseLocation()
-        let isRight = (button == "right")
-        if isRight { rightButtonDown = true } else { leftButtonDown = true }
-        let type: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-        let cgButton: CGMouseButton = isRight ? .right : .left
+        let now = CFAbsoluteTimeGetCurrent()
+        let dist = hypot(loc.x - lastClickPos.x, loc.y - lastClickPos.y)
+        if button == lastClickButton && (now - lastClickTime) < 0.45 && dist < 8.0 {
+            clickStateCount = min(clickStateCount + 1, 3)
+        } else {
+            clickStateCount = 1
+        }
+        lastClickTime = now
+        lastClickPos = loc
+        lastClickButton = button
+
+        let type: CGEventType
+        let cgButton: CGMouseButton
+        if button == "right" {
+            rightButtonDown = true
+            type = .rightMouseDown
+            cgButton = .right
+        } else if button == "middle" {
+            middleButtonDown = true
+            type = .otherMouseDown
+            cgButton = .center
+        } else {
+            leftButtonDown = true
+            type = .leftMouseDown
+            cgButton = .left
+        }
         if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
+            if !activeModifiers.isEmpty {
+                ev.flags = activeModifiers
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
 
     func mouseUp(button: String) {
         let loc = currentMouseLocation()
-        let isRight = (button == "right")
-        if isRight { rightButtonDown = false } else { leftButtonDown = false }
-        let type: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
-        let cgButton: CGMouseButton = isRight ? .right : .left
+        let type: CGEventType
+        let cgButton: CGMouseButton
+        if button == "right" {
+            rightButtonDown = false
+            type = .rightMouseUp
+            cgButton = .right
+        } else if button == "middle" {
+            middleButtonDown = false
+            type = .otherMouseUp
+            cgButton = .center
+        } else {
+            leftButtonDown = false
+            type = .leftMouseUp
+            cgButton = .left
+        }
         if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: loc, mouseButton: cgButton) {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
+            if !activeModifiers.isEmpty {
+                ev.flags = activeModifiers
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
 
     func click(button: String, count: Int = 1) {
         let loc = currentMouseLocation()
-        let isRight = (button == "right")
-        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
-        let cgButton: CGMouseButton = isRight ? .right : .left
+        let downType: CGEventType
+        let upType: CGEventType
+        let cgButton: CGMouseButton
+        if button == "right" {
+            downType = .rightMouseDown
+            upType = .rightMouseUp
+            cgButton = .right
+        } else if button == "middle" {
+            downType = .otherMouseDown
+            upType = .otherMouseUp
+            cgButton = .center
+        } else {
+            downType = .leftMouseDown
+            upType = .leftMouseUp
+            cgButton = .left
+        }
 
         for clickState in 1...max(1, min(count, 3)) {
             if let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: loc, mouseButton: cgButton) {
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+                if !activeModifiers.isEmpty {
+                    down.flags = activeModifiers
+                }
                 down.post(tap: .cghidEventTap)
             }
             if let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgButton) {
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+                if !activeModifiers.isEmpty {
+                    up.flags = activeModifiers
+                }
                 up.post(tap: .cghidEventTap)
             }
         }
@@ -162,6 +268,9 @@ final class InputController {
             wheel2: Int32(dx),
             wheel3: 0
         ) {
+            if !activeModifiers.isEmpty {
+                ev.flags = activeModifiers
+            }
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -185,8 +294,7 @@ final class InputController {
         }
     }
 
-    func pressKey(code: String, modifiers: [String]) {
-        guard let keyCode = Self.keyCodeMap[code.lowercased()] else { return }
+    private func modifierFlags(from modifiers: [String]) -> CGEventFlags {
         var flags: CGEventFlags = []
         for mod in modifiers {
             switch mod.lowercased() {
@@ -197,6 +305,12 @@ final class InputController {
             default: break
             }
         }
+        return flags
+    }
+
+    func pressKey(code: String, modifiers: [String]) {
+        guard let keyCode = Self.keyCodeMap[code.lowercased()] else { return }
+        let flags = modifierFlags(from: modifiers)
         if let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
            let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
             keyDown.flags = flags
@@ -205,6 +319,80 @@ final class InputController {
             keyUp.post(tap: .cghidEventTap)
         }
     }
+
+    func keyEvent(code: String, down: Bool, modifiers: [String]? = nil) {
+        let lowered = code.lowercased()
+
+        // Handle modifier keys via flagsChanged so held modifiers also apply to mouse clicks/drags
+        if let modInfo = Self.modifierKeyMap[lowered] {
+            if down {
+                activeModifiers.insert(modInfo.flag)
+            } else {
+                activeModifiers.remove(modInfo.flag)
+            }
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: modInfo.keyCode, keyDown: down) {
+                ev.type = .flagsChanged
+                ev.flags = activeModifiers
+                ev.post(tap: .cghidEventTap)
+            }
+            return
+        }
+
+        guard let keyCode = Self.keyCodeMap[lowered] else { return }
+        var flags = activeModifiers
+        if let modifiers {
+            flags.formUnion(modifierFlags(from: modifiers))
+        }
+        if down {
+            pressedKeys.insert(keyCode)
+        } else {
+            pressedKeys.remove(keyCode)
+        }
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) {
+            ev.flags = flags
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    func releaseAllInputs() {
+        if leftButtonDown {
+            mouseUp(button: "left")
+        }
+        if rightButtonDown {
+            mouseUp(button: "right")
+        }
+        if middleButtonDown {
+            mouseUp(button: "middle")
+        }
+        let keysToRelease = pressedKeys
+        pressedKeys.removeAll()
+        for keyCode in keysToRelease {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if !activeModifiers.isEmpty {
+            activeModifiers = []
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false) {
+                ev.type = .flagsChanged
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private static let modifierKeyMap: [String: (keyCode: CGKeyCode, flag: CGEventFlags)] = [
+        "cmd": (55, .maskCommand),
+        "command": (55, .maskCommand),
+        "meta": (55, .maskCommand),
+        "shift": (56, .maskShift),
+        "opt": (58, .maskAlternate),
+        "option": (58, .maskAlternate),
+        "alt": (58, .maskAlternate),
+        "ctrl": (59, .maskControl),
+        "control": (59, .maskControl)
+    ]
 
     private static let keyCodeMap: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
@@ -216,6 +404,7 @@ final class InputController {
         "tab": 48, "space": 49, "`": 50,
         "backspace": 51, "delete": 51,
         "escape": 53, "esc": 53,
+        "capslock": 57,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
         "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
         "left": 123, "right": 124, "down": 125, "up": 126,
