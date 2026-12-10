@@ -975,6 +975,8 @@ struct Index {
       const mappedMouse = this.mapScreenPoint(t.x, t.y);
       const mnx = mappedMouse[0];
       const mny = mappedMouse[1];
+      this.lastHoverX = t.x;
+      this.lastHoverY = t.y;
       if (event.type === TouchType.Down) {
         if (!this.isPointInsideVideoRect(t.x, t.y)) {
           return;
@@ -1004,13 +1006,16 @@ struct Index {
     }
 
     // On HarmonyOS tablets, external mouse scroll wheel (axis-begin/update/end) is converted into
-    // a synthetic single-finger TouchEvent (src=2, tool=1) starting at the exact mouse cursor position.
+    // a synthetic single-finger TouchEvent (src=2, tool=1) starting at the exact mouse cursor position
+    // (or with synthetic finger id >= 10000).
     if (event.touches.length === 1 && event.type === TouchType.Down) {
-      if (Math.abs(t.x - this.lastHoverX) <= 3 && Math.abs(t.y - this.lastHoverY) <= 3) {
+      const nearMouseCursor = Math.abs(t.x - this.lastHoverX) <= 6 && Math.abs(t.y - this.lastHoverY) <= 6;
+      if (t.id >= 10000 || nearMouseCursor) {
         this.touchWheelActive = true;
         this.lastTouchX = t.x;
         this.lastTouchY = t.y;
-        hilog.info(0x0001, 'MouseInput', 'TouchWheelBegin x=%{public}s y=%{public}s', t.x.toFixed(1), t.y.toFixed(1));
+        hilog.info(0x0001, 'MouseInput', 'TouchWheelBegin id=%{public}d x=%{public}s y=%{public}s',
+          t.id, t.x.toFixed(1), t.y.toFixed(1));
         return;
       }
     }
@@ -1661,39 +1666,41 @@ struct Index {
               this.h264HasFrame = false;
               h264Decoder.detachSurface(0);
             })
-
-          XComponent({
-            id: 'h264RoiSurface',
-            type: XComponentType.TEXTURE,
-            controller: this.h264RoiXComponentController
-          })
-            .width(this.getDrawWidth() * this.h264RoiW)
-            .height(this.getDrawHeight() * this.h264RoiH)
-            .position({
-              x: this.getDrawWidth() * this.h264RoiX,
-              y: this.getDrawHeight() * this.h264RoiY
-            })
-            .opacity(this.h264RoiVisible ? 1 : 0)
-            .zIndex(1)
-            .hitTestBehavior(HitTestMode.None)
-            .onLoad(() => {
-              const sid = this.h264RoiXComponentController.getXComponentSurfaceId();
-              if (h264Decoder.attachSurface(1, sid)) {
-                this.h264RoiSurfaceReady = true;
-              }
-            })
-            .onDestroy(() => {
-              this.h264RoiSurfaceReady = false;
-              this.h264RoiVisible = false;
-              this.h264RoiGen += 1;
-              h264Decoder.detachSurface(1);
-            })
         }
         .width(this.getDrawWidth())
         .height(this.getDrawHeight())
         .hitTestBehavior(HitTestMode.None)
         .scale({ x: this.screenScale, y: this.screenScale })
         .translate({ x: this.screenOffsetX, y: this.screenOffsetY })
+
+        // Render ROI surface at full 1:1 on-screen layout size (outside .scale())
+        // so XComponentType.TEXTURE is never downsampled to a tiny pre-scale box and stretched up.
+        XComponent({
+          id: 'h264RoiSurface',
+          type: XComponentType.TEXTURE,
+          controller: this.h264RoiXComponentController
+        })
+          .width(this.getDrawWidth() * this.h264RoiW * this.screenScale)
+          .height(this.getDrawHeight() * this.h264RoiH * this.screenScale)
+          .position({
+            x: this.screenViewWidth / 2 + this.screenOffsetX + (this.h264RoiX - 0.5) * this.getDrawWidth() * this.screenScale,
+            y: this.screenViewHeight / 2 + this.screenOffsetY + (this.h264RoiY - 0.5) * this.getDrawHeight() * this.screenScale
+          })
+          .opacity(this.h264RoiVisible ? 1 : 0)
+          .zIndex(1)
+          .hitTestBehavior(HitTestMode.None)
+          .onLoad(() => {
+            const sid = this.h264RoiXComponentController.getXComponentSurfaceId();
+            if (h264Decoder.attachSurface(1, sid)) {
+              this.h264RoiSurfaceReady = true;
+            }
+          })
+          .onDestroy(() => {
+            this.h264RoiSurfaceReady = false;
+            this.h264RoiVisible = false;
+            this.h264RoiGen += 1;
+            h264Decoder.detachSurface(1);
+          })
 
         if (!this.h264HasFrame) {
           Column({ space: 8 }) {
