@@ -27,6 +27,15 @@ import {
 const DOMAIN = 0x0001;
 const LOG_TAG = 'RemoteClient';
 
+export interface TrafficStats {
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  totalBytesPerSec: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
+  totalBytes: number;
+}
+
 export interface RemoteClientCallbacks {
   onConnected: () => void;
   onDisconnected: (reason: string) => void;
@@ -35,12 +44,19 @@ export interface RemoteClientCallbacks {
   onDownlinkAudio: (pcm: ArrayBuffer) => void;
   onScreenFrame: (jpeg: ArrayBuffer) => void;
   onScreenRoiFrame?: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => void;
+  onTrafficStats?: (stats: TrafficStats) => void;
 }
 
 export class RemoteClient {
   private ws: webSocket.WebSocket | null = null;
   private connected: boolean = false;
   private callbacks: RemoteClientCallbacks;
+  private totalRxBytes: number = 0;
+  private totalTxBytes: number = 0;
+  private intervalRxBytes: number = 0;
+  private intervalTxBytes: number = 0;
+  private lastStatsTime: number = 0;
+  private statsTimer: number = -1;
 
   constructor(callbacks: RemoteClientCallbacks) {
     this.callbacks = callbacks;
@@ -70,6 +86,7 @@ export class RemoteClient {
       }
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket opened: %{public}s', url);
       this.connected = true;
+      this.startStatsTimer();
       const clientHello: ClientHelloMessage = {
         type: 'client_hello',
         clientVersion: APP_VERSION,
@@ -88,8 +105,10 @@ export class RemoteClient {
         return;
       }
       if (typeof value === 'string') {
+        this.recordRx(this.utf8ByteLength(value));
         this.handleText(value);
       } else {
+        this.recordRx(value.byteLength);
         this.handleBinary(value);
       }
     });
@@ -101,6 +120,7 @@ export class RemoteClient {
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket closed: %{public}d %{public}s', result.code, result.reason);
       this.connected = false;
       this.ws = null;
+      this.stopStatsTimer();
       this.callbacks.onDisconnected(result.reason.length > 0 ? result.reason : '连接已断开');
     });
 
@@ -110,6 +130,7 @@ export class RemoteClient {
       }
       hilog.error(DOMAIN, LOG_TAG, 'WebSocket error: %{public}s', JSON.stringify(err));
       this.connected = false;
+      this.stopStatsTimer();
       this.callbacks.onDisconnected(`连接失败 (${err.code})`);
     });
 
@@ -120,6 +141,7 @@ export class RemoteClient {
       if (err) {
         hilog.error(DOMAIN, LOG_TAG, 'Connect failed: %{public}s', JSON.stringify(err));
         this.connected = false;
+        this.stopStatsTimer();
         this.callbacks.onDisconnected(`无法连接: ${err.message}`);
       }
     });
@@ -127,6 +149,7 @@ export class RemoteClient {
 
   public disconnect(): void {
     this.connected = false;
+    this.stopStatsTimer();
     if (this.ws !== null) {
       try {
         this.ws.close();
@@ -135,6 +158,95 @@ export class RemoteClient {
       }
       this.ws = null;
     }
+  }
+
+  public resetTrafficStats(): void {
+    this.totalRxBytes = 0;
+    this.totalTxBytes = 0;
+    this.intervalRxBytes = 0;
+    this.intervalTxBytes = 0;
+    this.lastStatsTime = Date.now();
+    this.emitTrafficStats(0, 0);
+  }
+
+  private utf8ByteLength(str: string): number {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xD800 && code <= 0xDBFF) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  private recordRx(bytes: number): void {
+    if (bytes <= 0) {
+      return;
+    }
+    this.totalRxBytes += bytes;
+    this.intervalRxBytes += bytes;
+  }
+
+  private recordTx(bytes: number): void {
+    if (bytes <= 0) {
+      return;
+    }
+    this.totalTxBytes += bytes;
+    this.intervalTxBytes += bytes;
+  }
+
+  private emitTrafficStats(rxBps: number, txBps: number): void {
+    if (this.callbacks.onTrafficStats === undefined) {
+      return;
+    }
+    const stats: TrafficStats = {
+      rxBytesPerSec: rxBps,
+      txBytesPerSec: txBps,
+      totalBytesPerSec: rxBps + txBps,
+      totalRxBytes: this.totalRxBytes,
+      totalTxBytes: this.totalTxBytes,
+      totalBytes: this.totalRxBytes + this.totalTxBytes
+    };
+    this.callbacks.onTrafficStats(stats);
+  }
+
+  private startStatsTimer(): void {
+    this.clearStatsTimer();
+    this.intervalRxBytes = 0;
+    this.intervalTxBytes = 0;
+    this.lastStatsTime = Date.now();
+    this.statsTimer = setInterval(() => {
+      const now = Date.now();
+      const elapsedSec = Math.max((now - this.lastStatsTime) / 1000, 0.001);
+      const rxBps = this.intervalRxBytes / elapsedSec;
+      const txBps = this.intervalTxBytes / elapsedSec;
+      this.intervalRxBytes = 0;
+      this.intervalTxBytes = 0;
+      this.lastStatsTime = now;
+      this.emitTrafficStats(rxBps, txBps);
+    }, 1000);
+  }
+
+  private clearStatsTimer(): void {
+    if (this.statsTimer >= 0) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = -1;
+    }
+  }
+
+  private stopStatsTimer(): void {
+    this.clearStatsTimer();
+    this.intervalRxBytes = 0;
+    this.intervalTxBytes = 0;
+    this.emitTrafficStats(0, 0);
   }
 
   private handleText(raw: string): void {
@@ -183,6 +295,7 @@ export class RemoteClient {
       return;
     }
     const text = JSON.stringify(payload);
+    this.recordTx(this.utf8ByteLength(text));
     this.ws.send(text, (err: BusinessError) => {
       if (err) {
         hilog.warn(DOMAIN, LOG_TAG, 'Send JSON failed: %{public}d', err.code);
@@ -195,6 +308,7 @@ export class RemoteClient {
       return;
     }
     const packet = packBinaryMessage(TAG_UPLINK_AUDIO, pcm);
+    this.recordTx(packet.byteLength);
     this.ws.send(packet, (err: BusinessError) => {
       if (err) {
         hilog.warn(DOMAIN, LOG_TAG, 'Send audio failed: %{public}d', err.code);

@@ -11,7 +11,7 @@ import {
   RemoteDisplayInfo,
   ServerHelloMessage
 } from '../services/Protocol';
-import { RemoteClient } from '../services/RemoteClient';
+import { RemoteClient, TrafficStats } from '../services/RemoteClient';
 
 interface ShortcutItem {
   label: string;
@@ -100,6 +100,11 @@ struct Index {
   @State dragLocked: boolean = false;
   @State textInput: string = '';
   @State keyboardFocused: boolean = false;
+
+  // Traffic stats
+  @State rxBandwidthBps: number = 0;
+  @State txBandwidthBps: number = 0;
+  @State totalTrafficBytes: number = 0;
 
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
@@ -195,6 +200,11 @@ struct Index {
       },
       onScreenRoiFrame: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => {
         this.decodeScreenRoiFrame(x, y, w, h, jpeg);
+      },
+      onTrafficStats: (stats: TrafficStats) => {
+        this.rxBandwidthBps = stats.rxBytesPerSec;
+        this.txBandwidthBps = stats.txBytesPerSec;
+        this.totalTrafficBytes = stats.totalBytes;
       }
     });
   }
@@ -205,6 +215,23 @@ struct Index {
     this.client?.disconnect();
     this.releasePixelMap();
     this.releaseHdPixelMap();
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) {
+      return `${Math.round(bytes)} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  private formatBandwidth(bytesPerSec: number): string {
+    return `${this.formatBytes(bytesPerSec)}/s`;
   }
 
   private getAbilityContext(): common.UIAbilityContext {
@@ -1289,14 +1316,42 @@ struct Index {
       this.TopBar()
 
       // Status strip
-      Row() {
+      Row({ space: 10 }) {
         Text(this.hostSummary.length > 0 ? `${this.statusText} · ${this.hostSummary}` : `Pad v${APP_VERSION} · ${this.statusText}`)
           .fontSize(12)
           .fontColor('#94A3B8')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Row({ space: 8 }) {
+          Text(`↓ ${this.formatBandwidth(this.rxBandwidthBps)}`)
+            .fontSize(11)
+            .fontColor(this.rxBandwidthBps > 0 ? '#38BDF8' : '#64748B')
+          Text(`↑ ${this.formatBandwidth(this.txBandwidthBps)}`)
+            .fontSize(11)
+            .fontColor(this.txBandwidthBps > 0 ? '#4ADE80' : '#64748B')
+          Text(`总流量 ${this.formatBytes(this.totalTrafficBytes)}`)
+            .fontSize(11)
+            .fontColor('#CBD5E1')
+          if (this.totalTrafficBytes > 0) {
+            Text('清零')
+              .fontSize(10)
+              .fontColor('#94A3B8')
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .backgroundColor('#334155')
+              .borderRadius(4)
+              .onClick(() => {
+                this.client?.resetTrafficStats();
+              })
+          }
+        }
+        .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+        .backgroundColor('#1E293B')
+        .borderRadius(6)
       }
       .width('100%')
+      .alignItems(VerticalAlign.Center)
       .padding({ left: 16, right: 16, bottom: 4 })
 
       if (this.activeMode === 'remote') {
