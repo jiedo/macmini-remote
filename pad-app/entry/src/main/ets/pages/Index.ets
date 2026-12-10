@@ -103,6 +103,7 @@ struct Index {
 
   // Screen mirroring states (dual-layer H.264: full-screen base + zero-flicker ROI overlay)
   @State autoHdEnabled: boolean = true;
+  @State roiActive: boolean = false;
   @State h264HasFrame: boolean = false;
   @State h264RoiVisible: boolean = false;
   @State h264RoiX: number = 0;
@@ -154,7 +155,6 @@ struct Index {
   private touchDownTime: number = 0;
   private lastTapTime: number = 0;
   private isTwoFinger: boolean = false;
-  private roiActive: boolean = false;
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
   private hudHideTimer: number = -1;
@@ -1822,7 +1822,7 @@ struct Index {
                 this.screenPanMode = !this.screenPanMode;
               })
 
-            if (this.h264RoiVisible) {
+            if (this.roiActive) {
               Text('ROI H.264 ●')
                 .fontSize(11)
                 .fontColor('#4ADE80')
