@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Mac mini Remote entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Mac mini Remote main ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Mac mini Remote"
+    },
+    {
+      "name": "mic_permission_reason",
+      "value": "用于采集平板麦克风语音并转发至 Mac mini 的 BlackHole 2ch 虚拟麦克风"
+    }
+  ]
+}

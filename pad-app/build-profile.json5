@@ -1,0 +1,50 @@
+{
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "6.1.1(24)",
+        "targetSdkVersion": "6.1.1(24)",
+        "runtimeOS": "HarmonyOS"
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ],
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "/Users/hk/.ohos/config/default_pad-app_jHWPtYtv3kDKcXQacsdUlRlPk805bTrwLnZLcf1TZXM=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "0000001B6773C1731988089611A0BB955C3D57DCC9D590AFFF49B6878484E27DC92E1D1113651991E1C2B8",
+          "profile": "/Users/hk/.ohos/config/default_pad-app_jHWPtYtv3kDKcXQacsdUlRlPk805bTrwLnZLcf1TZXM=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "/Users/hk/.ohos/config/default_pad-app_jHWPtYtv3kDKcXQacsdUlRlPk805bTrwLnZLcf1TZXM=.p12",
+          "storePassword": "0000001B34ABB94D3A82707A5D6184EFAADB20DF63B937459DE5CCDD601EC181B3C7584CA3C0BDB0F436A1"
+        }
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}
