@@ -1569,126 +1569,126 @@ struct Index {
   TopNavBar() {
     Row() {
       // Left: Compact Connection Status Pill (fixed-width bandwidth prevents horizontal jitter)
-        Row({ space: 8 }) {
-          Circle({ width: 8, height: 8 })
-            .fill(this.isConnected ? (this.hasPermissionWarn ? '#F59E0B' : '#22C55E') : '#64748B')
+      Row({ space: 8 }) {
+        Circle({ width: 9, height: 9 })
+          .fill(this.isConnected ? (this.hasPermissionWarn ? '#F59E0B' : '#22C55E') : '#64748B')
 
-          Text(this.isConnected ? this.hostName : this.statusText)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#F8FAFC')
+        Text(this.isConnected ? this.hostName : this.statusText)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F8FAFC')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: 140 })
+
+        if (this.isConnected) {
+          Text(`↓${this.formatBandwidth(this.rxBandwidthBps)}`)
+            .width(58)
+            .textAlign(TextAlign.End)
             .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: 140 })
-
-          if (this.isConnected) {
-            Text(`↓${this.formatBandwidth(this.rxBandwidthBps)}`)
-              .width(54)
-              .textAlign(TextAlign.End)
-              .maxLines(1)
-              .fontSize(11)
-              .fontColor('#38BDF8')
-          }
-
-          Text('▾')
-            .fontSize(11)
-            .fontColor('#94A3B8')
+            .fontSize(12)
+            .fontColor('#38BDF8')
         }
-        .height(32)
-        .padding({ left: 10, right: 10 })
-        .backgroundColor(this.activePopover === 'connection' ? '#1E293B' : '#111827')
-        .border({ width: 1, color: this.activePopover === 'connection' ? '#3B82F6' : '#1E293B' })
-        .borderRadius(16)
-        .onClick(() => this.togglePopover('connection'))
 
-        Blank()
+        Text('▾')
+          .fontSize(12)
+          .fontColor('#94A3B8')
+      }
+      .height(38)
+      .padding({ left: 12, right: 12 })
+      .backgroundColor(this.activePopover === 'connection' ? '#1E293B' : '#111827')
+      .border({ width: 1, color: this.activePopover === 'connection' ? '#3B82F6' : '#1E293B' })
+      .borderRadius(19)
+      .onClick(() => this.togglePopover('connection'))
 
-        // Right: Compact Action Controls
-        Row({ space: 6 }) {
-          if (this.keyboardFocused) {
-            Button('收起键盘')
-              .height(32)
-              .fontSize(12)
-              .backgroundColor('#D97706')
-              .fontColor('#FFFFFF')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.dismissKeyboard())
-          }
+      Blank()
 
-          // Voice / Mic Popover Trigger
-          Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
-            .height(32)
-            .fontSize(12)
-            .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : (this.activePopover === 'audio' ? '#1E293B' : '#111827'))
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: this.micLockedOn || this.pttPressed ? '#22C55E' : '#1E293B' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.togglePopover('audio'))
-
-          // Quick Mac Speaker Toggle
-          Button(this.downlinkAudioOn ? '🔊' : '🔇')
-            .height(32)
-            .fontSize(12)
-            .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#111827')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: this.downlinkAudioOn ? '#38BDF8' : '#1E293B' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.toggleDownlinkAudio();
-            })
-
-          // Privacy Curtain Toggle (blacks out local Mac display while keeping remote view visible)
-          Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
-            .height(32)
-            .fontSize(12)
-            .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#111827')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: this.privacyCurtainOn ? '#A78BFA' : '#1E293B' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.togglePrivacyCurtain();
-            })
-
-          // On-Demand Command & Voice/Text Input Dock Trigger
-          Button('⌨')
-            .height(32)
+      // Right: Action Controls
+      Row({ space: 8 }) {
+        if (this.keyboardFocused) {
+          Button('收起键盘')
+            .height(38)
             .fontSize(13)
-            .backgroundColor(this.showCommandDock ? '#2563EB' : '#111827')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: this.showCommandDock ? '#3B82F6' : '#1E293B' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.toggleCommandDock())
-
-          // Quality & Input Settings Popover Trigger
-          Button(`⚙ ${this.getStreamModeLabel()}`)
-            .height(32)
-            .fontSize(12)
-            .backgroundColor(this.activePopover === 'settings' ? '#1E293B' : '#111827')
-            .fontColor('#E2E8F0')
-            .border({ width: 1, color: this.activePopover === 'settings' ? '#3B82F6' : '#1E293B' })
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.togglePopover('settings'))
-
-          // Immersive Fullscreen Trigger
-          Button('⛶ 全屏')
-            .height(32)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#2563EB')
+            .backgroundColor('#D97706')
             .fontColor('#FFFFFF')
-            .borderRadius(8)
+            .borderRadius(10)
             .padding({ left: 12, right: 12 })
-            .onClick(() => this.enterImmersive())
+            .onClick(() => this.dismissKeyboard())
         }
+
+        // Voice / Mic Popover Trigger
+        Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
+          .height(38)
+          .fontSize(14)
+          .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : (this.activePopover === 'audio' ? '#1E293B' : '#111827'))
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: this.micLockedOn || this.pttPressed ? '#22C55E' : '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.togglePopover('audio'))
+
+        // Quick Mac Speaker Toggle
+        Button(this.downlinkAudioOn ? '🔊' : '🔇')
+          .height(38)
+          .fontSize(14)
+          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#111827')
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: this.downlinkAudioOn ? '#38BDF8' : '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => {
+            this.toggleDownlinkAudio();
+          })
+
+        // Privacy Curtain Toggle (blacks out local Mac display while keeping remote view visible)
+        Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
+          .height(38)
+          .fontSize(14)
+          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#111827')
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: this.privacyCurtainOn ? '#A78BFA' : '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => {
+            this.togglePrivacyCurtain();
+          })
+
+        // On-Demand Command & Voice/Text Input Dock Trigger
+        Button('⌨')
+          .height(38)
+          .fontSize(15)
+          .backgroundColor(this.showCommandDock ? '#2563EB' : '#111827')
+          .fontColor('#F8FAFC')
+          .border({ width: 1, color: this.showCommandDock ? '#3B82F6' : '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.toggleCommandDock())
+
+        // Quality & Input Settings Popover Trigger
+        Button(`⚙ ${this.getStreamModeLabel()}`)
+          .height(38)
+          .fontSize(13)
+          .backgroundColor(this.activePopover === 'settings' ? '#1E293B' : '#111827')
+          .fontColor('#E2E8F0')
+          .border({ width: 1, color: this.activePopover === 'settings' ? '#3B82F6' : '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.togglePopover('settings'))
+
+        // Immersive Fullscreen Trigger
+        Button('⛶ 全屏')
+          .height(38)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#2563EB')
+          .fontColor('#FFFFFF')
+          .borderRadius(10)
+          .padding({ left: 14, right: 14 })
+          .onClick(() => this.enterImmersive())
+      }
     }
     .width('100%')
-    .height(46)
+    .height(52)
     .padding({ left: 14, right: 14 })
     .backgroundColor('#0B1120')
     .border({ width: { bottom: 1 }, color: '#1E293B' })
@@ -1924,72 +1924,72 @@ struct Index {
         .onClick(() => this.togglePopover('connection'))
 
         Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(13)
           .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 9, right: 9 })
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
           .onClick(() => this.togglePopover('audio'))
 
         Button(this.downlinkAudioOn ? '🔊' : '🔇')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(13)
           .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 9, right: 9 })
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
           .onClick(() => {
             this.toggleDownlinkAudio();
             this.scheduleHudAutoHide(3000);
           })
 
         Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(13)
           .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 9, right: 9 })
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
           .onClick(() => {
             this.togglePrivacyCurtain();
             this.scheduleHudAutoHide(3000);
           })
 
         Button('⌨')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(14)
           .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 9, right: 9 })
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
           .onClick(() => this.toggleCommandDock())
 
         Button('⚙')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(13)
           .backgroundColor(this.activePopover === 'settings' ? '#2563EB' : '#1E293B')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 9, right: 9 })
+          .borderRadius(15)
+          .padding({ left: 11, right: 11 })
           .onClick(() => this.togglePopover('settings'))
 
         Button('退出全屏')
-          .height(26)
-          .fontSize(11)
+          .height(30)
+          .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .backgroundColor('#334155')
           .fontColor('#F8FAFC')
-          .borderRadius(13)
-          .padding({ left: 10, right: 10 })
+          .borderRadius(15)
+          .padding({ left: 12, right: 12 })
           .onClick(() => this.exitImmersive())
       }
-      .height(36)
-      .padding({ left: 8, right: 8 })
+      .height(42)
+      .padding({ left: 10, right: 10 })
       .margin({ top: 8 })
       .backgroundColor('#0F172AE6')
       .border({ width: 1, color: '#334155' })
-      .borderRadius(18)
+      .borderRadius(21)
       .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
       .onMouse((event: MouseEvent) => {
         if (event.action === MouseAction.Move) {
@@ -2552,7 +2552,7 @@ struct Index {
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: this.isImmersive ? 52 : 52, left: 14 })
+    .margin({ top: this.isImmersive ? 56 : 58, left: 14 })
   }
 
   @Builder
@@ -2626,7 +2626,7 @@ struct Index {
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: 52, right: 14 })
+    .margin({ top: 58, right: 14 })
   }
 
   @Builder
@@ -2803,7 +2803,7 @@ struct Index {
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: 52, right: 14 })
+    .margin({ top: 58, right: 14 })
   }
 
   // ==================== Root Build ====================
