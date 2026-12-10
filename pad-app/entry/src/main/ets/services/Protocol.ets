@@ -1,7 +1,7 @@
 // Semantic version (MAJOR.MINOR.PATCH).
 // Same MAJOR version guarantees protocol compatibility between Pad and Server.
 // Bump MAJOR only when making breaking protocol changes.
-export const APP_VERSION: string = '1.2.0';
+export const APP_VERSION: string = '1.3.0';
 export const PROTOCOL_MAJOR: number = 1;
 
 export function parseMajorVersion(version?: string, explicitMajor?: number): number {
@@ -33,6 +33,7 @@ export function isVersionAtLeast(version: string | undefined, minMajor: number, 
 export const TAG_UPLINK_AUDIO: number = 0x01;
 export const TAG_DOWNLINK_AUDIO: number = 0x02;
 export const TAG_SCREEN_FRAME: number = 0x03;
+export const TAG_SCREEN_ROI_FRAME: number = 0x04;
 
 export interface RemoteDisplayInfo {
   index: number;
@@ -119,6 +120,15 @@ export interface StreamConfigMessage {
 
 export interface SetCropMessage {
   type: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SetRoiMessage {
+  type: string;
+  active: boolean;
   x: number;
   y: number;
   w: number;

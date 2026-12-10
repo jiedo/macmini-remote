@@ -2,16 +2,17 @@ import Foundation
 import Network
 
 enum BinaryPacketTag: UInt8 {
-    case uplinkAudio = 0x01   // Pad Mic -> Mac BlackHole 2ch (16kHz mono PCM16LE)
-    case downlinkAudio = 0x02 // Mac System Audio -> Pad Speaker (16kHz mono PCM16LE)
-    case screenFrame = 0x03   // Mac Screen -> Pad Viewer (JPEG)
+    case uplinkAudio = 0x01    // Pad Mic -> Mac BlackHole 2ch (16kHz mono PCM16LE)
+    case downlinkAudio = 0x02  // Mac System Audio -> Pad Speaker (16kHz mono PCM16LE)
+    case screenFrame = 0x03    // Mac Screen -> Pad Viewer (Full-screen JPEG)
+    case screenRoiFrame = 0x04 // Mac Screen ROI -> Pad Viewer (16B Float32LE rect + HD JPEG)
 }
 
 final class RemoteServer {
     /// Semantic version (MAJOR.MINOR.PATCH).
     /// Same MAJOR version guarantees protocol compatibility between Pad and Server.
     /// Bump MAJOR only for breaking protocol changes.
-    static let appVersion = "1.2.0"
+    static let appVersion = "1.3.0"
     static let protocolMajor = 1
 
     private var listener: NWListener?
@@ -44,6 +45,9 @@ final class RemoteServer {
     init() {
         streamer.onVideoFrame = { [weak self] jpegData in
             self?.sendVideoFrame(jpegData)
+        }
+        streamer.onRoiVideoFrame = { [weak self] rect, jpegData in
+            self?.sendRoiVideoFrame(rect: rect, jpegData: jpegData)
         }
         streamer.onAudioPCM16LE = { [weak self] pcmData in
             self?.sendBinary(tag: .downlinkAudio, payload: pcmData)
@@ -236,6 +240,14 @@ final class RemoteServer {
             let h = json["h"] as? Double ?? 1
             streamer.setCrop(x: x, y: y, width: w, height: h)
 
+        case "set_roi":
+            let active = json["active"] as? Bool ?? false
+            let x = json["x"] as? Double ?? 0
+            let y = json["y"] as? Double ?? 0
+            let w = json["w"] as? Double ?? 1
+            let h = json["h"] as? Double ?? 1
+            streamer.setRoi(active: active, x: x, y: y, width: w, height: h)
+
         case "client_hello":
             let clientVer = json["clientVersion"] as? String ?? "1.0.0"
             let parsedMajor = (json["protocolMajor"] as? Int)
@@ -365,6 +377,38 @@ final class RemoteServer {
 
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let context = NWConnection.ContentContext(identifier: "video", metadata: [meta])
+        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.sendLock.lock()
+            self.videoInFlight = false
+            self.sendLock.unlock()
+        })
+    }
+
+    private func sendRoiVideoFrame(rect: CGRect, jpegData: Data) {
+        guard let conn = activeConnection, isClientConnected else { return }
+        sendLock.lock()
+        if videoInFlight {
+            sendLock.unlock()
+            return // Drop frame if previous frame is still transmitting
+        }
+        videoInFlight = true
+        sendLock.unlock()
+
+        var packet = Data(capacity: jpegData.count + 17)
+        packet.append(BinaryPacketTag.screenRoiFrame.rawValue)
+        var fx = Float(rect.origin.x).bitPattern.littleEndian
+        var fy = Float(rect.origin.y).bitPattern.littleEndian
+        var fw = Float(rect.size.width).bitPattern.littleEndian
+        var fh = Float(rect.size.height).bitPattern.littleEndian
+        withUnsafeBytes(of: &fx) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fy) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fw) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &fh) { packet.append(contentsOf: $0) }
+        packet.append(jpegData)
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "video_roi", metadata: [meta])
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             self.sendLock.lock()

@@ -15,9 +15,11 @@ import {
   SelectDisplayMessage,
   ServerHelloMessage,
   SetCropMessage,
+  SetRoiMessage,
   StreamConfigMessage,
   TAG_DOWNLINK_AUDIO,
   TAG_SCREEN_FRAME,
+  TAG_SCREEN_ROI_FRAME,
   TAG_UPLINK_AUDIO,
   TextMessage
 } from './Protocol';
@@ -32,6 +34,7 @@ export interface RemoteClientCallbacks {
   onVersionMismatch?: (message: string) => void;
   onDownlinkAudio: (pcm: ArrayBuffer) => void;
   onScreenFrame: (jpeg: ArrayBuffer) => void;
+  onScreenRoiFrame?: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => void;
 }
 
 export class RemoteClient {
@@ -158,11 +161,20 @@ export class RemoteClient {
     }
     const bytes = new Uint8Array(buf);
     const tag = bytes[0];
-    const payload = buf.slice(1);
     if (tag === TAG_DOWNLINK_AUDIO) {
-      this.callbacks.onDownlinkAudio(payload);
+      this.callbacks.onDownlinkAudio(buf.slice(1));
     } else if (tag === TAG_SCREEN_FRAME) {
-      this.callbacks.onScreenFrame(payload);
+      this.callbacks.onScreenFrame(buf.slice(1));
+    } else if (tag === TAG_SCREEN_ROI_FRAME) {
+      if (buf.byteLength <= 17) {
+        return;
+      }
+      const view = new DataView(buf, 1, 16);
+      const x = view.getFloat32(0, true);
+      const y = view.getFloat32(4, true);
+      const w = view.getFloat32(8, true);
+      const h = view.getFloat32(12, true);
+      this.callbacks.onScreenRoiFrame?.(x, y, w, h, buf.slice(17));
     }
   }
 
@@ -256,6 +268,18 @@ export class RemoteClient {
   public sendSetCrop(x: number, y: number, w: number, h: number): void {
     const msg: SetCropMessage = {
       type: 'set_crop',
+      x,
+      y,
+      w,
+      h
+    };
+    this.sendJson(msg);
+  }
+
+  public sendSetRoi(active: boolean, x: number, y: number, w: number, h: number): void {
+    const msg: SetRoiMessage = {
+      type: 'set_roi',
+      active,
       x,
       y,
       w,

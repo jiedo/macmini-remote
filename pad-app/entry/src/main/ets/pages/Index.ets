@@ -25,6 +25,21 @@ interface QuickHostItem {
   address: string;
 }
 
+interface RoiRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface PendingRoiFrame {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  jpeg: ArrayBuffer;
+}
+
 const QUICK_HOSTS: QuickHostItem[] = [
   { label: '办公室', address: '192.168.31.30:8765' },
   { label: '外出', address: '192.168.0.158:8765' }
@@ -63,6 +78,13 @@ struct Index {
 
   // Screen mirroring states
   @State screenPixelMap: image.PixelMap | undefined = undefined;
+  @State hdPixelMap: image.PixelMap | undefined = undefined;
+  @State hdX: number = 0;
+  @State hdY: number = 0;
+  @State hdW: number = 0;
+  @State hdH: number = 0;
+  @State autoHdEnabled: boolean = true;
+  @State serverSupportsRoi: boolean = false;
   @State screenViewWidth: number = 1;
   @State screenViewHeight: number = 1;
   @State remoteScreenWidth: number = 1920;
@@ -73,12 +95,6 @@ struct Index {
   @State screenOffsetX: number = 0;
   @State screenOffsetY: number = 0;
   @State screenPanMode: boolean = true;
-  @State isCropped: boolean = false;
-  @State cropX: number = 0;
-  @State cropY: number = 0;
-  @State cropW: number = 1;
-  @State cropH: number = 1;
-  @State serverSupportsCrop: boolean = false;
 
   // Touchpad & input states
   @State dragLocked: boolean = false;
@@ -94,6 +110,11 @@ struct Index {
   private lastTapTime: number = 0;
   private isTwoFinger: boolean = false;
   private decodingFrame: boolean = false;
+  private decodingHdFrame: boolean = false;
+  private pendingHdFrame: PendingRoiFrame | null = null;
+  private roiActive: boolean = false;
+  private lastRequestedRoi: RoiRect | null = null;
+  private roiDebounceTimer: number = -1;
   private pinchStartScale: number = 1.0;
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
@@ -119,12 +140,11 @@ struct Index {
         this.isConnected = false;
         this.statusText = reason;
         this.hostSummary = '';
-        this.cropX = 0;
-        this.cropY = 0;
-        this.cropW = 1;
-        this.cropH = 1;
-        this.isCropped = false;
-        this.serverSupportsCrop = false;
+        this.serverSupportsRoi = false;
+        this.roiActive = false;
+        this.lastRequestedRoi = null;
+        this.clearRoiDebounce();
+        this.releaseHdPixelMap();
         this.resetZoom();
         this.stopAllAudio();
       },
@@ -139,7 +159,7 @@ struct Index {
           this.client?.disconnect();
           return;
         }
-        this.serverSupportsCrop = isVersionAtLeast(serverVer, 1, 2);
+        this.serverSupportsRoi = isVersionAtLeast(serverVer, 1, 3);
         const host = info.host ?? 'Mac mini';
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         this.remoteScreenWidth = info.screenWidth ?? 1920;
@@ -172,14 +192,19 @@ struct Index {
       },
       onScreenFrame: (jpeg: ArrayBuffer) => {
         this.decodeScreenFrame(jpeg);
+      },
+      onScreenRoiFrame: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => {
+        this.decodeScreenRoiFrame(x, y, w, h, jpeg);
       }
     });
   }
 
   aboutToDisappear(): void {
+    this.clearRoiDebounce();
     this.stopAllAudio();
     this.client?.disconnect();
     this.releasePixelMap();
+    this.releaseHdPixelMap();
   }
 
   private getAbilityContext(): common.UIAbilityContext {
@@ -244,7 +269,13 @@ struct Index {
       return;
     }
     this.activeMode = mode;
+    if (mode !== 'screen') {
+      this.disableRoiOverlay();
+    }
     this.syncStreamConfig();
+    if (mode === 'screen' && this.screenScale > 1.15) {
+      this.scheduleRoiUpdate(120);
+    }
   }
 
   private async setMicActive(enable: boolean): Promise<void> {
@@ -321,11 +352,141 @@ struct Index {
     });
   }
 
+  private decodeScreenRoiFrame(x: number, y: number, w: number, h: number, jpeg: ArrayBuffer): void {
+    if (this.activeMode !== 'screen' || !this.roiActive || this.screenScale <= 1.05) {
+      return;
+    }
+    if (this.decodingHdFrame) {
+      this.pendingHdFrame = { x, y, w, h, jpeg };
+      return;
+    }
+    this.decodingHdFrame = true;
+    const source = image.createImageSource(jpeg);
+    source.createPixelMap().then((pm: image.PixelMap) => {
+      if (!this.roiActive || this.screenScale <= 1.05 || this.activeMode !== 'screen') {
+        pm.release();
+      } else {
+        const old = this.hdPixelMap;
+        this.hdPixelMap = pm;
+        this.hdX = x;
+        this.hdY = y;
+        this.hdW = w;
+        this.hdH = h;
+        if (old !== undefined) {
+          old.release();
+        }
+      }
+      source.release();
+      this.decodingHdFrame = false;
+      const next = this.pendingHdFrame;
+      this.pendingHdFrame = null;
+      if (next !== null) {
+        this.decodeScreenRoiFrame(next.x, next.y, next.w, next.h, next.jpeg);
+      }
+    }).catch(() => {
+      source.release();
+      this.decodingHdFrame = false;
+      const next = this.pendingHdFrame;
+      this.pendingHdFrame = null;
+      if (next !== null) {
+        this.decodeScreenRoiFrame(next.x, next.y, next.w, next.h, next.jpeg);
+      }
+    });
+  }
+
   private releasePixelMap(): void {
     if (this.screenPixelMap !== undefined) {
       this.screenPixelMap.release();
       this.screenPixelMap = undefined;
     }
+  }
+
+  private releaseHdPixelMap(): void {
+    this.pendingHdFrame = null;
+    if (this.hdPixelMap !== undefined) {
+      this.hdPixelMap.release();
+      this.hdPixelMap = undefined;
+    }
+    this.hdX = 0;
+    this.hdY = 0;
+    this.hdW = 0;
+    this.hdH = 0;
+  }
+
+  private clearRoiDebounce(): void {
+    if (this.roiDebounceTimer >= 0) {
+      clearTimeout(this.roiDebounceTimer);
+      this.roiDebounceTimer = -1;
+    }
+  }
+
+  private disableRoiOverlay(): void {
+    this.clearRoiDebounce();
+    if (this.roiActive) {
+      this.roiActive = false;
+      this.lastRequestedRoi = null;
+      this.client?.sendSetRoi(false, 0, 0, 1, 1);
+    }
+    this.releaseHdPixelMap();
+  }
+
+  private scheduleRoiUpdate(delayMs: number = 220): void {
+    this.clearRoiDebounce();
+    if (!this.isConnected || this.activeMode !== 'screen' || !this.serverSupportsRoi || !this.autoHdEnabled || this.screenScale <= 1.15) {
+      this.disableRoiOverlay();
+      return;
+    }
+    if (delayMs <= 0) {
+      this.sendVisibleRoiIfNeeded();
+      return;
+    }
+    this.roiDebounceTimer = setTimeout(() => {
+      this.roiDebounceTimer = -1;
+      this.sendVisibleRoiIfNeeded();
+    }, delayMs);
+  }
+
+  private sendVisibleRoiIfNeeded(): void {
+    if (!this.isConnected || this.activeMode !== 'screen' || !this.serverSupportsRoi || !this.autoHdEnabled || this.screenScale <= 1.15) {
+      this.disableRoiOverlay();
+      return;
+    }
+    const topLeft = this.mapScreenPoint(0, 0);
+    const bottomRight = this.mapScreenPoint(this.screenViewWidth, this.screenViewHeight);
+    const visX = topLeft[0];
+    const visY = topLeft[1];
+    const visW = Math.max(bottomRight[0] - visX, 0.05);
+    const visH = Math.max(bottomRight[1] - visY, 0.05);
+
+    // Add 10% overscan margin on each side so minor pans don't immediately expose blurry edges
+    const padX = visW * 0.10;
+    const padY = visH * 0.10;
+    const x = Math.min(Math.max(visX - padX, 0), 0.94);
+    const y = Math.min(Math.max(visY - padY, 0), 0.94);
+    const right = Math.min(Math.max(visX + visW + padX, x + 0.06), 1.0);
+    const bottom = Math.min(Math.max(visY + visH + padY, y + 0.06), 1.0);
+    const w = right - x;
+    const h = bottom - y;
+
+    if (w >= 0.95 && h >= 0.95) {
+      this.disableRoiOverlay();
+      return;
+    }
+
+    const prev = this.lastRequestedRoi;
+    if (this.roiActive && prev !== null) {
+      const dx = Math.abs(x - prev.x);
+      const dy = Math.abs(y - prev.y);
+      const dw = Math.abs(w - prev.w);
+      const dh = Math.abs(h - prev.h);
+      if (dx < w * 0.03 && dy < h * 0.03 && dw < w * 0.05 && dh < h * 0.05) {
+        return;
+      }
+    }
+
+    this.roiActive = true;
+    this.lastRequestedRoi = { x, y, w, h };
+    this.client?.sendSetRoi(true, x, y, w, h);
   }
 
   private sendTypedText(withEnter: boolean): void {
@@ -389,14 +550,30 @@ struct Index {
     }
   }
 
+  private getDrawWidth(): number {
+    const viewW = Math.max(this.screenViewWidth, 1);
+    const viewH = Math.max(this.screenViewHeight, 1);
+    const remoteAspect = Math.max(this.remoteScreenWidth, 1) / Math.max(this.remoteScreenHeight, 1);
+    const viewAspect = viewW / viewH;
+    return viewAspect > remoteAspect ? viewH * remoteAspect : viewW;
+  }
+
+  private getDrawHeight(): number {
+    const viewW = Math.max(this.screenViewWidth, 1);
+    const viewH = Math.max(this.screenViewHeight, 1);
+    const remoteAspect = Math.max(this.remoteScreenWidth, 1) / Math.max(this.remoteScreenHeight, 1);
+    const viewAspect = viewW / viewH;
+    return viewAspect > remoteAspect ? viewH : viewW / remoteAspect;
+  }
+
   private clampScreenOffset(ox: number, oy: number, scale: number): void {
     if (scale <= 1.01) {
       this.screenOffsetX = 0;
       this.screenOffsetY = 0;
       return;
     }
-    const maxX = (this.screenViewWidth * (scale - 1)) / 2;
-    const maxY = (this.screenViewHeight * (scale - 1)) / 2;
+    const maxX = Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
+    const maxY = Math.max(0, (this.getDrawHeight() * scale - this.screenViewHeight) / 2);
     this.screenOffsetX = Math.min(Math.max(ox, -maxX), maxX);
     this.screenOffsetY = Math.min(Math.max(oy, -maxY), maxY);
   }
@@ -405,24 +582,14 @@ struct Index {
     const next = Math.min(Math.max(Math.round((this.screenScale + delta) * 10) / 10, 1.0), 6.0);
     this.screenScale = next;
     this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, next);
+    this.scheduleRoiUpdate(120);
   }
 
   private resetZoom(): void {
     this.screenScale = 1.0;
     this.screenOffsetX = 0;
     this.screenOffsetY = 0;
-  }
-
-  private resetAllZoomAndCrop(): void {
-    this.resetZoom();
-    if (this.isCropped) {
-      this.cropX = 0;
-      this.cropY = 0;
-      this.cropW = 1;
-      this.cropH = 1;
-      this.isCropped = false;
-      this.client?.sendSetCrop(0, 0, 1, 1);
-    }
+    this.disableRoiOverlay();
   }
 
   private zoomAtPoint(px: number, py: number, targetScale: number): void {
@@ -432,27 +599,16 @@ struct Index {
     const nextOy = -(py - cy) * (targetScale - 1);
     this.screenScale = targetScale;
     this.clampScreenOffset(nextOx, nextOy, targetScale);
+    this.scheduleRoiUpdate(60);
   }
 
   private mapScreenPoint(px: number, py: number): number[] {
     const viewW = Math.max(this.screenViewWidth, 1);
     const viewH = Math.max(this.screenViewHeight, 1);
-    const effectiveW = Math.max(this.remoteScreenWidth * this.cropW, 1);
-    const effectiveH = Math.max(this.remoteScreenHeight * this.cropH, 1);
-    const remoteAspect = effectiveW / effectiveH;
-    const viewAspect = viewW / viewH;
-
-    let drawW = viewW;
-    let drawH = viewH;
-    let offsetX = 0;
-    let offsetY = 0;
-    if (viewAspect > remoteAspect) {
-      drawW = viewH * remoteAspect;
-      offsetX = (viewW - drawW) / 2;
-    } else {
-      drawH = viewW / remoteAspect;
-      offsetY = (viewH - drawH) / 2;
-    }
+    const drawW = this.getDrawWidth();
+    const drawH = this.getDrawHeight();
+    const offsetX = (viewW - drawW) / 2;
+    const offsetY = (viewH - drawH) / 2;
 
     // Invert scale (around container center) and translate
     const cx = viewW / 2;
@@ -460,31 +616,9 @@ struct Index {
     const ux = (px - cx - this.screenOffsetX) / Math.max(this.screenScale, 0.1) + cx;
     const uy = (py - cy - this.screenOffsetY) / Math.max(this.screenScale, 0.1) + cy;
 
-    const localNx = Math.min(Math.max((ux - offsetX) / Math.max(drawW, 1), 0), 1);
-    const localNy = Math.min(Math.max((uy - offsetY) / Math.max(drawH, 1), 0), 1);
-    const nx = Math.min(Math.max(this.cropX + localNx * this.cropW, 0), 1);
-    const ny = Math.min(Math.max(this.cropY + localNy * this.cropH, 0), 1);
+    const nx = Math.min(Math.max((ux - offsetX) / Math.max(drawW, 1), 0), 1);
+    const ny = Math.min(Math.max((uy - offsetY) / Math.max(drawH, 1), 0), 1);
     return [nx, ny];
-  }
-
-  private applyCropToVisibleRegion(): void {
-    const topLeft = this.mapScreenPoint(0, 0);
-    const bottomRight = this.mapScreenPoint(this.screenViewWidth, this.screenViewHeight);
-    let x = Math.min(Math.max(topLeft[0], 0), 0.92);
-    let y = Math.min(Math.max(topLeft[1], 0), 0.92);
-    let w = Math.min(Math.max(bottomRight[0] - x, 0.08), 1 - x);
-    let h = Math.min(Math.max(bottomRight[1] - y, 0.08), 1 - y);
-    if (w >= 0.98 && h >= 0.98) {
-      this.resetAllZoomAndCrop();
-      return;
-    }
-    this.cropX = x;
-    this.cropY = y;
-    this.cropW = w;
-    this.cropH = h;
-    this.isCropped = true;
-    this.resetZoom();
-    this.client?.sendSetCrop(x, y, w, h);
   }
 
   private handleScreenTouch(event: TouchEvent): void {
@@ -527,10 +661,13 @@ struct Index {
         }
         if (this.screenScale > 1.01) {
           this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
+          this.scheduleRoiUpdate(220);
         }
       } else if (event.type === TouchType.Up) {
         const elapsed = Date.now() - this.touchDownTime;
-        if (!this.touchMoved && elapsed < 260) {
+        if (this.touchMoved && this.screenScale > 1.15) {
+          this.scheduleRoiUpdate(80);
+        } else if (!this.touchMoved && elapsed < 260) {
           const now = Date.now();
           if (now - this.lastTapTime < 300) {
             if (this.screenScale > 1.05) {
@@ -880,12 +1017,29 @@ struct Index {
     Column({ space: 8 }) {
       Stack({ alignContent: Alignment.Center }) {
         if (this.screenPixelMap !== undefined) {
-          Image(this.screenPixelMap)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Contain)
-            .scale({ x: this.screenScale, y: this.screenScale })
-            .translate({ x: this.screenOffsetX, y: this.screenOffsetY })
+          Stack({ alignContent: Alignment.TopStart }) {
+            // Base layer: low-res full-screen image (always shown outside HD overlay)
+            Image(this.screenPixelMap)
+              .width('100%')
+              .height('100%')
+              .objectFit(ImageFit.Fill)
+
+            // Overlay layer: high-res local ROI patch (Google Maps style)
+            if (this.hdPixelMap !== undefined && this.hdW > 0 && this.hdH > 0) {
+              Image(this.hdPixelMap)
+                .width(this.getDrawWidth() * this.hdW)
+                .height(this.getDrawHeight() * this.hdH)
+                .position({
+                  x: this.getDrawWidth() * this.hdX,
+                  y: this.getDrawHeight() * this.hdY
+                })
+                .objectFit(ImageFit.Fill)
+            }
+          }
+          .width(this.getDrawWidth())
+          .height(this.getDrawHeight())
+          .scale({ x: this.screenScale, y: this.screenScale })
+          .translate({ x: this.screenOffsetX, y: this.screenOffsetY })
         } else {
           Column({ space: 6 }) {
             Text(this.isConnected ? '正在等待 Mac mini 屏幕画面...' : '连接 Mac mini 后可实时查看并操作屏幕')
@@ -906,6 +1060,10 @@ struct Index {
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         this.screenViewWidth = Number(newVal.width);
         this.screenViewHeight = Number(newVal.height);
+        this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
+        if (this.screenScale > 1.15) {
+          this.scheduleRoiUpdate(220);
+        }
       })
       .onTouch((event: TouchEvent) => this.handleScreenTouch(event))
       .onMouse((event: MouseEvent) => this.handleScreenMouse(event))
@@ -928,6 +1086,10 @@ struct Index {
             const nextOy = (event.pinchCenterY - cy) - ((this.pinchStartCenterY - cy) - this.pinchStartOffsetY) * ratio;
             this.screenScale = next;
             this.clampScreenOffset(nextOx, nextOy, next);
+            this.scheduleRoiUpdate(220);
+          })
+          .onActionEnd(() => {
+            this.scheduleRoiUpdate(80);
           })
       )
 
@@ -944,7 +1106,7 @@ struct Index {
                 this.activeDisplayIndex = disp.index;
                 this.remoteScreenWidth = disp.width;
                 this.remoteScreenHeight = disp.height;
-                this.resetAllZoomAndCrop();
+                this.resetZoom();
                 this.client?.sendSelectDisplay(disp.index);
               })
           }, (disp: RemoteDisplayInfo) => `${disp.index}_${disp.name}`)
@@ -969,13 +1131,13 @@ struct Index {
           .fontColor('#E2E8F0')
           .borderRadius(8)
           .onClick(() => this.adjustZoom(-0.5))
-        Button(this.isCropped ? '还原全屏' : `${Math.round(this.screenScale * 100)}%`)
+        Button(`${Math.round(this.screenScale * 100)}%`)
           .height(34)
           .fontSize(12)
-          .backgroundColor((this.screenScale > 1.01 || this.isCropped) ? '#0284C7' : '#1E293B')
+          .backgroundColor(this.screenScale > 1.01 ? '#0284C7' : '#1E293B')
           .fontColor('#F8FAFC')
           .borderRadius(8)
-          .onClick(() => this.resetAllZoomAndCrop())
+          .onClick(() => this.resetZoom())
         Button('+')
           .height(34)
           .fontSize(15)
@@ -984,14 +1146,17 @@ struct Index {
           .borderRadius(8)
           .onClick(() => this.adjustZoom(0.5))
 
-        if (this.screenScale > 1.05 && this.serverSupportsCrop) {
-          Button('高清此区')
+        if (this.serverSupportsRoi) {
+          Button(this.autoHdEnabled ? (this.hdPixelMap !== undefined ? '局部高清 ●' : '自动高清') : '自动高清: 关')
             .height(34)
             .fontSize(12)
-            .backgroundColor('#16A34A')
+            .backgroundColor(this.autoHdEnabled ? (this.hdPixelMap !== undefined ? '#16A34A' : '#0284C7') : '#1E293B')
             .fontColor('#FFFFFF')
             .borderRadius(8)
-            .onClick(() => this.applyCropToVisibleRegion())
+            .onClick(() => {
+              this.autoHdEnabled = !this.autoHdEnabled;
+              this.scheduleRoiUpdate(0);
+            })
         }
 
         Button('右键')

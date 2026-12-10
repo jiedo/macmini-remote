@@ -15,19 +15,28 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     var onVideoFrame: ((Data) -> Void)?
+    var onRoiVideoFrame: ((CGRect, Data) -> Void)?
     var onAudioPCM16LE: ((Data) -> Void)?
     var onError: ((String) -> Void)?
 
+    private let stateLock = NSLock()
     private var jpegQuality: CGFloat = 0.55
+    private var appliedJpegQuality: CGFloat = 0.55
     private var sendVideo = false
     private var sendAudio = false
     private var isRunning = false
+    private var isReconfiguring = false
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 1.0 / 15.0
     private var currentDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
     private var normalizedCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var roiActive = false
+    private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var appliedRoiActive = false
+    private var appliedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var reconfigureTask: Task<Void, Never>?
 
     static func hasScreenRecordingPermission() -> Bool {
         CGPreflightScreenCaptureAccess()
@@ -41,15 +50,10 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard id != currentDisplayID else { return }
         currentDisplayID = id
         normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        roiActive = false
+        normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         if sendVideo || sendAudio {
-            Task {
-                await startOrReconfigure(
-                    captureAudio: sendAudio,
-                    fps: lastFPS,
-                    targetWidth: lastWidth,
-                    forceFilterUpdate: true
-                )
-            }
+            scheduleReconfigure(forceFilterUpdate: true)
         }
     }
 
@@ -58,21 +62,47 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let cy = min(max(y, 0.0), 0.95)
         let cw = min(max(width, 0.05), 1.0 - cx)
         let ch = min(max(height, 0.05), 1.0 - cy)
+        roiActive = false
         normalizedCropRect = CGRect(x: cx, y: cy, width: cw, height: ch)
         if sendVideo || sendAudio {
-            Task {
-                await startOrReconfigure(
-                    captureAudio: sendAudio,
-                    fps: lastFPS,
-                    targetWidth: lastWidth,
-                    forceFilterUpdate: false
-                )
+            scheduleReconfigure(forceFilterUpdate: false)
+        }
+    }
+
+    func setRoi(active: Bool, x: Double, y: Double, width: Double, height: Double) {
+        if !active {
+            let wasActive = roiActive
+            roiActive = false
+            normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            if wasActive && (sendVideo || sendAudio) {
+                scheduleReconfigure(forceFilterUpdate: false)
             }
+            return
+        }
+        let rx = min(max(x, 0.0), 0.95)
+        let ry = min(max(y, 0.0), 0.95)
+        let rw = min(max(width, 0.05), 1.0 - rx)
+        let rh = min(max(height, 0.05), 1.0 - ry)
+        if rw >= 0.96 && rh >= 0.96 {
+            setRoi(active: false, x: 0, y: 0, width: 1, height: 1)
+            return
+        }
+        normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        roiActive = true
+        normalizedRoiRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+        if sendVideo || sendAudio {
+            scheduleReconfigure(forceFilterUpdate: false)
         }
     }
 
     func resetCrop() {
         normalizedCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        roiActive = false
+        normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        stateLock.lock()
+        appliedRoiActive = false
+        appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        stateLock.unlock()
     }
 
     func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int) {
@@ -86,46 +116,118 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         minInterval = 1.0 / Double(clampedFPS)
 
         if !screen && !downlinkAudio {
+            reconfigureTask?.cancel()
+            reconfigureTask = nil
             Task { await stop() }
             return
         }
 
-        Task {
-            await startOrReconfigure(
-                captureAudio: downlinkAudio,
-                fps: clampedFPS,
-                targetWidth: clampedWidth,
-                forceFilterUpdate: false
+        scheduleReconfigure(forceFilterUpdate: false)
+    }
+
+    private func scheduleReconfigure(forceFilterUpdate: Bool) {
+        reconfigureTask?.cancel()
+        let captureAudio = sendAudio
+        let fps = lastFPS
+        let targetWidth = lastWidth
+        let wantRoi = roiActive
+        let roiRect = normalizedRoiRect
+        let cropRect = normalizedCropRect
+        let baseQuality = jpegQuality
+        reconfigureTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.startOrReconfigure(
+                captureAudio: captureAudio,
+                fps: fps,
+                targetWidth: targetWidth,
+                wantRoi: wantRoi,
+                roiRect: roiRect,
+                cropRect: cropRect,
+                baseQuality: baseQuality,
+                forceFilterUpdate: forceFilterUpdate
             )
         }
     }
 
-    private func startOrReconfigure(captureAudio: Bool, fps: Int, targetWidth: Int, forceFilterUpdate: Bool) async {
+    private func startOrReconfigure(
+        captureAudio: Bool,
+        fps: Int,
+        targetWidth: Int,
+        wantRoi: Bool,
+        roiRect: CGRect,
+        cropRect: CGRect,
+        baseQuality: CGFloat,
+        forceFilterUpdate: Bool
+    ) async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if Task.isCancelled { return }
             guard let display = content.displays.first(where: { $0.displayID == currentDisplayID }) ?? content.displays.first else {
                 onError?("未找到可用显示器")
                 return
             }
 
+            let displayW = Double(max(display.width, 1))
+            let displayH = Double(max(display.height, 1))
+            let displayMode = CGDisplayCopyDisplayMode(display.displayID)
+            let nativePixelW = Double(displayMode?.pixelWidth ?? display.width)
+            let nativePixelH = Double(displayMode?.pixelHeight ?? display.height)
+            let backingScaleX = max(1.0, nativePixelW / displayW)
+            let backingScaleY = max(1.0, nativePixelH / displayH)
+
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let config = SCStreamConfiguration()
-            let crop = normalizedCropRect
-            let isCropped = crop.width < 0.995 || crop.height < 0.995
-            let aspect: Double
-            if isCropped {
-                let srcX = Double(display.width) * crop.origin.x
-                let srcY = Double(display.height) * crop.origin.y
-                let srcW = max(64.0, Double(display.width) * crop.width)
-                let srcH = max(64.0, Double(display.height) * crop.height)
+            let scaledW: Int
+            let scaledH: Int
+            let nextAppliedRoiActive: Bool
+            let nextAppliedRoiRect: CGRect
+            let nextQuality: CGFloat
+
+            if wantRoi {
+                let rawX = floor(displayW * roiRect.origin.x)
+                let rawY = floor(displayH * roiRect.origin.y)
+                let srcX = min(max(rawX, 0.0), max(0.0, displayW - 64.0))
+                let srcY = min(max(rawY, 0.0), max(0.0, displayH - 64.0))
+                let srcW = min(max(ceil(displayW * roiRect.width), 64.0), displayW - srcX)
+                let srcH = min(max(ceil(displayH * roiRect.height), 64.0), displayH - srcY)
                 config.sourceRect = CGRect(x: srcX, y: srcY, width: srcW, height: srcH)
-                aspect = srcH / max(srcW, 1.0)
+
+                let roiNativeW = srcW * backingScaleX
+                let roiNativeH = srcH * backingScaleY
+                let roiMaxW = Double(min(1600, max(targetWidth, 1280)))
+                let roiMaxH = Double(min(1200, max(Int(Double(targetWidth) * 0.85), 960)))
+                let scaleFactor = min(roiMaxW / max(roiNativeW, 1.0), roiMaxH / max(roiNativeH, 1.0), 1.0)
+                scaledW = max(64, (Int(round(roiNativeW * scaleFactor)) / 2) * 2)
+                scaledH = max(64, (Int(round(roiNativeH * scaleFactor)) / 2) * 2)
+
+                nextAppliedRoiActive = true
+                nextAppliedRoiRect = CGRect(
+                    x: srcX / displayW,
+                    y: srcY / displayH,
+                    width: srcW / displayW,
+                    height: srcH / displayH
+                )
+                nextQuality = min(0.80, max(baseQuality + 0.15, 0.65))
             } else {
-                config.sourceRect = .zero
-                aspect = Double(display.height) / Double(max(display.width, 1))
+                let isCropped = cropRect.width < 0.995 || cropRect.height < 0.995
+                let aspect: Double
+                if isCropped {
+                    let srcX = displayW * cropRect.origin.x
+                    let srcY = displayH * cropRect.origin.y
+                    let srcW = max(64.0, displayW * cropRect.width)
+                    let srcH = max(64.0, displayH * cropRect.height)
+                    config.sourceRect = CGRect(x: srcX, y: srcY, width: srcW, height: srcH)
+                    aspect = srcH / max(srcW, 1.0)
+                } else {
+                    config.sourceRect = .zero
+                    aspect = displayH / displayW
+                }
+                scaledW = (targetWidth / 2) * 2
+                scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
+                nextAppliedRoiActive = false
+                nextAppliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                nextQuality = baseQuality
             }
-            let scaledW = (targetWidth / 2) * 2
-            let scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
 
             config.width = scaledW
             config.height = scaledH
@@ -138,12 +240,39 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             config.sampleRate = 48_000
             config.channelCount = 2
 
+            if Task.isCancelled { return }
+
             if let existing = stream, isRunning {
-                if forceFilterUpdate {
-                    try await existing.updateContentFilter(filter)
+                stateLock.withLock {
+                    isReconfiguring = true
                 }
-                try await existing.updateConfiguration(config)
+                do {
+                    if forceFilterUpdate {
+                        try await existing.updateContentFilter(filter)
+                    }
+                    try await existing.updateConfiguration(config)
+                    stateLock.withLock {
+                        appliedRoiActive = nextAppliedRoiActive
+                        appliedRoiRect = nextAppliedRoiRect
+                        appliedJpegQuality = nextQuality
+                        lastFrameTime = 0
+                        isReconfiguring = false
+                    }
+                } catch {
+                    stateLock.withLock {
+                        isReconfiguring = false
+                    }
+                    throw error
+                }
                 return
+            }
+
+            stateLock.withLock {
+                appliedRoiActive = nextAppliedRoiActive
+                appliedRoiRect = nextAppliedRoiRect
+                appliedJpegQuality = nextQuality
+                lastFrameTime = 0
+                isReconfiguring = false
             }
 
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -153,14 +282,21 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             stream = newStream
             isRunning = true
         } catch {
-            onError?("屏幕/音频采集启动失败: \(error.localizedDescription)")
+            if !Task.isCancelled {
+                onError?("屏幕/音频采集启动失败: \(error.localizedDescription)")
+            }
         }
     }
 
     func stop() async {
+        reconfigureTask?.cancel()
+        reconfigureTask = nil
         guard let existing = stream else { return }
         stream = nil
         isRunning = false
+        stateLock.withLock {
+            isReconfiguring = false
+        }
         do {
             try await existing.stopCapture()
         } catch {
@@ -175,10 +311,22 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         switch type {
         case .screen:
             guard sendVideo else { return }
+            stateLock.lock()
+            if isReconfiguring {
+                stateLock.unlock()
+                return
+            }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastFrameTime < minInterval * 0.85 { return }
+            if now - lastFrameTime < minInterval * 0.85 {
+                stateLock.unlock()
+                return
+            }
             lastFrameTime = now
-            handleVideoSample(sampleBuffer)
+            let isRoi = appliedRoiActive
+            let roiRect = appliedRoiRect
+            let quality = appliedJpegQuality
+            stateLock.unlock()
+            handleVideoSample(sampleBuffer, isRoi: isRoi, roiRect: roiRect, quality: quality)
         case .audio:
             guard sendAudio else { return }
             handleAudioSample(sampleBuffer)
@@ -187,14 +335,18 @@ final class ScreenAudioStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
+    private func handleVideoSample(_ sampleBuffer: CMSampleBuffer, isRoi: Bool, roiRect: CGRect, quality: CGFloat) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let ciImage = CIImage(cvImageBuffer: imageBuffer)
         let options: [CIImageRepresentationOption: Any] = [
-            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): jpegQuality
+            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality
         ]
         if let jpegData = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: options) {
-            onVideoFrame?(jpegData)
+            if isRoi {
+                onRoiVideoFrame?(roiRect, jpegData)
+            } else {
+                onVideoFrame?(jpegData)
+            }
         }
     }
 
