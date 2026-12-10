@@ -4,6 +4,7 @@ import { image } from '@kit.ImageKit';
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
 import { isModifierKeyCode, mapKeyCodeToMac } from '../services/KeyMapper';
 import {
@@ -128,6 +129,9 @@ struct Index {
   @State serverSupportsRoi: boolean = false;
   @State serverSupportsAdpcm: boolean = false;
   @State serverSupportsKeyEvents: boolean = false;
+  @State serverSupportsH264: boolean = false;
+  @State preferH264: boolean = true;
+  @State h264HasFrame: boolean = false;
   @State screenViewWidth: number = 1;
   @State screenViewHeight: number = 1;
   @State remoteScreenWidth: number = 1920;
@@ -162,6 +166,8 @@ struct Index {
 
   private client: RemoteClient | null = null;
   private audioBridge: AudioBridge = new AudioBridge();
+  private h264XComponentController: XComponentController = new XComponentController();
+  private h264SurfaceReady: boolean = false;
   private lastTouchX: number = 0;
   private lastTouchY: number = 0;
   private touchMoved: boolean = false;
@@ -214,6 +220,8 @@ struct Index {
         this.serverSupportsRoi = false;
         this.serverSupportsAdpcm = false;
         this.serverSupportsKeyEvents = false;
+        this.serverSupportsH264 = false;
+        this.h264HasFrame = false;
         this.audioBridge.setUplinkAdpcmEnabled(false);
         this.roiActive = false;
         this.lastRequestedRoi = null;
@@ -242,6 +250,8 @@ struct Index {
         this.serverSupportsRoi = isVersionAtLeast(serverVer, 1, 3);
         this.serverSupportsAdpcm = isVersionAtLeast(serverVer, 1, 4);
         this.serverSupportsKeyEvents = isVersionAtLeast(serverVer, 1, 5);
+        this.serverSupportsH264 = isVersionAtLeast(serverVer, 1, 6)
+          || (info.videoCodecs !== undefined && info.videoCodecs.includes('h264'));
         this.audioBridge.setUplinkAdpcmEnabled(this.serverSupportsAdpcm);
         this.hostName = info.host ?? 'Mac mini';
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
@@ -265,6 +275,9 @@ struct Index {
         }
         const screenCountText = this.displays.length > 1 ? ` · ${this.displays.length}块屏幕` : '';
         this.hostSummary = `v${APP_VERSION}↔v${serverVer} · ${this.hostName}${screenCountText} · ${bh}${warn}`;
+        if (this.activeMode === 'screen') {
+          this.syncStreamConfig();
+        }
       },
       onVersionMismatch: (message: string) => {
         this.statusText = message;
@@ -287,6 +300,21 @@ struct Index {
         this.autoFrameCount += 1;
         this.decodeScreenRoiFrame(x, y, w, h, jpeg);
       },
+      onScreenH264Frame: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => {
+        this.autoFrameCount += 1;
+        if (!this.h264SurfaceReady) {
+          return;
+        }
+        const decoded = h264Decoder.decodeFrame(annexB, isKeyFrame, width, height);
+        if (decoded) {
+          if (!this.h264HasFrame) {
+            this.h264HasFrame = true;
+          }
+        } else if (!isKeyFrame) {
+          // Waiting for an IDR keyframe to initialize/recover the hardware decoder
+          this.client?.sendRequestKeyFrame();
+        }
+      },
       onTrafficStats: (stats: TrafficStats) => {
         this.rxBandwidthBps = stats.rxBytesPerSec;
         this.txBandwidthBps = stats.txBytesPerSec;
@@ -306,6 +334,9 @@ struct Index {
     this.stopAutoAbrLoop();
     this.stopAllAudio();
     this.client?.disconnect();
+    h264Decoder.release();
+    this.h264SurfaceReady = false;
+    this.h264HasFrame = false;
     this.releasePixelMap();
     this.releaseHdPixelMap();
   }
@@ -480,20 +511,30 @@ struct Index {
     this.client?.connect(this.serverAddress);
   }
 
+  private isUsingH264(): boolean {
+    return this.preferH264 && this.serverSupportsH264;
+  }
+
+  private getActiveVideoCodec(): string {
+    return this.isUsingH264() ? 'h264' : 'jpeg';
+  }
+
   private syncStreamConfig(): void {
     if (!this.isConnected) {
       return;
     }
     const wantScreen = this.activeMode === 'screen';
+    const codec = this.getActiveVideoCodec();
     this.client?.sendStreamConfig(
       wantScreen,
       this.downlinkAudioOn,
       this.streamFps,
       this.streamQuality,
       this.streamWidth,
-      this.showRemoteCursor
+      this.showRemoteCursor,
+      codec
     );
-    if (wantScreen && this.streamMode === 'auto') {
+    if (wantScreen && this.streamMode === 'auto' && codec === 'jpeg') {
       this.startAutoAbrLoop();
     } else {
       this.stopAutoAbrLoop();
@@ -588,7 +629,8 @@ struct Index {
           this.streamFps,
           this.streamQuality,
           this.streamWidth,
-          this.showRemoteCursor
+          this.showRemoteCursor,
+          this.getActiveVideoCodec()
         );
       }
     } else if (actualFps >= targetFps * 0.85) {
@@ -607,7 +649,8 @@ struct Index {
           this.streamFps,
           this.streamQuality,
           this.streamWidth,
-          this.showRemoteCursor
+          this.showRemoteCursor,
+          this.getActiveVideoCodec()
         );
       }
     } else {
@@ -1639,7 +1682,63 @@ struct Index {
   @Builder
   ScreenCanvas() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.screenPixelMap !== undefined) {
+      if (this.isConnected && this.isUsingH264()) {
+        Stack({ alignContent: Alignment.TopStart }) {
+          XComponent({
+            id: 'h264ScreenSurface',
+            type: XComponentType.SURFACE,
+            controller: this.h264XComponentController
+          })
+            .width('100%')
+            .height('100%')
+            .hitTestBehavior(HitTestMode.None)
+            .onLoad(() => {
+              const sid = this.h264XComponentController.getXComponentSurfaceId();
+              if (h264Decoder.attachSurface(sid)) {
+                this.h264SurfaceReady = true;
+                this.client?.sendRequestKeyFrame();
+              }
+            })
+            .onDestroy(() => {
+              this.h264SurfaceReady = false;
+              this.h264HasFrame = false;
+              h264Decoder.detachSurface();
+            })
+
+          if (this.hdPixelMap !== undefined && this.hdW > 0 && this.hdH > 0) {
+            Image(this.hdPixelMap)
+              .width(this.getDrawWidth() * this.hdW)
+              .height(this.getDrawHeight() * this.hdH)
+              .position({
+                x: this.getDrawWidth() * this.hdX,
+                y: this.getDrawHeight() * this.hdY
+              })
+              .objectFit(ImageFit.Fill)
+              .syncLoad(true)
+              .draggable(false)
+              .hitTestBehavior(HitTestMode.None)
+              .interpolation(ImageInterpolation.Medium)
+          }
+        }
+        .width(this.getDrawWidth())
+        .height(this.getDrawHeight())
+        .hitTestBehavior(HitTestMode.None)
+        .scale({ x: this.screenScale, y: this.screenScale })
+        .translate({ x: this.screenOffsetX, y: this.screenOffsetY })
+
+        if (!this.h264HasFrame) {
+          Column({ space: 8 }) {
+            Text('正在等待 Mac mini H.264 硬件画面...')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#94A3B8')
+            Text('低延迟硬件解码 · 静止零流量')
+              .fontSize(12)
+              .fontColor('#475569')
+          }
+          .hitTestBehavior(HitTestMode.None)
+        }
+      } else if (this.screenPixelMap !== undefined) {
         Stack({ alignContent: Alignment.TopStart }) {
           Image(this.screenPixelMap)
             .width('100%')
@@ -2420,6 +2519,20 @@ struct Index {
           .width('100%')
 
         Row({ space: 8 }) {
+          Button(this.isUsingH264() ? '视频编码: H.264 硬编' : (this.serverSupportsH264 ? '视频编码: JPEG 兼容' : '视频编码: JPEG'))
+            .layoutWeight(1)
+            .height(32)
+            .fontSize(11)
+            .backgroundColor(this.isUsingH264() ? '#15803D' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(8)
+            .enabled(this.serverSupportsH264)
+            .onClick(() => {
+              this.preferH264 = !this.preferH264;
+              this.h264HasFrame = false;
+              this.syncStreamConfig();
+            })
+
           Button(this.showRemoteCursor ? '远程光标: 显示' : '远程光标: 隐藏')
             .layoutWeight(1)
             .height(32)
@@ -2431,7 +2544,10 @@ struct Index {
               this.showRemoteCursor = !this.showRemoteCursor;
               this.syncStreamConfig();
             })
+        }
+        .width('100%')
 
+        Row({ space: 8 }) {
           Button(this.invertScroll ? '滚轮: 反转' : '滚轮: 默认')
             .layoutWeight(1)
             .height(32)
@@ -2442,10 +2558,6 @@ struct Index {
             .onClick(() => {
               this.invertScroll = !this.invertScroll;
             })
-        }
-        .width('100%')
-
-        Row({ space: 8 }) {
           Button(this.swapCtrlCmd ? '键位: Ctrl→⌘' : '键位: 标准 Meta→⌘')
             .layoutWeight(1)
             .height(32)
@@ -2456,8 +2568,11 @@ struct Index {
             .onClick(() => {
               this.swapCtrlCmd = !this.swapCtrlCmd;
             })
+        }
+        .width('100%')
 
-          if (this.serverSupportsRoi) {
+        if (this.serverSupportsRoi) {
+          Row({ space: 8 }) {
             Button(this.autoHdEnabled ? '局部高清 ROI: 开' : '局部高清 ROI: 关')
               .layoutWeight(1)
               .height(32)
@@ -2470,8 +2585,8 @@ struct Index {
                 this.scheduleRoiUpdate(0);
               })
           }
+          .width('100%')
         }
-        .width('100%')
 
         Text('提示：全屏下按 Ctrl + Alt + Esc 可快速切换/退出全屏')
           .fontSize(10)

@@ -26,7 +26,8 @@ let package = Package(
                 .linkedFramework("CoreImage"),
                 .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
-                .linkedFramework("SwiftUI")
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("VideoToolbox")
             ]
         )
     ]

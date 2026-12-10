@@ -11,6 +11,7 @@ pad-app/.hvigor/
 pad-app/.idea/
 pad-app/build/
 pad-app/entry/build/
+pad-app/entry/.cxx/
 pad-app/oh_modules/
 pad-app/entry/oh_modules/
 pad-app/local.properties

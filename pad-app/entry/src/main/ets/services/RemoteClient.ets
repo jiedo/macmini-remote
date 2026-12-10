@@ -13,6 +13,7 @@ import {
   packBinaryMessage,
   PROTOCOL_MAJOR,
   ReleaseAllMessage,
+  RequestKeyFrameMessage,
   ScrollMessage,
   SelectDisplayMessage,
   ServerHelloMessage,
@@ -22,6 +23,7 @@ import {
   TAG_DOWNLINK_AUDIO,
   TAG_DOWNLINK_AUDIO_ADPCM,
   TAG_SCREEN_FRAME,
+  TAG_SCREEN_H264_FRAME,
   TAG_SCREEN_ROI_FRAME,
   TAG_UPLINK_AUDIO,
   TAG_UPLINK_AUDIO_ADPCM,
@@ -49,6 +51,7 @@ export interface RemoteClientCallbacks {
   onDownlinkAudioAdpcm?: (adpcm: ArrayBuffer) => void;
   onScreenFrame: (jpeg: ArrayBuffer) => void;
   onScreenRoiFrame?: (x: number, y: number, w: number, h: number, jpeg: ArrayBuffer) => void;
+  onScreenH264Frame?: (annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
   onTrafficStats?: (stats: TrafficStats) => void;
 }
 
@@ -294,6 +297,16 @@ export class RemoteClient {
       const w = view.getFloat32(8, true);
       const h = view.getFloat32(12, true);
       this.callbacks.onScreenRoiFrame?.(x, y, w, h, buf.slice(17));
+    } else if (tag === TAG_SCREEN_H264_FRAME) {
+      if (buf.byteLength <= 6) {
+        return;
+      }
+      const flags = bytes[1];
+      const isKeyFrame = (flags & 0x01) !== 0;
+      const view = new DataView(buf, 2, 4);
+      const width = view.getUint16(0, true);
+      const height = view.getUint16(2, true);
+      this.callbacks.onScreenH264Frame?.(buf.slice(6), isKeyFrame, width, height);
     }
   }
 
@@ -385,7 +398,8 @@ export class RemoteClient {
     fps: number = 15,
     quality: number = 0.55,
     width: number = 1280,
-    showsCursor: boolean = true
+    showsCursor: boolean = true,
+    codec: string = 'jpeg'
   ): void {
     const msg: StreamConfigMessage = {
       type: 'stream_config',
@@ -394,8 +408,14 @@ export class RemoteClient {
       fps,
       quality,
       width,
-      showsCursor
+      showsCursor,
+      codec
     };
+    this.sendJson(msg);
+  }
+
+  public sendRequestKeyFrame(): void {
+    const msg: RequestKeyFrameMessage = { type: 'request_keyframe' };
     this.sendJson(msg);
   }
 

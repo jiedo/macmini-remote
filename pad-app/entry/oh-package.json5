@@ -2,5 +2,7 @@
   "name": "entry",
   "version": "1.0.0",
   "description": "Hello MatePad entry module",
-  "dependencies": {}
+  "dependencies": {
+    "libh264decoder.so": "file:./src/main/cpp/types/libh264decoder"
+  }
 }

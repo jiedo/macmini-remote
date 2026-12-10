@@ -8,13 +8,14 @@ enum BinaryPacketTag: UInt8 {
     case screenRoiFrame = 0x04      // Mac Screen ROI -> Pad Viewer (16B Float32LE rect + HD JPEG)
     case uplinkAudioAdpcm = 0x05    // Pad Mic -> Mac BlackHole 2ch (16kHz mono IMA-ADPCM)
     case downlinkAudioAdpcm = 0x06  // Mac System Audio -> Pad Speaker (16kHz mono IMA-ADPCM)
+    case screenH264Frame = 0x07     // Mac Screen -> Pad Viewer (flags:1B + width:2B + height:2B + Annex-B H.264)
 }
 
 final class RemoteServer {
     /// Semantic version (MAJOR.MINOR.PATCH).
     /// Same MAJOR version guarantees protocol compatibility between Pad and Server.
     /// Bump MAJOR only for breaking protocol changes.
-    static let appVersion = "1.5.0"
+    static let appVersion = "1.6.0"
     static let protocolMajor = 1
 
     private var listener: NWListener?
@@ -26,6 +27,7 @@ final class RemoteServer {
     let streamer = ScreenAudioStreamer()
 
     private var videoInFlight = false
+    private var waitingForH264KeyFrame = true
     private let sendLock = NSLock()
 
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
@@ -45,6 +47,7 @@ final class RemoteServer {
     private var clientWantsScreen = false
     private var clientWantsDownlinkAudio = false
     private var clientShowsCursor = true
+    private var clientVideoCodec: ScreenAudioStreamer.VideoCodec = .jpeg
 
     init() {
         streamer.onVideoFrame = { [weak self] jpegData in
@@ -52,6 +55,9 @@ final class RemoteServer {
         }
         streamer.onRoiVideoFrame = { [weak self] rect, jpegData in
             self?.sendRoiVideoFrame(rect: rect, jpegData: jpegData)
+        }
+        streamer.onH264Frame = { [weak self] h264Data, isKeyFrame, width, height in
+            self?.sendH264Frame(h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
         streamer.onAudioPCM16LE = { [weak self] pcmData in
             self?.sendBinary(tag: .downlinkAudio, payload: pcmData)
@@ -142,6 +148,11 @@ final class RemoteServer {
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
                     self.clientShowsCursor = true
+                    self.clientVideoCodec = .jpeg
+                    self.sendLock.withLock {
+                        self.videoInFlight = false
+                        self.waitingForH264KeyFrame = true
+                    }
                     self.inputController.releaseAllInputs()
                     self.streamer.setUseAdpcmAudio(false)
                     self.streamer.resetCrop()
@@ -256,6 +267,18 @@ final class RemoteServer {
             if let showsCursor = json["showsCursor"] as? Bool {
                 clientShowsCursor = showsCursor
             }
+            if let codecStr = json["codec"] as? String,
+               let parsedCodec = ScreenAudioStreamer.VideoCodec(rawValue: codecStr) {
+                clientVideoCodec = parsedCodec
+            } else {
+                clientVideoCodec = .jpeg
+            }
+            if clientVideoCodec == .h264 && screen {
+                sendLock.withLock {
+                    waitingForH264KeyFrame = true
+                }
+                streamer.requestKeyFrame()
+            }
             clientWantsScreen = screen
             clientWantsDownlinkAudio = downlinkAudio
             onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
@@ -265,8 +288,15 @@ final class RemoteServer {
                 fps: streamFPS,
                 quality: streamQuality,
                 width: streamWidth,
-                showsCursor: clientShowsCursor
+                showsCursor: clientShowsCursor,
+                codec: clientVideoCodec
             )
+
+        case "request_keyframe":
+            sendLock.withLock {
+                waitingForH264KeyFrame = true
+            }
+            streamer.requestKeyFrame()
 
         case "select_display":
             let index = json["index"] as? Int ?? 0
@@ -347,7 +377,8 @@ final class RemoteServer {
                     fps: self.streamFPS,
                     quality: self.streamQuality,
                     width: self.streamWidth,
-                    showsCursor: self.clientShowsCursor
+                    showsCursor: self.clientShowsCursor,
+                    codec: self.clientVideoCodec
                 )
             }
         }
@@ -389,6 +420,7 @@ final class RemoteServer {
             "serverVersion": Self.appVersion,
             "protocolMajor": Self.protocolMajor,
             "audioCodec": "ima_adpcm",
+            "videoCodecs": ["h264", "jpeg"],
             "screenWidth": activeDisplay?.width ?? 1920,
             "screenHeight": activeDisplay?.height ?? 1080,
             "activeDisplayIndex": safeIdx,
@@ -456,6 +488,45 @@ final class RemoteServer {
 
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let context = NWConnection.ContentContext(identifier: "video_roi", metadata: [meta])
+        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.sendLock.lock()
+            self.videoInFlight = false
+            self.sendLock.unlock()
+        })
+    }
+
+    private func sendH264Frame(_ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
+        guard let conn = activeConnection, isClientConnected else { return }
+        sendLock.lock()
+        if waitingForH264KeyFrame && !isKeyFrame {
+            sendLock.unlock()
+            return
+        }
+        if videoInFlight {
+            // Backpressure: drop this frame and force an IDR keyframe on recovery so decoder stays artifact-free
+            waitingForH264KeyFrame = true
+            sendLock.unlock()
+            streamer.requestKeyFrame()
+            return
+        }
+        videoInFlight = true
+        if isKeyFrame {
+            waitingForH264KeyFrame = false
+        }
+        sendLock.unlock()
+
+        var packet = Data(capacity: annexBData.count + 6)
+        packet.append(BinaryPacketTag.screenH264Frame.rawValue)
+        packet.append(isKeyFrame ? 0x01 : 0x00)
+        var wLE = UInt16(clamping: width).littleEndian
+        var hLE = UInt16(clamping: height).littleEndian
+        withUnsafeBytes(of: &wLE) { packet.append(contentsOf: $0) }
+        withUnsafeBytes(of: &hLE) { packet.append(contentsOf: $0) }
+        packet.append(annexBData)
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "video_h264", metadata: [meta])
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
             self.sendLock.lock()

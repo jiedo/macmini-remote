@@ -1,0 +1,285 @@
+import Foundation
+import CoreMedia
+import CoreVideo
+import VideoToolbox
+
+/// Hardware-accelerated low-latency H.264 encoder backed by Apple VideoToolbox.
+/// Produces Annex-B byte streams (0x00000001 start codes) with inline SPS/PPS on every IDR keyframe,
+/// ready for direct feeding into HarmonyOS OH_VideoDecoder.
+final class H264HardwareEncoder {
+    struct EncodedFrame {
+        let data: Data
+        let isKeyFrame: Bool
+        let width: Int
+        let height: Int
+    }
+
+    var onEncodedFrame: ((EncodedFrame) -> Void)?
+
+    private let lock = NSLock()
+    private var session: VTCompressionSession?
+    private var configuredWidth: Int = 0
+    private var configuredHeight: Int = 0
+    private var configuredBitrate: Int = 0
+    private var configuredFPS: Int = 15
+    private var forceKeyFrameNext: Bool = true
+    private var frameCounter: Int64 = 0
+
+    deinit {
+        invalidate()
+    }
+
+    /// Request that the next encoded frame be an IDR keyframe (with inline SPS/PPS).
+    func requestKeyFrame() {
+        lock.withLock {
+            forceKeyFrameNext = true
+        }
+    }
+
+    /// Tear down the current compression session.
+    func invalidate() {
+        lock.lock()
+        let oldSession = session
+        session = nil
+        configuredWidth = 0
+        configuredHeight = 0
+        configuredBitrate = 0
+        forceKeyFrameNext = true
+        lock.unlock()
+
+        if let oldSession {
+            VTCompressionSessionInvalidate(oldSession)
+        }
+    }
+
+    /// Compute a balanced 4G-friendly target bitrate (bps) from width, fps, and quality (0.15...0.90).
+    static func targetBitrate(width: Int, fps: Int, quality: CGFloat) -> Int {
+        // Base bitrate scales smoothly with pixel width and quality:
+        // e.g. 1280px @ q=0.45..0.55 -> ~450..750 Kbps (very crisp for text/code, low 4G usage)
+        let wFactor = Double(max(width, 320)) / 1280.0
+        let qClamped = min(max(Double(quality), 0.15), 0.90)
+        // Map quality [0.15, 0.90] -> multiplier [0.40, 1.85]
+        let qFactor = 0.40 + (qClamped - 0.15) * (1.45 / 0.75)
+        // Gentle FPS factor (H.264 P-frames scale sub-linearly with FPS for desktop content)
+        let fpsFactor = 0.65 + 0.35 * min(max(Double(fps), 1.0), 30.0) / 15.0
+        let rawBps = 700_000.0 * (wFactor * wFactor * 0.7 + wFactor * 0.3) * qFactor * fpsFactor
+        return min(max(Int(rawBps), 180_000), 4_000_000)
+    }
+
+    /// Encode a CVPixelBuffer (NV12 or BGRA) synchronously or asynchronously via VideoToolbox.
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, width: Int, height: Int, fps: Int, quality: CGFloat) {
+        let evenW = max(64, (width / 2) * 2)
+        let evenH = max(64, (height / 2) * 2)
+        let bitrate = Self.targetBitrate(width: evenW, fps: fps, quality: quality)
+
+        guard let activeSession = ensureSession(width: evenW, height: evenH, fps: fps, bitrate: bitrate) else {
+            return
+        }
+
+        let needKey: Bool = lock.withLock {
+            let v = forceKeyFrameNext
+            forceKeyFrameNext = false
+            return v
+        }
+
+        var frameProps: CFDictionary? = nil
+        if needKey {
+            let dict: [CFString: Any] = [
+                kVTEncodeFrameOptionKey_ForceKeyFrame: true
+            ]
+            frameProps = dict as CFDictionary
+        }
+
+        let pts: CMTime
+        if presentationTimeStamp.isValid && presentationTimeStamp.isNumeric {
+            pts = presentationTimeStamp
+        } else {
+            frameCounter += 1
+            pts = CMTime(value: frameCounter, timescale: CMTimeScale(max(fps, 1)))
+        }
+
+        let status = VTCompressionSessionEncodeFrame(
+            activeSession,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: .invalid,
+            frameProperties: frameProps,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: nil
+        )
+        if status != noErr {
+            // Recreate session on next frame if encoder errored (e.g. sleep/wake)
+            invalidate()
+        }
+    }
+
+    private func ensureSession(width: Int, height: Int, fps: Int, bitrate: Int) -> VTCompressionSession? {
+        lock.lock()
+        if let existing = session,
+           configuredWidth == width,
+           configuredHeight == height {
+            // Update bitrate/fps dynamically without recreating session if only those changed
+            let bitrateDelta = abs(bitrate - configuredBitrate)
+            if bitrateDelta > max(configuredBitrate / 8, 40_000) || fps != configuredFPS {
+                configuredBitrate = bitrate
+                configuredFPS = fps
+                applyDynamicRateProperties(to: existing, bitrate: bitrate, fps: fps)
+            }
+            lock.unlock()
+            return existing
+        }
+        let oldSession = session
+        session = nil
+        lock.unlock()
+
+        if let oldSession {
+            VTCompressionSessionInvalidate(oldSession)
+        }
+
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+        ]
+
+        var newSession: VTCompressionSession?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: Self.compressionOutputCallback,
+            refcon: refcon,
+            compressionSessionOut: &newSession
+        )
+
+        guard status == noErr, let created = newSession else {
+            return nil
+        }
+
+        // Low-latency remote desktop configuration (no B-frames, real-time, long GOP)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 600))
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 60.0))
+        applyDynamicRateProperties(to: created, bitrate: bitrate, fps: fps)
+
+        VTCompressionSessionPrepareToEncodeFrames(created)
+
+        lock.lock()
+        session = created
+        configuredWidth = width
+        configuredHeight = height
+        configuredBitrate = bitrate
+        configuredFPS = fps
+        forceKeyFrameNext = true
+        lock.unlock()
+
+        return created
+    }
+
+    private func applyDynamicRateProperties(to session: VTCompressionSession, bitrate: Int, fps: Int) {
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: max(fps, 1)))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        // Cap short-term peak to ~1.6x average bitrate over 1 second to avoid 4G congestion bursts
+        let maxBytesPerSec = max(bitrate / 8 * 16 / 10, 48_000)
+        let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
+    private static let compressionOutputCallback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+        guard status == noErr,
+              let refcon,
+              let sampleBuffer,
+              CMSampleBufferDataIsReady(sampleBuffer) else {
+            return
+        }
+        let encoder = Unmanaged<H264HardwareEncoder>.fromOpaque(refcon).takeUnretainedValue()
+        encoder.handleEncodedSampleBuffer(sampleBuffer)
+    }
+
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
+        let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
+        let width = Int(dims.width)
+        let height = Int(dims.height)
+
+        var isKeyFrame = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first,
+           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+            isKeyFrame = !notSync
+        }
+
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var annexB = Data()
+
+        // Prepend SPS and PPS on every IDR keyframe so decoder can recover at any point
+        var nalHeaderLength: Int32 = 4
+        var paramSetCount: Int = 0
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &paramSetCount,
+            nalUnitHeaderLengthOut: &nalHeaderLength
+        )
+
+        if isKeyFrame && paramSetCount > 0 {
+            for idx in 0..<paramSetCount {
+                var ptr: UnsafePointer<UInt8>?
+                var size: Int = 0
+                let res = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: idx,
+                    parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil
+                )
+                if res == noErr, let ptr, size > 0 {
+                    annexB.append(contentsOf: startCode)
+                    annexB.append(ptr, count: size)
+                }
+            }
+        }
+
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var totalLength: Int = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        let blockStatus = CMBlockBufferGetDataPointer(
+            dataBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &totalLength,
+            dataPointerOut: &dataPointer
+        )
+        guard blockStatus == kCMBlockBufferNoErr, let basePtr = dataPointer, totalLength > 0 else {
+            return
+        }
+
+        let headerLen = max(Int(nalHeaderLength), 1)
+        var offset = 0
+        while offset + headerLen <= totalLength {
+            var naluLength: Int = 0
+            for i in 0..<headerLen {
+                naluLength = (naluLength << 8) | Int(UInt8(bitPattern: basePtr[offset + i]))
+            }
+            offset += headerLen
+            guard naluLength > 0, offset + naluLength <= totalLength else {
+                break
+            }
+            annexB.append(contentsOf: startCode)
+            let naluPtr = UnsafeRawPointer(basePtr.advanced(by: offset)).assumingMemoryBound(to: UInt8.self)
+            annexB.append(naluPtr, count: naluLength)
+            offset += naluLength
+        }
+
+        guard !annexB.isEmpty else { return }
+        onEncodedFrame?(EncodedFrame(data: annexB, isKeyFrame: isKeyFrame, width: width, height: height))
+    }
+}
