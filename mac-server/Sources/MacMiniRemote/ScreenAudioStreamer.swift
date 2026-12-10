@@ -15,6 +15,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
     private let stateLock = NSLock()
 
     private var appliedDisplayID: CGDirectDisplayID = 0
+    private var appliedExcludeSelfApp: Bool = false
     private var appliedWidth: Int = 1280
     private var appliedHeight: Int = 720
     private var appliedFPS: Int = 15
@@ -62,6 +63,8 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
 
     func configure(
         display: SCDisplay,
+        filter: SCContentFilter,
+        excludeSelfApp: Bool,
         captureVideo: Bool,
         captureAudio: Bool,
         fps: Int,
@@ -85,7 +88,6 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         let backingScaleX = max(1.0, nativePixelW / displayW)
         let backingScaleY = max(1.0, nativePixelH / displayH)
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         let scaledW: Int
         let scaledH: Int
@@ -148,9 +150,10 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                 isReconfiguring = true
             }
             do {
-                if display.displayID != appliedDisplayID {
+                if display.displayID != appliedDisplayID || excludeSelfApp != appliedExcludeSelfApp {
                     try await existing.updateContentFilter(filter)
                     appliedDisplayID = display.displayID
+                    appliedExcludeSelfApp = excludeSelfApp
                 }
                 try await existing.updateConfiguration(config)
                 h264Encoder.requestKeyFrame()
@@ -165,12 +168,20 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                     isReconfiguring = false
                 }
             } catch {
+                // Existing SCStream can become invalid after display sleep/wake; tear it down and recreate below.
                 stateLock.withLock {
                     isReconfiguring = false
                 }
-                throw error
+                stream = nil
+                appliedDisplayID = 0
+                appliedExcludeSelfApp = false
+                isRunning = false
+                h264Encoder.invalidate()
+                try? await existing.stopCapture()
             }
-            return
+            if isRunning {
+                return
+            }
         }
 
         h264Encoder.requestKeyFrame()
@@ -193,6 +204,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         try await newStream.startCapture()
         stream = newStream
         appliedDisplayID = display.displayID
+        appliedExcludeSelfApp = excludeSelfApp
         isRunning = true
     }
 
@@ -201,6 +213,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         guard let existing = stream else { return }
         stream = nil
         appliedDisplayID = 0
+        appliedExcludeSelfApp = false
         isRunning = false
         stateLock.withLock {
             isReconfiguring = false
@@ -301,6 +314,7 @@ final class ScreenAudioStreamer {
     private var roiActive = false
     private var roiDisplayIndex: Int = 0
     private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var excludeSelfApp: Bool = false
     private var reconfigureTask: Task<Void, Never>?
 
     func requestKeyFrame(displayIndex: Int? = nil) {
@@ -311,6 +325,15 @@ final class ScreenAudioStreamer {
                 session.requestKeyFrame()
             }
         }
+    }
+
+    /// Rebuilds encoder state and reconfigures/restarts capture streams after macOS wakes from display sleep.
+    func recoverAfterDisplayWake() {
+        guard sendVideo || sendAudio else { return }
+        for session in sessions.values {
+            session.resetEncoderState()
+        }
+        scheduleReconfigure()
     }
 
     static func hasScreenRecordingPermission() -> Bool {
@@ -381,7 +404,17 @@ final class ScreenAudioStreamer {
         scheduleReconfigure()
     }
 
-    private func scheduleReconfigure() {
+    /// Toggles process-level exclusion of this app's windows (e.g. local privacy curtain overlays) from capture.
+    func setExcludeSelfApp(_ exclude: Bool, onApplied: (() -> Void)? = nil) {
+        excludeSelfApp = exclude
+        if sendVideo || sendAudio {
+            scheduleReconfigure(onComplete: onApplied)
+        } else {
+            onApplied?()
+        }
+    }
+
+    private func scheduleReconfigure(onComplete: (() -> Void)? = nil) {
         reconfigureTask?.cancel()
         let captureVideo = sendVideo
         let captureAudio = sendAudio
@@ -392,8 +425,12 @@ final class ScreenAudioStreamer {
         let roiRect = normalizedRoiRect
         let baseQuality = streamQuality
         let captureCursor = showsCursor
+        let shouldExcludeSelf = excludeSelfApp
         reconfigureTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else {
+                onComplete?()
+                return
+            }
             await self.startOrReconfigure(
                 captureVideo: captureVideo,
                 captureAudio: captureAudio,
@@ -403,8 +440,10 @@ final class ScreenAudioStreamer {
                 roiDisplayIndex: targetRoiDisplay,
                 roiRect: roiRect,
                 baseQuality: baseQuality,
-                captureCursor: captureCursor
+                captureCursor: captureCursor,
+                excludeSelfApp: shouldExcludeSelf
             )
+            onComplete?()
         }
     }
 
@@ -417,10 +456,13 @@ final class ScreenAudioStreamer {
         roiDisplayIndex: Int,
         roiRect: CGRect,
         baseQuality: CGFloat,
-        captureCursor: Bool
+        captureCursor: Bool,
+        excludeSelfApp: Bool
     ) async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            // Use onScreenWindowsOnly: false so this menu-bar app is always discoverable in applications/windows
+            // even before privacy curtain windows become opaque.
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             if Task.isCancelled { return }
 
             let orderedDisplays = Array(InputController.listDisplays().prefix(Self.maxDisplays))
@@ -448,6 +490,17 @@ final class ScreenAudioStreamer {
                 sessions.removeValue(forKey: idx)
             }
 
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let excludedApps: [SCRunningApplication]
+            let excludedWindows: [SCWindow]
+            if excludeSelfApp {
+                excludedApps = content.applications.filter { $0.processID == myPID }
+                excludedWindows = content.windows.filter { $0.owningApplication?.processID == myPID }
+            } else {
+                excludedApps = []
+                excludedWindows = []
+            }
+
             for target in activeTargets {
                 if Task.isCancelled { return }
                 let session: DisplayCaptureSession
@@ -473,8 +526,24 @@ final class ScreenAudioStreamer {
 
                 let isPrimaryAudioHost = (target.index == activeTargets[0].index)
                 let sessionWantRoi = captureVideo && wantRoi && (target.index == roiDisplayIndex)
+                let filter: SCContentFilter
+                if !excludedApps.isEmpty {
+                    filter = SCContentFilter(
+                        display: target.scDisplay,
+                        excludingApplications: excludedApps,
+                        exceptingWindows: []
+                    )
+                } else {
+                    filter = SCContentFilter(
+                        display: target.scDisplay,
+                        excludingWindows: excludedWindows
+                    )
+                }
+                let appliedExclude = excludeSelfApp && (!excludedApps.isEmpty || !excludedWindows.isEmpty)
                 try await session.configure(
                     display: target.scDisplay,
+                    filter: filter,
+                    excludeSelfApp: appliedExclude,
                     captureVideo: captureVideo,
                     captureAudio: isPrimaryAudioHost && captureAudio,
                     fps: fps,

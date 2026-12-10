@@ -100,6 +100,7 @@ struct Index {
   @State micLockedOn: boolean = false;
   @State pttPressed: boolean = false;
   @State downlinkAudioOn: boolean = false;
+  @State privacyCurtainOn: boolean = false;
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
@@ -247,6 +248,7 @@ struct Index {
         this.roiBW = 1;
         this.roiBH = 1;
         this.roiActive = false;
+        this.privacyCurtainOn = false;
         this.lastRequestedRoi = null;
         this.clearLongPressTimer();
         this.clearHeldInputState();
@@ -257,6 +259,9 @@ struct Index {
           this.hudExpanded = true;
           this.clearHudHideTimer();
         }
+      },
+      onPrivacyCurtainChange: (enabled: boolean) => {
+        this.privacyCurtainOn = enabled;
       },
       onHello: (info: ServerHelloMessage) => {
         const serverVer = info.serverVersion ?? '1.0.0';
@@ -270,6 +275,7 @@ struct Index {
           return;
         }
         this.hostName = info.host ?? 'Mac mini';
+        this.privacyCurtainOn = info.privacyCurtain === true;
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         this.desktopX = info.desktopX ?? 0;
         this.desktopY = info.desktopY ?? 0;
@@ -694,6 +700,16 @@ struct Index {
       await this.audioBridge.stopRenderer();
     }
     this.syncStreamConfig();
+  }
+
+  private togglePrivacyCurtain(): void {
+    if (!this.isConnected) {
+      this.statusText = '请先连接 Mac mini';
+      return;
+    }
+    const next = !this.privacyCurtainOn;
+    this.privacyCurtainOn = next;
+    this.client?.sendSetPrivacyCurtain(next);
   }
 
   private stopAllAudio(): void {
@@ -1518,6 +1534,19 @@ struct Index {
               this.toggleDownlinkAudio();
             })
 
+          // Privacy Curtain Toggle (blacks out local Mac display while keeping remote view visible)
+          Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
+            .height(32)
+            .fontSize(12)
+            .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#111827')
+            .fontColor('#F8FAFC')
+            .border({ width: 1, color: this.privacyCurtainOn ? '#A78BFA' : '#1E293B' })
+            .borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.togglePrivacyCurtain();
+            })
+
           // On-Demand Command & Voice/Text Input Dock Trigger
           Button('⌨')
             .height(32)
@@ -1868,6 +1897,18 @@ struct Index {
           .padding({ left: 9, right: 9 })
           .onClick(() => {
             this.toggleDownlinkAudio();
+            this.scheduleHudAutoHide(3000);
+          })
+
+        Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
+          .height(26)
+          .fontSize(11)
+          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(13)
+          .padding({ left: 9, right: 9 })
+          .onClick(() => {
+            this.togglePrivacyCurtain();
             this.scheduleHudAutoHide(3000);
           })
 

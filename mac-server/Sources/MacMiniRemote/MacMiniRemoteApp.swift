@@ -18,6 +18,7 @@ final class AppModel: ObservableObject {
     @Published var streamWidth: Int = 1280
     @Published var streamFPS: Int = 1
     @Published var streamQuality: Double = 0.45
+    @Published var privacyCurtainEnabled: Bool = false
 
     static let widthOptions: [Int] = [480, 640, 800, 960, 1280]
     static let fpsOptions: [Int] = [1, 2, 3, 4, 6, 10, 15]
@@ -60,6 +61,11 @@ final class AppModel: ObservableObject {
                 self.streamWidth = width
                 self.streamFPS = fps
                 self.streamQuality = quality
+            }
+        }
+        server.onPrivacyCurtainChange = { [weak self] enabled in
+            Task { @MainActor in
+                self?.privacyCurtainEnabled = enabled
             }
         }
 
@@ -118,6 +124,10 @@ final class AppModel: ObservableObject {
 
     func applyStreamSettings() {
         server.updateStreamSettings(width: streamWidth, fps: streamFPS, quality: streamQuality)
+    }
+
+    func setPrivacyCurtain(_ enabled: Bool) {
+        server.setPrivacyCurtain(enabled: enabled)
     }
 
     func applyStreamPreset(width: Int, fps: Int, quality: Double) {
@@ -302,6 +312,14 @@ struct MacMiniRemoteApp: App {
                         .font(.system(.caption, design: .monospaced))
                         .foregroundColor(.primary)
                 }
+
+                Toggle("隐私遮罩（本地黑屏）", isOn: Binding(
+                    get: { model.privacyCurtainEnabled },
+                    set: { model.setPrivacyCurtain($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.caption)
 
                 Divider()
 

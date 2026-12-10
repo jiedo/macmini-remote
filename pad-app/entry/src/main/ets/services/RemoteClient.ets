@@ -17,6 +17,7 @@ import {
   ScrollMessage,
   SelectDisplayMessage,
   ServerHelloMessage,
+  SetPrivacyCurtainMessage,
   SetRoiMessage,
   StreamConfigMessage,
   TAG_DOWNLINK_AUDIO_ADPCM,
@@ -42,6 +43,7 @@ export interface RemoteClientCallbacks {
   onConnected: () => void;
   onDisconnected: (reason: string) => void;
   onHello: (info: ServerHelloMessage) => void;
+  onPrivacyCurtainChange?: (enabled: boolean) => void;
   onVersionMismatch?: (message: string) => void;
   onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
   onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
@@ -266,6 +268,10 @@ export class RemoteClient {
       const msg = JSON.parse(raw) as ServerHelloMessage;
       if (msg.type === 'hello') {
         this.callbacks.onHello(msg);
+      } else if (msg.type === 'privacy_curtain_state') {
+        if (this.callbacks.onPrivacyCurtainChange !== undefined) {
+          this.callbacks.onPrivacyCurtainChange(msg.enabled === true);
+        }
       } else if (msg.type === 'version_mismatch') {
         const reason = msg.message ?? `版本不兼容（Server v${msg.serverVersion ?? '?'}）`;
         if (this.callbacks.onVersionMismatch !== undefined) {
@@ -441,6 +447,14 @@ export class RemoteClient {
       y,
       w,
       h
+    };
+    this.sendJson(msg);
+  }
+
+  public sendSetPrivacyCurtain(enabled: boolean): void {
+    const msg: SetPrivacyCurtainMessage = {
+      type: 'set_privacy_curtain',
+      enabled
     };
     this.sendJson(msg);
   }

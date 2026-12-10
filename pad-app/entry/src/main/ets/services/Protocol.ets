@@ -48,6 +48,8 @@ export interface ServerHelloMessage {
   blackholeName?: string;
   accessibilityGranted?: boolean;
   screenRecordingGranted?: boolean;
+  privacyCurtain?: boolean;
+  enabled?: boolean;
   message?: string;
 }
 
@@ -136,6 +138,11 @@ export interface SetRoiMessage {
   y: number;
   w: number;
   h: number;
+}
+
+export interface SetPrivacyCurtainMessage {
+  type: string;
+  enabled: boolean;
 }
 
 export function packBinaryMessage(tag: number, payload: ArrayBuffer): ArrayBuffer {

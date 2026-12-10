@@ -22,6 +22,9 @@ final class RemoteServer {
     let inputController = InputController()
     let audioRouter = AudioRouter()
     let streamer = ScreenAudioStreamer()
+    let privacyCurtain = PrivacyCurtainController()
+    private let displayWakeController = DisplayWakeController()
+    private var wakeRecoveryWorkItem: DispatchWorkItem?
 
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
@@ -31,6 +34,7 @@ final class RemoteServer {
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
     var onUplinkActivity: (() -> Void)?
     var onStreamSettingsChange: ((_ width: Int, _ fps: Int, _ quality: Double) -> Void)?
+    var onPrivacyCurtainChange: ((Bool) -> Void)?
 
     private(set) var port: UInt16 = 8765
     private(set) var isRunning = false
@@ -59,6 +63,57 @@ final class RemoteServer {
         streamer.onError = { [weak self] message in
             guard let self else { return }
             self.notifyState(status: message)
+        }
+        displayWakeController.onDisplayDidWake = { [weak self] in
+            self?.scheduleDisplayWakeRecovery()
+        }
+        privacyCurtain.onWindowIDsChange = { [weak self] ids, onApplied in
+            guard let self else {
+                onApplied()
+                return
+            }
+            let excludeSelf = !ids.isEmpty
+            self.queue.async {
+                self.streamer.setExcludeSelfApp(excludeSelf, onApplied: onApplied)
+            }
+        }
+        privacyCurtain.onStateChange = { [weak self] enabled in
+            guard let self else { return }
+            self.onPrivacyCurtainChange?(enabled)
+            self.queue.async {
+                guard let conn = self.activeConnection, self.isClientConnected else { return }
+                self.sendJSON([
+                    "type": "privacy_curtain_state",
+                    "enabled": enabled
+                ], to: conn)
+            }
+        }
+    }
+
+    func setPrivacyCurtain(enabled: Bool) {
+        privacyCurtain.setEnabled(enabled)
+    }
+
+    private func scheduleDisplayWakeRecovery() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wakeRecoveryWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.isClientConnected,
+                      (self.clientWantsScreen || self.clientWantsDownlinkAudio) else { return }
+                if self.clientWantsScreen {
+                    self.sendLock.withLock {
+                        for idx in 0..<ScreenAudioStreamer.maxDisplays {
+                            self.waitingForH264KeyFrame[idx] = true
+                        }
+                    }
+                }
+                self.streamer.recoverAfterDisplayWake()
+            }
+            self.wakeRecoveryWorkItem = item
+            // Give WindowServer a brief moment to bring displays online after wake
+            self.queue.asyncAfter(deadline: .now() + 0.35, execute: item)
         }
     }
 
@@ -106,6 +161,10 @@ final class RemoteServer {
     }
 
     func stop() {
+        wakeRecoveryWorkItem?.cancel()
+        wakeRecoveryWorkItem = nil
+        displayWakeController.release()
+        privacyCurtain.setEnabled(false)
         inputController.releaseAllInputs()
         Task { await streamer.stop() }
         audioRouter.stop()
@@ -128,6 +187,7 @@ final class RemoteServer {
             switch state {
             case .ready:
                 self.isClientConnected = true
+                self.displayWakeController.declareUserActivity(force: true)
                 self.notifyState(status: "MatePad 已连接")
                 self.sendHello(to: conn)
                 self.receiveLoop(on: conn)
@@ -144,6 +204,7 @@ final class RemoteServer {
                         self.waitingForH264KeyFrame.removeAll()
                     }
                     self.inputController.releaseAllInputs()
+                    self.privacyCurtain.setEnabled(false)
                     self.streamer.resetState()
                     Task { await self.streamer.stop() }
                     self.notifyState(status: "等待 MatePad 连接")
@@ -189,45 +250,54 @@ final class RemoteServer {
 
         switch type {
         case "mouse_move":
+            displayWakeController.declareUserActivity()
             let dx = json["dx"] as? Double ?? 0
             let dy = json["dy"] as? Double ?? 0
             inputController.moveMouseRelative(dx: dx, dy: dy)
 
         case "mouse_abs":
+            displayWakeController.declareUserActivity()
             let nx = json["nx"] as? Double ?? 0
             let ny = json["ny"] as? Double ?? 0
             inputController.moveMouseNormalized(nx: nx, ny: ny)
 
         case "mouse_click":
+            displayWakeController.declareUserActivity()
             let button = json["button"] as? String ?? "left"
             let count = json["count"] as? Int ?? 1
             inputController.click(button: button, count: count)
 
         case "mouse_down":
+            displayWakeController.declareUserActivity()
             let button = json["button"] as? String ?? "left"
             inputController.mouseDown(button: button)
 
         case "mouse_up":
+            displayWakeController.declareUserActivity()
             let button = json["button"] as? String ?? "left"
             inputController.mouseUp(button: button)
 
         case "scroll":
+            displayWakeController.declareUserActivity()
             let dx = json["dx"] as? Double ?? 0
             let dy = json["dy"] as? Double ?? 0
             inputController.scroll(dx: dx, dy: dy)
 
         case "text":
+            displayWakeController.declareUserActivity()
             if let value = json["value"] as? String {
                 inputController.typeText(value)
             }
 
         case "key":
+            displayWakeController.declareUserActivity()
             if let code = json["code"] as? String {
                 let modifiers = json["modifiers"] as? [String] ?? []
                 inputController.pressKey(code: code, modifiers: modifiers)
             }
 
         case "key_event":
+            displayWakeController.declareUserActivity()
             if let code = json["code"] as? String {
                 let down = json["down"] as? Bool ?? true
                 let modifiers = json["modifiers"] as? [String]
@@ -257,6 +327,7 @@ final class RemoteServer {
                 clientShowsCursor = showsCursor
             }
             if screen {
+                displayWakeController.declareUserActivity(force: true)
                 sendLock.withLock {
                     for idx in 0..<ScreenAudioStreamer.maxDisplays {
                         waitingForH264KeyFrame[idx] = true
@@ -277,6 +348,7 @@ final class RemoteServer {
             )
 
         case "request_keyframe":
+            displayWakeController.declareUserActivity()
             let reqDisplayIndex = json["displayIndex"] as? Int
             sendLock.withLock {
                 if let idx = reqDisplayIndex {
@@ -297,6 +369,10 @@ final class RemoteServer {
             let w = json["w"] as? Double ?? 1
             let h = json["h"] as? Double ?? 1
             streamer.setRoi(active: active, displayIndex: displayIndex, x: x, y: y, width: w, height: h)
+
+        case "set_privacy_curtain":
+            let enabled = json["enabled"] as? Bool ?? false
+            privacyCurtain.setEnabled(enabled)
 
         case "client_hello":
             let clientVer = json["clientVersion"] as? String ?? "1.0.0"
@@ -393,7 +469,8 @@ final class RemoteServer {
             "blackholeFound": audioRouter.activeDevice != nil,
             "blackholeName": audioRouter.activeDevice?.name ?? "未检测到 BlackHole",
             "accessibilityGranted": InputController.isAccessibilityGranted(prompt: false),
-            "screenRecordingGranted": ScreenAudioStreamer.hasScreenRecordingPermission()
+            "screenRecordingGranted": ScreenAudioStreamer.hasScreenRecordingPermission(),
+            "privacyCurtain": privacyCurtain.isEnabled
         ]
         sendJSON(payload, to: conn)
     }
