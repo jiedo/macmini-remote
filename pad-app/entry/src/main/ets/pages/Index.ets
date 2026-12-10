@@ -1055,19 +1055,10 @@ struct Index {
       }
     }
     if (this.touchWheelActive) {
-      if (event.type === TouchType.Move) {
-        const dx = t.x - this.lastTouchX;
-        const dy = t.y - this.lastTouchY;
-        this.lastTouchX = t.x;
-        this.lastTouchY = t.y;
-        if (dx !== 0 || dy !== 0) {
-          const dir = this.invertScroll ? -1 : 1;
-          hilog.info(0x0001, 'MouseInput', 'TouchWheelScroll dx=%{public}s dy=%{public}s', dx.toFixed(1), dy.toFixed(1));
-          this.client?.sendScroll(dx * 2.2 * dir, dy * 2.2 * dir);
-        }
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
         this.touchWheelActive = false;
       }
+      // PanGesture handles the continuous 60Hz wheel deltas losslessly (avoiding onTouch dropouts & double-sends)
       return;
     }
 
@@ -1293,9 +1284,20 @@ struct Index {
   private handleMouseWheelPanStart(event: GestureEvent): void {
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
-    if (this.touchWheelActive) {
+    if (!this.isConnected) {
+      return;
+    }
+    // Even if mouse moved slightly right before scrolling (missing TouchDown cursor check),
+    // a HarmonyOS wheel pan always has exact 0 horizontal offset with non-zero vertical offset.
+    if (!this.touchWheelActive && this.activeMouseButton === null && !this.touchMouseDragging &&
+      event.offsetX === 0 && Math.abs(event.offsetY) >= 2) {
+      this.touchWheelActive = true;
+    }
+    if (this.touchWheelActive && (event.offsetX !== 0 || event.offsetY !== 0)) {
+      const dir = this.invertScroll ? -1 : 1;
       hilog.info(0x0001, 'MouseInput', 'PanWheelStart ox=%{public}s oy=%{public}s',
         event.offsetX.toFixed(1), event.offsetY.toFixed(1));
+      this.client?.sendScroll(event.offsetX * 2.2 * dir, event.offsetY * 2.2 * dir);
     }
   }
 
@@ -1308,6 +1310,10 @@ struct Index {
       this.lastWheelPanX = event.offsetX;
       this.lastWheelPanY = event.offsetY;
       return;
+    }
+    if (!this.touchWheelActive && this.activeMouseButton === null && !this.touchMouseDragging &&
+      event.offsetX === 0 && Math.abs(event.offsetY) >= 2) {
+      this.touchWheelActive = true;
     }
     const axisV = event.axisVertical ?? 0;
     const axisH = event.axisHorizontal ?? 0;
@@ -1327,10 +1333,12 @@ struct Index {
     const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.2;
     if (scrollX !== 0 || scrollY !== 0) {
       const dir = this.touchWheelActive ? (this.invertScroll ? -1 : 1) : (this.invertScroll ? 1 : -1);
-      hilog.info(0x0001, 'MouseInput', 'PanWheel src=%{public}d dx=%{public}s dy=%{public}s av=%{public}s',
-        event.source, dx.toFixed(1), dy.toFixed(1), axisV.toFixed(2));
       this.client?.sendScroll(scrollX * dir, scrollY * dir);
     }
+  }
+
+  private handleMouseWheelPanEnd(): void {
+    this.touchWheelActive = false;
   }
 
   // ==================== Top Navigation Bar ====================
@@ -1859,6 +1867,8 @@ struct Index {
         PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
           .onActionStart((event: GestureEvent) => this.handleMouseWheelPanStart(event))
           .onActionUpdate((event: GestureEvent) => this.handleMouseWheelPanUpdate(event))
+          .onActionEnd(() => this.handleMouseWheelPanEnd())
+          .onActionCancel(() => this.handleMouseWheelPanEnd())
       )
     )
   }
