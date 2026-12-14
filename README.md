@@ -83,4 +83,4 @@ cd macmini-remote/mac-server
   - `0x07`：全屏 H.264 视频帧（Mac → Pad，flags + width + height + Annex-B H.264）
   - `0x08`：局部高清 ROI H.264 视频帧（Mac → Pad，flags + width + height + 16B Float32LE rect + Annex-B H.264）
 
-更多架构与优化细节见 [docs/H264_STREAMING.md](docs/H264_STREAMING.md) 与 [docs/IMMERSIVE_KVM_UI.md](docs/IMMERSIVE_KVM_UI.md)。
+更多架构与优化细节见 [docs/H264_STREAMING.md](docs/H264_STREAMING.md)、[docs/IMMERSIVE_KVM_UI.md](docs/IMMERSIVE_KVM_UI.md) 与 [docs/G9N9N_REMOTE_SUPPORT.md](docs/G9N9N_REMOTE_SUPPORT.md)。

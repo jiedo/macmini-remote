@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { KeyboardAvoidMode } from '@kit.ArkUI';
+import { KeyboardAvoidMode, router } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -1696,6 +1696,20 @@ struct Index {
           .padding({ left: 12, right: 12 })
           .onClick(() => this.toggleCommandDock())
 
+        // Remote Controller Inspector Page Trigger
+        Button('🎮 遥控器')
+          .height(38)
+          .fontSize(13)
+          .backgroundColor('#111827')
+          .fontColor('#E2E8F0')
+          .border({ width: 1, color: '#1E293B' })
+          .borderRadius(10)
+          .padding({ left: 12, right: 12 })
+          .onClick(() => {
+            this.closeOverlays();
+            router.pushUrl({ url: 'pages/RemoteInspector' });
+          })
+
         // Quality & Input Settings Popover Trigger
         Button(`⚙ ${this.getStreamModeLabel()}`)
           .height(38)
@@ -2830,6 +2844,19 @@ struct Index {
             })
         }
         .width('100%')
+
+        Button('🎮 打开 Google G9N9N 遥控器检查页')
+          .width('100%')
+          .height(34)
+          .fontSize(12)
+          .backgroundColor('#1E293B')
+          .fontColor('#38BDF8')
+          .border({ width: 1, color: '#334155' })
+          .borderRadius(8)
+          .onClick(() => {
+            this.closeOverlays();
+            router.pushUrl({ url: 'pages/RemoteInspector' });
+          })
 
         Text('提示：全屏下按 Ctrl + Alt + Esc 可快速切换/退出全屏')
           .fontSize(10)

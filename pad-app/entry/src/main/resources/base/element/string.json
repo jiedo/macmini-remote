@@ -15,6 +15,10 @@
     {
       "name": "mic_permission_reason",
       "value": "用于采集平板麦克风语音并转发至 Mac mini 的 BlackHole 2ch 虚拟麦克风"
+    },
+    {
+      "name": "bt_permission_reason",
+      "value": "用于探测已配对蓝牙遥控器（如 Google G9N9N）的设备信息、电量与 GATT 按键/语音服务"
     }
   ]
 }
