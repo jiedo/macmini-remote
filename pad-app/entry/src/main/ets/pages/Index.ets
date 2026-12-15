@@ -43,7 +43,7 @@ interface RoiRect {
 
 const MAX_DISPLAY_SLOTS: number = 4;
 const FULLSCREEN_BORDER: number = 0.025;
-const MAX_SCREEN_SCALE: number = 3;
+const MAX_SCREEN_SCALE: number = 2.5;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
 
@@ -1179,7 +1179,7 @@ struct Index {
     const prevY = this.lastWindowY;
     this.lastWindowX = event.x;
     this.lastWindowY = event.y;
-    if (this.capturePress || this.wheelPanActive || prevX < 0 || prevY < 0 ||
+    if (this.capturePress || this.touchWheelActive || this.wheelPanActive || prevX < 0 || prevY < 0 ||
       this.windowWidth <= 0 || this.windowHeight <= 0) {
       return;
     }
@@ -1476,6 +1476,11 @@ struct Index {
         this.touchMoved = true;
         this.clearLongPressTimer();
       }
+      // A synthetic wheel move can arrive before PanGesture identifies the wheel.
+      // Leave the first vertical delta to the same recognizer used by the pan callbacks.
+      if (!this.wheelPanActive && this.isWheelPan(t.x - this.touchDownX, t.y - this.touchDownY)) {
+        return;
+      }
       if (this.touchMoved) {
         this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
       }
@@ -1608,6 +1613,10 @@ struct Index {
     }
   }
 
+  private isWheelPan(dx: number, dy: number): boolean {
+    return this.activeMouseButton === null && !this.touchMouseDragging && dx === 0 && Math.abs(dy) >= 2;
+  }
+
   private handleMouseWheelPanStart(event: GestureEvent): void {
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
@@ -1622,14 +1631,15 @@ struct Index {
     }
     // Even if mouse moved slightly right before scrolling (missing TouchDown cursor check),
     // a HarmonyOS wheel pan always has exact 0 horizontal offset with non-zero vertical offset.
-    if (!this.touchWheelActive && this.activeMouseButton === null && !this.touchMouseDragging &&
-      event.offsetX === 0 && Math.abs(event.offsetY) >= 2) {
+    if (!this.touchWheelActive && this.isWheelPan(event.offsetX, event.offsetY)) {
       this.touchWheelActive = true;
+      this.clearLongPressTimer();
+      this.touchMoved = true;
     }
     if (this.touchWheelActive && Date.now() - this.lastAxisEventTime >= 40 &&
       (event.offsetX !== 0 || event.offsetY !== 0)) {
-      hilog.info(0x0001, 'MouseInput', 'PanWheelStart anchor=(%{public}f,%{public}f) hover=(%{public}f,%{public}f)',
-        this.wheelStartX, this.wheelStartY, this.lastHoverX, this.lastHoverY);
+      hilog.info(0x0001, 'MouseInput', 'PanWheelStart anchor=(%{public}s,%{public}s) hover=(%{public}s,%{public}s)',
+        this.wheelStartX.toFixed(1), this.wheelStartY.toFixed(1), this.lastHoverX.toFixed(1), this.lastHoverY.toFixed(1));
       this.routeWheel(-event.offsetX * 2.2, -event.offsetY * 2.2, this.wheelStartX, this.wheelStartY);
     }
   }
@@ -1644,9 +1654,10 @@ struct Index {
       this.lastWheelPanY = event.offsetY;
       return;
     }
-    if (!this.touchWheelActive && this.activeMouseButton === null && !this.touchMouseDragging &&
-      event.offsetX === 0 && Math.abs(event.offsetY) >= 2) {
+    if (!this.touchWheelActive && this.isWheelPan(event.offsetX, event.offsetY)) {
       this.touchWheelActive = true;
+      this.clearLongPressTimer();
+      this.touchMoved = true;
     }
     const axisV = event.axisVertical ?? 0;
     const axisH = event.axisHorizontal ?? 0;
