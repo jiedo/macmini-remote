@@ -1,0 +1,490 @@
+import Foundation
+import SwiftUI
+import AppKit
+import Combine
+
+@MainActor
+final class AppViewModel: ObservableObject {
+    // Connection & Profiles
+    @Published var profiles: [HostProfile] = []
+    @Published var selectedProfileID: UUID?
+    @Published var draftName: String = "Mac mini"
+    @Published var draftHost: String = "192.168.1.100"
+    @Published var draftPort: String = "8765"
+
+    @Published var connectionState: ConnectionState = .disconnected
+    @Published var serverInfo: ServerHelloInfo?
+    @Published var statusBanner: String?
+
+    // Display & Stream
+    @Published var activeDisplayIndex: Int = 0
+    @Published var streamSettings: StreamSettings = StreamSettings()
+    @Published var bandwidthKBps: Double = 0
+    @Published var currentFPS: Int = 0
+    @Published var rttMs: Int?
+    @Published var privacyCurtainEnabled: Bool = false
+
+    // Audio
+    @Published var downlinkAudioEnabled: Bool = false
+    @Published var micAlwaysOn: Bool = false
+    @Published var micPttPressed: Bool = false
+    @Published var micSpeaking: Bool = false
+
+    // KVM & UI
+    @Published var kvmCaptureEnabled: Bool = true
+    @Published var systemShortcutInterceptEnabled: Bool = false
+    @Published var accessibilityGranted: Bool = false
+    @Published var isFullScreen: Bool = false
+    @Published var showTopToolbarInFullScreen: Bool = false
+    @Published var resetZoomTrigger: Int = 0
+
+    let client = RemoteClient()
+    let rendererHub = VideoRendererHub()
+    let audioEngine = AudioEngine()
+    let transformState = ViewportTransformState()
+    private let shortcutInterceptor = SystemShortcutInterceptor()
+
+    private let profilesKey = "com.macminiclient.profiles.v1"
+    private let settingsKey = "com.macminiclient.streamSettings.v1"
+    private var cancellables = Set<AnyCancellable>()
+    private var bannerClearWorkItem: DispatchWorkItem?
+
+    var currentDisplay: RemoteDisplayInfo {
+        if let displays = serverInfo?.displays,
+           let matched = displays.first(where: { $0.index == activeDisplayIndex }) ?? displays.first {
+            return matched
+        }
+        return RemoteDisplayInfo(index: 0, name: "主屏", x: 0, y: 0, width: 1920, height: 1080)
+    }
+
+    var desktopBounds: CGRect {
+        serverInfo?.desktopBounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    }
+
+    var isMicActive: Bool {
+        micAlwaysOn || micPttPressed
+    }
+
+    init() {
+        loadSavedState()
+        accessibilityGranted = SystemShortcutInterceptor.isAccessibilityGranted(prompt: false)
+        wireCallbacks()
+        observeAppLifecycle()
+    }
+
+    // MARK: - Setup
+
+    private func wireCallbacks() {
+        client.onStateChange = { [weak self] state in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.connectionState = state
+                switch state {
+                case .disconnected:
+                    self.cleanupSessionState()
+                case .failed(let msg):
+                    self.cleanupSessionState()
+                    self.showBanner(msg)
+                case .connecting:
+                    self.statusBanner = nil
+                case .connected:
+                    break
+                }
+            }
+        }
+
+        client.onHello = { [weak self] hello in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.serverInfo = hello
+                self.privacyCurtainEnabled = hello.privacyCurtain
+                if !hello.displays.contains(where: { $0.index == self.activeDisplayIndex }) {
+                    self.activeDisplayIndex = hello.activeDisplayIndex
+                }
+                self.rendererHub.switchDisplay(to: self.activeDisplayIndex)
+                self.applyStreamConfig()
+            }
+        }
+
+        client.onPrivacyCurtainState = { [weak self] enabled in
+            DispatchQueue.main.async {
+                self?.privacyCurtainEnabled = enabled
+            }
+        }
+
+        client.onVersionMismatch = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.showBanner(msg)
+            }
+        }
+
+        client.onVideoPacket = { [weak self] packet in
+            self?.rendererHub.enqueue(packet)
+        }
+
+        client.onDownlinkAudio = { [weak self] adpcm in
+            self?.audioEngine.enqueueDownlinkADPCM(adpcm)
+        }
+
+        client.onStatsUpdate = { [weak self] kbps, fps, rtt in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.bandwidthKBps = kbps
+                self.currentFPS = fps
+                self.rttMs = rtt
+            }
+        }
+
+        rendererHub.onRequestKeyFrame = { [weak self] displayIdx in
+            self?.client.sendRequestKeyFrame(displayIndex: displayIdx)
+        }
+
+        rendererHub.onActiveFrameResolution = { [weak self] w, h, isRoi in
+            guard let self else { return }
+            let suffix = isRoi ? " ROI" : ""
+            let text = "\(w)×\(h)\(suffix)"
+            if self.transformState.activeResolutionText != text {
+                self.transformState.activeResolutionText = text
+            }
+        }
+
+        audioEngine.onUplinkADPCM = { [weak self] adpcm in
+            self?.client.sendUplinkAudio(adpcmPayload: adpcm)
+        }
+
+        audioEngine.onMicLevelChange = { [weak self] speaking in
+            DispatchQueue.main.async {
+                if self?.micSpeaking != speaking {
+                    self?.micSpeaking = speaking
+                }
+            }
+        }
+
+        shortcutInterceptor.shouldIntercept = { [weak self] in
+            guard let self else { return false }
+            guard self.connectionState.isConnected,
+                  self.kvmCaptureEnabled,
+                  self.systemShortcutInterceptEnabled,
+                  NSApp.isActive,
+                  let keyWin = NSApp.keyWindow,
+                  !(keyWin.firstResponder is NSTextView) else {
+                return false
+            }
+            return true
+        }
+
+        shortcutInterceptor.onForwardKeyEvent = { [weak self] code, down, mods in
+            self?.client.sendKeyEvent(code: code, down: down, modifiers: mods)
+        }
+
+        shortcutInterceptor.onEscapeHatch = { [weak self] in
+            self?.handleEscapeHatch()
+        }
+    }
+
+    private func observeAppLifecycle() {
+        NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.connectionState.isConnected else { return }
+                self.client.sendReleaseAll()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.isFullScreen = true
+                self?.showTopToolbarInFullScreen = false
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.isFullScreen = false
+                self?.showTopToolbarInFullScreen = false
+            }
+            .store(in: &cancellables)
+    }
+
+    private func cleanupSessionState() {
+        audioEngine.stopAll()
+        micAlwaysOn = false
+        micPttPressed = false
+        micSpeaking = false
+        downlinkAudioEnabled = false
+        bandwidthKBps = 0
+        currentFPS = 0
+        rttMs = nil
+        transformState.zoomScale = 1.0
+        transformState.roiActive = false
+        transformState.activeResolutionText = ""
+        rendererHub.resetAll()
+    }
+
+    // MARK: - Profile Persistence
+
+    private func loadSavedState() {
+        if let data = UserDefaults.standard.data(forKey: profilesKey),
+           let decoded = try? JSONDecoder().decode([HostProfile].self, from: data),
+           !decoded.isEmpty {
+            profiles = decoded
+            if let first = decoded.first {
+                selectProfile(first)
+            }
+        } else {
+            let sample = HostProfile(name: "Mac mini", host: "192.168.1.100", port: 8765)
+            profiles = [sample]
+            selectProfile(sample)
+        }
+
+        if let data = UserDefaults.standard.data(forKey: settingsKey),
+           let decoded = try? JSONDecoder().decode(StreamSettings.self, from: data) {
+            streamSettings = decoded
+        }
+    }
+
+    private func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: profilesKey)
+        }
+    }
+
+    func saveStreamSettings() {
+        if let data = try? JSONEncoder().encode(streamSettings) {
+            UserDefaults.standard.set(data, forKey: settingsKey)
+        }
+    }
+
+    func selectProfile(_ profile: HostProfile) {
+        selectedProfileID = profile.id
+        draftName = profile.name
+        draftHost = profile.host
+        draftPort = String(profile.port)
+    }
+
+    func saveDraftProfile() {
+        let host = draftHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return }
+        let port = Int(draftPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 8765
+        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let id = selectedProfileID, let idx = profiles.firstIndex(where: { $0.id == id }) {
+            profiles[idx].name = name
+            profiles[idx].host = host
+            profiles[idx].port = port
+        } else {
+            let profile = HostProfile(name: name, host: host, port: port)
+            profiles.insert(profile, at: 0)
+            selectedProfileID = profile.id
+        }
+        saveProfiles()
+    }
+
+    func addNewProfile() {
+        let profile = HostProfile(name: "新 Mac 主机", host: "192.168.1.", port: 8765)
+        profiles.insert(profile, at: 0)
+        selectProfile(profile)
+        saveProfiles()
+    }
+
+    func deleteProfile(_ profile: HostProfile) {
+        profiles.removeAll { $0.id == profile.id }
+        if selectedProfileID == profile.id {
+            if let first = profiles.first {
+                selectProfile(first)
+            } else {
+                selectedProfileID = nil
+            }
+        }
+        saveProfiles()
+    }
+
+    // MARK: - Connection Actions
+
+    func connectCurrentDraft() {
+        saveDraftProfile()
+        let host = draftHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(draftPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 8765
+        if let id = selectedProfileID, let idx = profiles.firstIndex(where: { $0.id == id }) {
+            profiles[idx].lastConnectedAt = Date()
+            saveProfiles()
+        }
+        connect(host: host, port: port)
+    }
+
+    func connect(profile: HostProfile) {
+        selectProfile(profile)
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx].lastConnectedAt = Date()
+            saveProfiles()
+        }
+        connect(host: profile.host, port: profile.port)
+    }
+
+    private func connect(host: String, port: Int) {
+        rendererHub.resetAll()
+        client.connect(host: host, port: port)
+    }
+
+    func disconnect() {
+        if connectionState.isConnected {
+            client.sendReleaseAll()
+            if transformState.roiActive {
+                client.sendSetRoi(active: false, displayIndex: activeDisplayIndex, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+        }
+        shortcutInterceptor.stop()
+        client.disconnect()
+        serverInfo = nil
+    }
+
+    // MARK: - Stream & Display
+
+    func applyStreamConfig() {
+        saveStreamSettings()
+        guard connectionState.isConnected else { return }
+        client.sendStreamConfig(screen: true, downlinkAudio: downlinkAudioEnabled, settings: streamSettings)
+    }
+
+    func selectDisplay(_ index: Int) {
+        guard index != activeDisplayIndex else { return }
+        if transformState.roiActive {
+            client.sendSetRoi(active: false, displayIndex: activeDisplayIndex, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            rendererHub.hideRoi(for: activeDisplayIndex)
+            transformState.roiActive = false
+        }
+        activeDisplayIndex = index
+        transformState.zoomScale = 1.0
+        rendererHub.switchDisplay(to: index)
+        client.sendRequestKeyFrame(displayIndex: index)
+    }
+
+    func resetZoom() {
+        resetZoomTrigger += 1
+    }
+
+    func requestKeyFrame() {
+        client.sendRequestKeyFrame(displayIndex: activeDisplayIndex)
+    }
+
+    // MARK: - Audio Controls
+
+    func toggleDownlinkAudio() {
+        downlinkAudioEnabled.toggle()
+        if downlinkAudioEnabled {
+            audioEngine.startDownlinkPlayback()
+        } else {
+            audioEngine.stopDownlinkPlayback()
+        }
+        applyStreamConfig()
+    }
+
+    func toggleMicAlwaysOn() {
+        if micAlwaysOn {
+            micAlwaysOn = false
+            if !micPttPressed {
+                audioEngine.stopUplinkCapture()
+            }
+        } else {
+            audioEngine.startUplinkCapture { [weak self] ok in
+                guard let self else { return }
+                if ok {
+                    self.micAlwaysOn = true
+                } else {
+                    self.showBanner("请在系统设置 → 隐私与安全性 → 麦克风 中授予权限")
+                }
+            }
+        }
+    }
+
+    func setPushToTalk(pressed: Bool) {
+        guard pressed != micPttPressed else { return }
+        micPttPressed = pressed
+        if pressed {
+            if !micAlwaysOn {
+                audioEngine.startUplinkCapture { [weak self] ok in
+                    if !ok {
+                        self?.micPttPressed = false
+                        self?.showBanner("未获得麦克风权限")
+                    }
+                }
+            }
+        } else {
+            if !micAlwaysOn {
+                audioEngine.stopUplinkCapture()
+            }
+        }
+    }
+
+    // MARK: - KVM & Remote Actions
+
+    func toggleKvmCapture() {
+        kvmCaptureEnabled.toggle()
+        if !kvmCaptureEnabled {
+            client.sendReleaseAll()
+        }
+    }
+
+    func toggleSystemShortcutIntercept() {
+        if systemShortcutInterceptEnabled {
+            systemShortcutInterceptEnabled = false
+            shortcutInterceptor.stop()
+            return
+        }
+
+        let granted = SystemShortcutInterceptor.isAccessibilityGranted(prompt: true)
+        accessibilityGranted = granted
+        if granted {
+            if shortcutInterceptor.start() {
+                systemShortcutInterceptEnabled = true
+                showBanner("已开启系统热键直通（⌘Tab / ⌘Space），按 ⌃⌥Esc 可随时释放")
+            } else {
+                showBanner("无法启动系统热键拦截，请重启 App 后重试")
+            }
+        } else {
+            showBanner("请在系统设置 → 辅助功能 中勾选 MacMiniClient 后再开启系统热键直通")
+        }
+    }
+
+    func handleEscapeHatch() {
+        client.sendReleaseAll()
+        if kvmCaptureEnabled {
+            kvmCaptureEnabled = false
+            showBanner("已通过 ⌃⌥Esc 释放 KVM 键盘捕获（再次点击顶部 KVM 按钮恢复）")
+        }
+        if isFullScreen {
+            showTopToolbarInFullScreen = true
+        }
+    }
+
+    func togglePrivacyCurtain() {
+        let next = !privacyCurtainEnabled
+        privacyCurtainEnabled = next
+        client.sendPrivacyCurtain(enabled: next)
+    }
+
+    func lockRemoteScreen() {
+        client.sendLockScreen()
+    }
+
+    func releaseAllInputs() {
+        client.sendReleaseAll()
+        showBanner("已重置远端所有按键状态")
+    }
+
+    func toggleFullScreen() {
+        NSApp.keyWindow?.toggleFullScreen(nil)
+    }
+
+    func showBanner(_ message: String) {
+        statusBanner = message
+        bannerClearWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.statusBanner = nil
+        }
+        bannerClearWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+    }
+}

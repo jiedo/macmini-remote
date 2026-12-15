@@ -1,10 +1,13 @@
 # macOS
 .DS_Store
 
-# Swift / mac-server build artifacts
+# Swift / mac-server & mac-client build artifacts
 mac-server/.build/
 mac-server/build/
 mac-server/.swiftpm/
+mac-client/.build/
+mac-client/build/
+mac-client/.swiftpm/
 
 # HarmonyOS / DevEco Studio / pad-app build artifacts
 pad-app/.hvigor/

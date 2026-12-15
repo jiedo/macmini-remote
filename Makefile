@@ -1,7 +1,8 @@
-.PHONY: help app a install i ai devices d server run-server clean
+.PHONY: help app a install i ai devices d server run-server client run-client clean
 
 PAD_DIR     := pad-app
 SERVER_DIR  := mac-server
+CLIENT_DIR  := mac-client
 BUNDLE_NAME := com.example.macminiremote
 SIGNED_HAP  := $(PAD_DIR)/entry/build/default/outputs/default/entry-default-signed.hap
 TARGET      ?=
@@ -20,7 +21,9 @@ help:
 	@echo "  make devices (d)           查看当前 hdc 设备列表及在线状态"
 	@echo "  make server                编译并打包新的 Mac mini 端独立副本（端口自动递增，不覆盖旧包）"
 	@echo "  make run-server            打包并启动新的 Mac mini 菜单栏服务端（不退出旧服务；可用 PORT=xxxx 指定端口）"
-	@echo "  make clean                 清理两端构建产物"
+	@echo "  make client                编译并打包 macOS 客户端 (mac-client/build/MacMiniClient.app)"
+	@echo "  make run-client            编译打包并启动 macOS 客户端"
+	@echo "  make clean                 清理全部构建产物"
 
 d: devices
 devices:
@@ -98,5 +101,11 @@ server:
 run-server:
 	cd $(SERVER_DIR) && ./run.sh
 
+client:
+	cd $(CLIENT_DIR) && ./run.sh --build-only
+
+run-client:
+	cd $(CLIENT_DIR) && ./run.sh
+
 clean:
-	rm -rf $(SERVER_DIR)/.build $(SERVER_DIR)/build $(PAD_DIR)/entry/build $(PAD_DIR)/build
+	rm -rf $(SERVER_DIR)/.build $(SERVER_DIR)/build $(CLIENT_DIR)/.build $(CLIENT_DIR)/build $(PAD_DIR)/entry/build $(PAD_DIR)/build

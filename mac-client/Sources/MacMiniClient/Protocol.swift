@@ -1,0 +1,88 @@
+import Foundation
+import CoreGraphics
+
+enum ClientProtocol {
+    static let appVersion = "2.0.0"
+    static let protocolMajor = 2
+}
+
+enum BinaryPacketTag: UInt8 {
+    case uplinkAudioAdpcm = 0x05    // Client Mic -> Mac BlackHole 2ch (16kHz mono IMA-ADPCM)
+    case downlinkAudioAdpcm = 0x06  // Mac System Audio -> Client Speaker (16kHz mono IMA-ADPCM)
+    case screenH264Frame = 0x07     // Mac Screen -> Client (flags:1B + width:2B + height:2B + Annex-B H.264)
+    case screenH264RoiFrame = 0x08  // Mac Screen ROI -> Client (flags:1B + width:2B + height:2B + 16B Float32LE rect + Annex-B H.264)
+}
+
+struct RemoteDisplayInfo: Identifiable, Hashable {
+    let index: Int
+    let name: String
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+
+    var id: Int { index }
+
+    var frame: CGRect {
+        CGRect(x: x, y: y, width: max(width, 1), height: max(height, 1))
+    }
+
+    var aspectRatio: CGFloat {
+        CGFloat(max(width, 1)) / CGFloat(max(height, 1))
+    }
+}
+
+struct ServerHelloInfo {
+    let host: String
+    let serverVersion: String
+    let protocolMajor: Int
+    let desktopX: Int
+    let desktopY: Int
+    let desktopWidth: Int
+    let desktopHeight: Int
+    let activeDisplayIndex: Int
+    let displays: [RemoteDisplayInfo]
+    let blackholeFound: Bool
+    let blackholeName: String
+    let accessibilityGranted: Bool
+    let screenRecordingGranted: Bool
+    let privacyCurtain: Bool
+
+    var desktopBounds: CGRect {
+        CGRect(
+            x: desktopX,
+            y: desktopY,
+            width: max(desktopWidth, 1),
+            height: max(desktopHeight, 1)
+        )
+    }
+}
+
+struct HostProfile: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var host: String
+    var port: Int
+    var lastConnectedAt: Date?
+
+    var addressSummary: String {
+        "\(host):\(port)"
+    }
+}
+
+struct StreamSettings: Equatable, Codable {
+    var width: Int = 1920
+    var fps: Int = 30
+    var quality: Double = 0.72
+    var showsCursor: Bool = true
+}
+
+struct H264VideoPacket {
+    let displayIndex: Int
+    let isKeyFrame: Bool
+    let width: Int
+    let height: Int
+    let isRoi: Bool
+    let roiRect: CGRect
+    let annexBData: Data
+}
