@@ -15,7 +15,6 @@
 #include <multimedia/player_framework/native_avformat.h>
 #include <napi/native_api.h>
 #include <native_window/external_window.h>
-#include <window_manager/oh_window.h>
 
 #undef LOG_DOMAIN
 #undef LOG_TAG
@@ -514,26 +513,8 @@ napi_value ReleaseAll(napi_env env, napi_callback_info info) {
     return undef;
 }
 
-napi_value SetCursorLock(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2];
-    int32_t id;
-    bool locked;
-    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc != 2 ||
-        napi_get_value_int32(env, args[0], &id) != napi_ok ||
-        napi_get_value_bool(env, args[1], &locked) != napi_ok) {
-        napi_throw_type_error(env, nullptr, "Expected window ID and lock state");
-        return nullptr;
-    }
-    int32_t code = locked ? OH_WindowManager_LockCursor(id, true) : OH_WindowManager_UnlockCursor(id);
-    napi_value result;
-    napi_create_int32(env, code, &result);
-    return result;
-}
-
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
-        {"setCursorLock", nullptr, SetCursorLock, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachSurface", nullptr, AttachSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachSurface", nullptr, DetachSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeFrame", nullptr, DecodeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},

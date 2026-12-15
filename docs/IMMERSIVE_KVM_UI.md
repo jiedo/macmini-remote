@@ -32,7 +32,7 @@
 
 ### 2.3 沉浸式全屏与悬浮胶囊（Immersive Fullscreen）
 - 配合 [EntryAbility.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/entryability/EntryAbility.ets) 已开启的 `setWindowLayoutFullScreen(true)` 与 `setWindowSystemBarEnable([])`，隐藏应用内所有顶栏、底栏、圆角与边框，纯黑 `#000000` 背景 `100% × 100%` 铺满。
-- **顶部悬浮胶囊（Floating HUD）**：工具栏始终展开，距顶部 8vp，高 42vp。抓取鼠标后可直接点击「解锁鼠标」。
+- **顶部悬浮胶囊（Floating HUD）**：工具栏始终展开，距顶部 8vp，高 42vp。连接后左侧显示当前缩放百分比。
 - **悬浮文本注入条**：在工具栏点击 `⌨`，于底部居中弹出半透明输入框，方便偶尔调用平板中文/语音输入法整句注入，发送或关闭后自动将焦点还给画布。
 
 ---
@@ -44,24 +44,24 @@
 | 消息类型 | 方向 | 字段说明 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `key_event` | Pad → Server | `{ code, down, modifiers? }` | 物理按键按下/抬起，支持长按连发与修饰键状态同步 |
-| `release_all` | Pad → Server | `{}` | 切后台、解锁鼠标或断开连接时释放全部按键与鼠标键，防卡键 |
+| `release_all` | Pad → Server | `{}` | 切后台、窗口失焦或断开连接时释放全部按键与鼠标键，防卡键 |
 | `stream_config`（扩展） | Pad → Server | 新增可选 `showsCursor: boolean` | 控制 Mac 端 `SCStreamConfiguration.showsCursor`，消除双光标重影 |
 
 ---
 
 ## 4. 外接鼠标底层适配与踩坑总结（真机实证版）
 
-连接后外接鼠标默认处于**浮动**模式。滚轮以指针为中心缩放，达到边界时优先限制黑边。左键首次点击画面只抓取鼠标，不向 Mac 发送这次点击。
+连接后外接鼠标直接控制 Mac。画面内的移动、首次点击、拖拽和滚轮均透传，光标不锁定。
 
-点击顶部菜单、底部输入栏或弹窗区域只操作本地控件，不触发画面抓取，也不向 Mac 转发鼠标按键。控件外的画面仍可正常操作。
+点击顶部菜单、底部输入栏或弹窗区域只操作本地控件，不向 Mac 转发鼠标按键。控件外的画面仍可正常操作。
 
-浮动模式下的滚轮缩放和双指缩放均为无级缩放，范围为 1～2.5 倍。达到上限后继续向放大方向滚动，画面位置保持不变。滚轮合成的首个垂直移动由手势判定，避免同时触发单指平移。抓取鼠标后滚轮透传给 Mac。
+单指快速横滑后，画面沿松手方向减速滑行，到边界即停。滑行中再次按下可停止画面，这次点按不会发送到 Mac。双指缩放以手势中心为锚点，范围为 100%～250%。滚轮合成的首个垂直移动由手势判定，避免同时触发单指平移。
 
 全屏 1 倍时，Mac 合并桌面等比缩放，至少覆盖画布全宽和 95% 的高度。左右和底部不留黑边，顶部最多留出画布高度的 5%。黑边不参与远程输入和 ROI 坐标。以 10:16 的 Pad 为例，18:16 双屏按高度适配、左右平移，切换到 9:16 单屏后按宽度适配、上下平移。最小倍率仍可用鼠标或单指平移。
 
 鼠标推移按应用窗口边界判断，全屏下对应 Pad 屏幕四边，经过黑边不会触发。根据窗口内指针的实际位移与 `rawDeltaX/Y` 估算移动比例，仅将超出边界的位移用于平移，停手即停。实际速度取决于系统鼠标加速和边界处的增量上报。
 
-抓取后，光标限制在应用窗口内，鼠标按下文规则透传。点击「解锁鼠标」返回浮动模式。窗口失焦或断开连接也会解除抓取。触屏和物理键盘仍按原规则处理。
+窗口失焦或断开连接时释放按键。触屏和物理键盘仍按原规则处理。
 
 ### 4.1 HarmonyOS 平板端真实鼠标事件路由机制
 在 MatePad Mini（HarmonyOS 6.1.1 / 平板模式，非 PC 桌面模式）上，系统多模态输入子系统（MMI / ArkUI）对蓝牙鼠标做了**触屏兼容转换**，**并非所有鼠标事件都走 `onMouse` / `onAxisEvent`**。通过真机 `InputKeyFlow` 与 `hilog` 实测确认的真实路由如下：
@@ -83,8 +83,8 @@
    - 画布内图层（`XComponent` / `Image`）统一设置 `.hitTestBehavior(HitTestMode.None)`（`Image` 需加 `.draggable(false)` 防止触发系统图片拖拽），过滤黑边（Letterbox）区域误触。
 2. **鼠标滚轮（60Hz 无损连续滚动，不误移动光标）**：
    - **主路径（平板模式，由 `PanGesture` 统一发射）**：实机连续注入验证发现，一旦第 1 个滚轮脉冲触发 `PAN RACC`，HarmonyOS 会将后续所有连续脉冲以 **60Hz（16ms/帧）平滑流** 发给 `PanGesture.onActionUpdate` 并停止发给 `onTouch`（若只在 `onTouch` 处理会导致 80% 连续脉冲丢失）。因此：
-     - `onTouch` 记录本次单指按下的画布局部坐标，作为整段滚轮手势的缩放锚点。悬停坐标仅用于辅助识别滚轮（落点距光标 ≤6vp 或 `t.id >= 10000`），不覆盖已记录的锚点。可在 `MouseInput` 的 `PanWheelStart` 日志对照两者。
-     - `PanGesture` 将滚轮增量交给 `routeWheel`，浮动时缩放，抓取后发送 `sendScroll`。以 `offsetX === 0 && Math.abs(offsetY) >= 2` 兜底识别刚移动鼠标后的滚动。
+     - `onTouch` 根据落点距光标 ≤6vp 或 `t.id >= 10000` 识别合成的滚轮触摸事件。
+     - `PanGesture` 将滚轮增量交给 `routeWheel`，通过 `sendScroll` 发送到 Mac。以 `offsetX === 0 && Math.abs(offsetY) >= 2` 兜底识别刚移动鼠标后的滚动。
    - **兼容路径（PC 模式 / 触控板）**：同时保留 `onAxisEvent`（过滤 `AxisAction.END`，按步进自适应缩放 `≤2 → 32x`，`>2 → 4x`），并通过 `lastAxisEventTime` 去重。
 
 ### 4.3 macOS 端：满足 WindowServer 窗口拖拽与滚轮识别条件
@@ -118,7 +118,7 @@
   - 通过 `defaults read com.apple.symbolichotkeys` 实证，macOS 对功能键（如 F14 输入法切换 `parameters = (65535, 107, 8388608)`）要求必须携带 **`CGEventFlags.maskSecondaryFn`（`0x800000`）**；小键盘键需携带 **`.maskNumericPad`（`0x200000`）**；方向键需同时携带 `[.maskSecondaryFn, .maskNumericPad]`。
   - 若 `ev.flags = flags` 直接清零，系统快捷键和全局热键监听程序会因标志位不匹配而忽略。现已在 `InputController.swift` 中按按键类型自动补齐固有标志位，并统一使用 `eventSource`。
 - **系统热键兼容**：提供 `Ctrl ↔ ⌘` 互换开关，解决通用蓝牙键盘在 HarmonyOS 上 `Win/Meta` 键容易被系统桌面劫持的问题。
-- **防卡键兜底**：Mac 端通过 `.flagsChanged` 维护 `activeModifiers` 并附加到所有键盘、鼠标点击/拖动与滚轮事件；在 Pad `onPageHide`、`aboutToDisappear`、解锁鼠标及服务端断连时均自动触发 `releaseAllInputs()`。
+- **防卡键兜底**：Mac 端通过 `.flagsChanged` 维护 `activeModifiers` 并附加到所有键盘、鼠标点击/拖动与滚轮事件；在 Pad `onPageHide`、`aboutToDisappear`、窗口失焦及服务端断连时均自动触发 `releaseAllInputs()`。
 
 ---
 

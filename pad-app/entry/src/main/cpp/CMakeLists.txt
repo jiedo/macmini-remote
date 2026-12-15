@@ -17,7 +17,6 @@ target_link_libraries(h264decoder PUBLIC
     libace_napi.z.so
     libhilog_ndk.z.so
     libnative_window.so
-    libnative_window_manager.so
     libnative_media_core.so
     libnative_media_codecbase.so
     libnative_media_vdec.so

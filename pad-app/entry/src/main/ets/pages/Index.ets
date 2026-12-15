@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { KeyboardAvoidMode, router, window } from '@kit.ArkUI';
+import { AnimatorResult, KeyboardAvoidMode, router, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
@@ -188,6 +188,8 @@ struct Index {
   private touchDownX: number = 0;
   private touchDownY: number = 0;
   private touchMoved: boolean = false;
+  private horizontalDrag: boolean = false;
+  private panInertia: AnimatorResult | null = null;
   private touchDownTime: number = 0;
   private lastTapTime: number = 0;
   private lastTapX: number = 0;
@@ -209,20 +211,16 @@ struct Index {
   private lastMouseMoveSent: number = 0;
   private heldMacModifiers: Set<string> = new Set<string>();
   private activeMouseButton: string | null = null;
-  @State mouseCaptured: boolean = false;
   private cursorWindow: window.Window | null = null;
   private mouseVpPerUnit: number = 1;
   private windowWidth: number = 0;
   private windowHeight: number = 0;
   private lastWindowX: number = -1;
   private lastWindowY: number = -1;
-  private capturePress: boolean = false;
   private touchMouseDragging: boolean = false;
   private touchWheelActive: boolean = false;
   private lastHoverX: number = -9999;
   private lastHoverY: number = -9999;
-  private wheelStartX: number = -1;
-  private wheelStartY: number = -1;
   private wheelPanActive: boolean = false;
   private lastWheelPanX: number = 0;
   private lastWheelPanY: number = 0;
@@ -230,6 +228,12 @@ struct Index {
   private lastKeyEventSig: string = '';
 
   aboutToAppear(): void {
+    try {
+      this.cursorWindow = this.getAbilityContext().windowStage.getMainWindowSync();
+      this.cursorWindow.on('windowEvent', this.onCursorWindowEvent);
+    } catch (_e) {
+      hilog.warn(0x0001, 'MouseInput', 'Failed to observe window focus');
+    }
     try {
       this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
     } catch (_e) {
@@ -370,6 +374,7 @@ struct Index {
         if (prevDisplayCount !== this.displays.length
           || prevDesktopW !== this.desktopWidth
           || prevDesktopH !== this.desktopHeight) {
+          this.stopPanInertia();
           this.disableRoiOverlay();
           this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
         }
@@ -487,6 +492,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.cursorWindow?.off('windowEvent', this.onCursorWindowEvent);
+    this.cursorWindow = null;
     this.releaseAllRemoteInputs();
     this.clearLongPressTimer();
     this.clearRoiDebounce();
@@ -513,41 +520,13 @@ struct Index {
     }
   };
 
-  private beginMouseCapture(x: number, y: number): void {
-    this.capturePress = this.isPointInsideVideoRect(x, y);
-  }
-
-  private finishMouseCapture(released: boolean, x: number, y: number): void {
-    const capture = this.capturePress && released && this.isPointInsideVideoRect(x, y);
-    this.capturePress = false;
-    if (!capture) {
-      return;
-    }
-    const win = this.getAbilityContext().windowStage.getMainWindowSync();
-    const result = h264Decoder.setCursorLock(win.getWindowProperties().id, true);
-    if (result !== 0) {
-      this.getUIContext().getPromptAction().showToast({ message: `鼠标锁定失败 (${result})` });
-      return;
-    }
-    win.on('windowEvent', this.onCursorWindowEvent);
-    this.cursorWindow = win;
-    this.mouseCaptured = true;
-    this.focusScreenCanvas();
-  }
-
   private clearHeldInputState(): void {
+    this.stopPanInertia();
     this.lastHoverX = -9999;
     this.lastHoverY = -9999;
     this.mouseVpPerUnit = 1;
     this.lastWindowX = -1;
     this.lastWindowY = -1;
-    this.capturePress = false;
-    if (this.cursorWindow) {
-      this.cursorWindow.off('windowEvent', this.onCursorWindowEvent);
-      h264Decoder.setCursorLock(this.cursorWindow.getWindowProperties().id, false);
-      this.cursorWindow = null;
-    }
-    this.mouseCaptured = false;
     this.heldMacModifiers.clear();
     this.activeMouseButton = null;
     this.touchMouseDragging = false;
@@ -1137,14 +1116,14 @@ struct Index {
   }
 
   private updateEdgePan(event: MouseEvent): void {
-    if (!this.isConnected || this.mouseCaptured || event.action !== MouseAction.Move) {
+    if (!this.isConnected || event.action !== MouseAction.Move) {
       return;
     }
     const prevX = this.lastWindowX;
     const prevY = this.lastWindowY;
     this.lastWindowX = event.x;
     this.lastWindowY = event.y;
-    if (this.capturePress || this.touchWheelActive || this.wheelPanActive || prevX < 0 || prevY < 0 ||
+    if (this.touchWheelActive || this.wheelPanActive || prevX < 0 || prevY < 0 ||
       this.windowWidth <= 0 || this.windowHeight <= 0) {
       return;
     }
@@ -1180,30 +1159,60 @@ struct Index {
     }
   }
 
-  private routeWheel(dx: number, dy: number, x: number, y: number): void {
-    if (this.mouseCaptured) {
-      const dir = this.invertScroll ? 1 : -1;
-      this.client?.sendScroll(dx * dir, dy * dir);
+  private stopPanInertia(): void {
+    this.horizontalDrag = false;
+    if (this.panInertia) {
+      const motion = this.panInertia;
+      this.panInertia = null;
+      motion.cancel();
+      this.scheduleRoiUpdate(80);
+    }
+  }
+
+  private startPanInertia(event: GestureEvent): void {
+    if (!this.horizontalDrag || this.touchWheelActive || this.isTwoFinger || !this.isConnected ||
+      Math.abs(event.velocityX) < 200 || Math.abs(event.velocityX) < Math.abs(event.velocityY)) {
       return;
     }
-    if (dy === 0 || x < 0 || y < 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+    const start = this.screenOffsetX;
+    const limit = Math.max(0, (this.getDrawWidth() * this.screenScale - this.screenViewWidth) / 2);
+    const velocity = Math.max(-5000, Math.min(5000, event.velocityX));
+    const distance = Math.min(limit - start, Math.max(-limit - start, velocity * 0.18));
+    if (Math.abs(distance) < 1) {
       return;
     }
-    const next = Math.min(MAX_SCREEN_SCALE, Math.max(1, this.screenScale * Math.exp(-dy / 240)));
-    if (next === this.screenScale) {
-      return;
-    }
-    // Keep the desktop point under the pointer fixed, even across letterbox margins.
-    const anchor = this.mapScreenPoint(x, y);
-    const delta = next - this.screenScale;
-    this.screenOffsetX -= (anchor[0] - 0.5) * this.getDrawWidth() * delta;
-    this.screenOffsetY -= (anchor[1] - 0.5) * this.getDrawHeight() * delta;
-    this.screenScale = next;
-    this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, next);
-    this.scheduleRoiUpdate(120);
+    // Quadratic easing starts at the release velocity and stops at the target.
+    const motion = this.getUIContext().createAnimator({
+      duration: Math.max(1, Math.round(2000 * distance / velocity)), easing: 'linear', delay: 0,
+      fill: 'forwards', direction: 'normal', iterations: 1, begin: 0, end: 1
+    });
+    this.clearRoiDebounce();
+    this.panInertia = motion;
+    motion.onFrame = (t: number) => {
+      if (this.panInertia === motion) {
+        this.screenOffsetX = start + distance * t * (2 - t);
+      }
+    };
+    motion.onFinish = () => {
+      if (this.panInertia === motion) {
+        this.panInertia = null;
+        this.scheduleRoiUpdate(80);
+      }
+    };
+    motion.play();
+  }
+
+  private routeWheel(dx: number, dy: number): void {
+    this.stopPanInertia();
+    const dir = this.invertScroll ? 1 : -1;
+    this.client?.sendScroll(dx * dir, dy * dir);
   }
 
   private handleScreenTouch(event: TouchEvent): void {
+    const stoppedInertia = this.panInertia !== null;
+    if (event.type === TouchType.Down || event.type === TouchType.Cancel) {
+      this.stopPanInertia();
+    }
     if (event.type === TouchType.Down && this.keyboardFocused) {
       this.dismissKeyboard();
     }
@@ -1212,17 +1221,6 @@ struct Index {
     }
 
     const t = event.touches[0] ?? event.changedTouches[0];
-    // Keep the local touch origin separate from hover and synthetic pan movement.
-    if (!this.wheelPanActive) {
-      if (event.type === TouchType.Down && event.touches.length === 1) {
-        this.wheelStartX = t.x;
-        this.wheelStartY = t.y;
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        this.wheelStartX = -1;
-        this.wheelStartY = -1;
-      }
-    }
-
     // HarmonyOS can deliver wheel axes through touch events.
     const axisV = event.axisVertical ?? 0;
     const axisH = event.axisHorizontal ?? 0;
@@ -1231,9 +1229,7 @@ struct Index {
       const scaleV = Math.abs(axisV) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(axisH) <= 2 ? 32.0 : 4.0;
       hilog.info(0x0001, 'MouseInput', 'TouchAxis v=%{public}s h=%{public}s', axisV.toFixed(2), axisH.toFixed(2));
-      this.routeWheel(axisH * scaleH, axisV * scaleV,
-        this.wheelStartX >= 0 ? this.wheelStartX : (t?.x ?? this.lastHoverX),
-        this.wheelStartY >= 0 ? this.wheelStartY : (t?.y ?? this.lastHoverY));
+      this.routeWheel(axisH * scaleH, axisV * scaleV);
       return;
     }
 
@@ -1247,14 +1243,6 @@ struct Index {
       event.sourceTool === SourceTool.MOUSE ||
       event.sourceTool === 7;
     if (isMouseTool) {
-      if (!this.mouseCaptured) {
-        if (event.type === TouchType.Down) {
-          this.beginMouseCapture(t.x, t.y);
-        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-          this.finishMouseCapture(event.type === TouchType.Up, t.x, t.y);
-        }
-        return;
-      }
       if (this.activeMouseButton !== null) {
         return;
       }
@@ -1410,7 +1398,8 @@ struct Index {
       this.lastTouchY = t.y;
       this.touchDownX = t.x;
       this.touchDownY = t.y;
-      this.touchMoved = false;
+      // A touch that brakes a fling must not click the remote desktop.
+      this.touchMoved = stoppedInertia;
       this.longPressTriggered = false;
       this.touchDownTime = Date.now();
       const pressX = t.x;
@@ -1447,6 +1436,9 @@ struct Index {
         return;
       }
       if (this.touchMoved) {
+        if (dx !== 0) {
+          this.horizontalDrag = true;
+        }
         this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
@@ -1457,7 +1449,7 @@ struct Index {
       }
       const elapsed = Date.now() - this.touchDownTime;
       if (this.touchMoved) {
-        if (this.screenScale > 1.15) {
+        if (this.screenScale > 1.15 && !this.panInertia) {
           this.scheduleRoiUpdate(80);
         }
       } else if (elapsed < 300 && this.isPointInsideVideoRect(t.x, t.y)) {
@@ -1492,7 +1484,9 @@ struct Index {
   }
 
   private handleScreenMouse(event: MouseEvent): void {
-    // Record latest external mouse cursor coordinates for detecting wheel-to-touch events
+    if (this.panInertia) {
+      this.stopPanInertia();
+    }
     this.lastHoverX = event.x;
     this.lastHoverY = event.y;
 
@@ -1504,19 +1498,9 @@ struct Index {
       return;
     }
 
-    // Let floating moves reach the full window, including the area above the canvas.
-    if (!this.mouseCaptured && event.action === MouseAction.Move) {
-      return;
-    }
-    event.stopPropagation();
-
-    if (!this.mouseCaptured) {
-      if (event.action === MouseAction.Press && event.button === MouseButton.Left) {
-        this.beginMouseCapture(event.x, event.y);
-      } else if (event.action === MouseAction.Release || event.action === MouseAction.CANCEL) {
-        this.finishMouseCapture(event.action === MouseAction.Release, event.x, event.y);
-      }
-      return;
+    // Let moves bubble to the window for edge panning.
+    if (event.action !== MouseAction.Move) {
+      event.stopPropagation();
     }
 
     const mapped = this.mapScreenPoint(event.x, event.y);
@@ -1574,7 +1558,7 @@ struct Index {
       this.lastAxisEventTime = Date.now();
       const scaleV = Math.abs(v) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(h) <= 2 ? 32.0 : 4.0;
-      this.routeWheel(h * scaleH, v * scaleV, event.x, event.y);
+      this.routeWheel(h * scaleH, v * scaleV);
     }
   }
 
@@ -1585,15 +1569,10 @@ struct Index {
   private handleMouseWheelPanStart(event: GestureEvent): void {
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
-    if (!this.isConnected || this.capturePress) {
+    if (!this.isConnected) {
       return;
     }
     this.wheelPanActive = true;
-    if (this.wheelStartX < 0 || this.wheelStartY < 0) {
-      const finger = event.fingerList[0];
-      this.wheelStartX = finger ? finger.localX - event.offsetX : this.lastHoverX;
-      this.wheelStartY = finger ? finger.localY - event.offsetY : this.lastHoverY;
-    }
     // Even if mouse moved slightly right before scrolling (missing TouchDown cursor check),
     // a HarmonyOS wheel pan always has exact 0 horizontal offset with non-zero vertical offset.
     if (!this.touchWheelActive && this.isWheelPan(event.offsetX, event.offsetY)) {
@@ -1603,14 +1582,12 @@ struct Index {
     }
     if (this.touchWheelActive && Date.now() - this.lastAxisEventTime >= 40 &&
       (event.offsetX !== 0 || event.offsetY !== 0)) {
-      hilog.info(0x0001, 'MouseInput', 'PanWheelStart anchor=(%{public}s,%{public}s) hover=(%{public}s,%{public}s)',
-        this.wheelStartX.toFixed(1), this.wheelStartY.toFixed(1), this.lastHoverX.toFixed(1), this.lastHoverY.toFixed(1));
-      this.routeWheel(-event.offsetX * 2.2, -event.offsetY * 2.2, this.wheelStartX, this.wheelStartY);
+      this.routeWheel(-event.offsetX * 2.2, -event.offsetY * 2.2);
     }
   }
 
   private handleMouseWheelPanUpdate(event: GestureEvent): void {
-    if (!this.isConnected || this.capturePress) {
+    if (!this.isConnected) {
       return;
     }
     // Skip if onAxisEvent already handled this wheel event
@@ -1642,36 +1619,14 @@ struct Index {
     const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.2;
     if (scrollX !== 0 || scrollY !== 0) {
       const dir = this.touchWheelActive ? -1 : 1;
-      this.routeWheel(scrollX * dir, scrollY * dir, this.wheelStartX, this.wheelStartY);
+      this.routeWheel(scrollX * dir, scrollY * dir);
     }
   }
 
   private handleMouseWheelPanEnd(): void {
+    this.horizontalDrag = false;
     this.wheelPanActive = false;
     this.touchWheelActive = false;
-    this.wheelStartX = -1;
-    this.wheelStartY = -1;
-  }
-
-  // ==================== Top Navigation Bar ====================
-
-  @Builder
-  MouseModeControl() {
-    if (this.isConnected) {
-      Button(this.mouseCaptured ? '解锁鼠标' : '浮动')
-        .height(30)
-        .fontSize(12)
-        .fontColor(this.mouseCaptured ? '#FFFFFF' : '#7DD3FC')
-        .backgroundColor(this.mouseCaptured ? '#0369A1' : '#1E293B')
-        .padding({ left: 10, right: 10 })
-        .onClick(() => {
-          if (this.mouseCaptured) {
-            this.releaseAllRemoteInputs();
-          } else {
-            this.getUIContext().getPromptAction().showToast({ message: '滚轮缩放，靠边平移，左键点击画面抓取鼠标' });
-          }
-        })
-    }
   }
 
   // ==================== Unified Live Screen Canvas ====================
@@ -1825,6 +1780,7 @@ struct Index {
     .backgroundColor('#000000')
     .clip(true)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.stopPanInertia();
       this.screenViewWidth = Number(newVal.width);
       this.screenViewHeight = Number(newVal.height);
       this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
@@ -1842,7 +1798,6 @@ struct Index {
       if (!inside) {
         this.lastHoverX = -9999;
         this.lastHoverY = -9999;
-        this.capturePress = false;
       }
     })
     .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
@@ -1850,7 +1805,10 @@ struct Index {
       PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
         .onActionStart((event: GestureEvent) => this.handleMouseWheelPanStart(event))
         .onActionUpdate((event: GestureEvent) => this.handleMouseWheelPanUpdate(event))
-        .onActionEnd(() => this.handleMouseWheelPanEnd())
+        .onActionEnd((event: GestureEvent) => {
+          this.startPanInertia(event);
+          this.handleMouseWheelPanEnd();
+        })
         .onActionCancel(() => this.handleMouseWheelPanEnd())
     )
   }
@@ -1869,6 +1827,12 @@ struct Index {
   @Builder
   ImmersiveFloatingHud() {
     Row({ space: 8 }) {
+      if (this.isConnected) {
+        Text(`${Math.round(this.screenScale * 100)}%`)
+          .width(36)
+          .fontSize(12)
+          .fontColor('#E2E8F0')
+      }
       Row({ space: 6 }) {
         Circle({ width: 7, height: 7 })
           .fill(this.isConnected ? '#22C55E' : '#F59E0B')
@@ -1887,8 +1851,6 @@ struct Index {
       }
       .padding({ left: 6, right: 4 })
       .onClick(() => this.togglePopover('connection'))
-
-      this.MouseModeControl()
 
       Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
         .height(30)
