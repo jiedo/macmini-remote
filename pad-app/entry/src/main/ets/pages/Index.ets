@@ -142,6 +142,7 @@ struct Index {
   @State roiBW: number = 1;
   @State roiBH: number = 1;
   @State screenViewWidth: number = 1;
+  private initialDesktopPending: boolean = false;
   @State screenViewHeight: number = 1;
   @State desktopX: number = 0;
   @State desktopY: number = 0;
@@ -304,6 +305,7 @@ struct Index {
     });
     this.client = new RemoteClient({
       onConnected: () => {
+        this.initialDesktopPending = true;
         this.isConnected = true;
         this.sshConnecting = false;
         this.sshErrorText = '';
@@ -378,12 +380,16 @@ struct Index {
             height: this.desktopHeight
           }];
         }
-        if (prevDisplayCount !== this.displays.length
+        if (this.initialDesktopPending || prevDisplayCount !== this.displays.length
           || prevDesktopW !== this.desktopWidth
           || prevDesktopH !== this.desktopHeight) {
           this.stopPanInertia();
           this.disableRoiOverlay();
-          this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
+          const offsetX = this.initialDesktopPending
+            ? (this.getDrawWidth() * this.screenScale - this.screenViewWidth) / 2
+            : this.screenOffsetX;
+          this.clampScreenOffset(offsetX, this.screenOffsetY, this.screenScale);
+          this.initialDesktopPending = false;
         }
         let warn = '';
         this.hasPermissionWarn = false;
@@ -1758,21 +1764,35 @@ struct Index {
         }
       } else {
         Column({ space: 8 }) {
-          Text('尚未连接 Mac mini')
+          Text(this.statusText === '未连接' ? '连接 Mac mini' : this.statusText)
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor('#94A3B8')
-          Text('支持外接鼠标绝对定位、物理键盘直通与双指局部高清缩放')
-            .fontSize(12)
-            .fontColor('#475569')
-          Button('打开连接面板')
-            .height(34)
-            .fontSize(13)
-            .backgroundColor('#2563EB')
-            .fontColor('#FFFFFF')
-            .borderRadius(8)
-            .margin({ top: 6 })
-            .onClick(() => this.togglePopover('connection'))
+          Row({ space: 12 }) {
+            ForEach(QUICK_HOSTS, (item: QuickHostItem) => {
+              Button(item.label)
+                .width(96)
+                .height(44)
+                .fontSize(15)
+                .backgroundColor('#2563EB')
+                .borderRadius(10)
+                .onClick(() => this.selectQuickHost(item.address))
+            }, (item: QuickHostItem) => item.address)
+            Button(this.sshConnecting ? '取消 SSH' : 'SSH 隧道')
+              .width(96)
+              .height(44)
+              .fontSize(15)
+              .backgroundColor('#2563EB')
+              .borderRadius(10)
+              .onClick(() => {
+                this.selectSshMode();
+                this.toggleConnect();
+                if (this.sshErrorText.length > 0) {
+                  this.activePopover = 'connection';
+                }
+              })
+          }
+          .margin({ top: 8 })
         }
       }
     }
