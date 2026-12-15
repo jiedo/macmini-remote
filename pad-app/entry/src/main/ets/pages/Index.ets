@@ -2300,7 +2300,66 @@ struct Index {
   // ==================== Popover Panels ====================
 
   @Builder
-  ConnectionPopover() {
+  SettingsTab(name: string, label: string) {
+    Button(label, { type: ButtonType.Normal })
+      .layoutWeight(1)
+      .height(32)
+      .padding({ left: 4, right: 4 })
+      .fontSize(13)
+      .fontColor(this.activePopover === name ? '#FFFFFF' : '#CBD5E1')
+      .backgroundColor(this.activePopover === name ? '#2563EB' : '#1E293B')
+      .borderRadius(8)
+      .onClick(() => {
+        if (this.activePopover !== name) {
+          this.togglePopover(name);
+        }
+      })
+  }
+
+  @Builder
+  SettingsPanel() {
+    Column({ space: 12 }) {
+      Row({ space: 6 }) {
+        this.SettingsTab('connection', '连接与诊断')
+        this.SettingsTab('settings', '画质与键鼠')
+        this.SettingsTab('audio', '语音与音频')
+        Button('✕')
+          .width(32)
+          .height(32)
+          .padding(0)
+          .fontSize(14)
+          .backgroundColor('#1E293B')
+          .fontColor('#CBD5E1')
+          .accessibilityText('关闭设置')
+          .onClick(() => this.closeOverlays())
+      }
+      .width('100%')
+
+      Scroll() {
+        if (this.activePopover === 'connection') {
+          this.ConnectionContent()
+        } else if (this.activePopover === 'audio') {
+          this.AudioContent()
+        } else {
+          this.SettingsContent()
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .align(Alignment.Top)
+    }
+    .width('100%')
+    .height('100%')
+    .constraintSize({ maxWidth: 420, maxHeight: 440 })
+    .padding(14)
+    .backgroundColor('#0F172A')
+    .border({ width: 1, color: '#334155' })
+    .borderRadius(14)
+    .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
+  }
+
+  @Builder
+  ConnectionContent() {
     Column({ space: 12 }) {
       Row() {
         Row({ space: 8 }) {
@@ -2316,14 +2375,6 @@ struct Index {
           .fontSize(11)
           .fontColor('#64748B')
           .margin({ right: 8 })
-        Button('✕')
-          .height(24)
-          .fontSize(11)
-          .backgroundColor('#1E293B')
-          .fontColor('#94A3B8')
-          .borderRadius(6)
-          .padding({ left: 7, right: 7 })
-          .onClick(() => this.closeOverlays())
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -2615,36 +2666,12 @@ struct Index {
       .width('100%')
       .alignItems(VerticalAlign.Center)
     }
-    .width(this.connectionMode === 'ssh' ? 408 : 380)
-    .padding(14)
-    .backgroundColor('#0F172A')
-    .border({ width: 1, color: '#334155' })
-    .borderRadius(14)
-    .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: 31, left: 14 })
+    .width('100%')
   }
 
   @Builder
-  AudioPopover() {
+  AudioContent() {
     Column({ space: 10 }) {
-      Row() {
-        Text('语音与音频转发')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F8FAFC')
-        Blank()
-        Button('✕')
-          .height(24)
-          .fontSize(11)
-          .backgroundColor('#1E293B')
-          .fontColor('#94A3B8')
-          .borderRadius(6)
-          .padding({ left: 7, right: 7 })
-          .onClick(() => this.closeOverlays())
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
       Button(this.pttPressed ? '● 正在转发到 BlackHole...' : '按住说话 (PTT → BlackHole)')
         .width('100%')
         .height(44)
@@ -2689,17 +2716,11 @@ struct Index {
       }
       .width('100%')
     }
-    .width(300)
-    .padding(14)
-    .backgroundColor('#0F172A')
-    .border({ width: 1, color: '#334155' })
-    .borderRadius(14)
-    .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: 33, right: 14 })
+    .width('100%')
   }
 
   @Builder
-  SettingsPopover() {
+  SettingsContent() {
     Column({ space: 12 }) {
       // Section 1: Stream quality
       Column({ space: 8 }) {
@@ -2712,15 +2733,6 @@ struct Index {
           Text(`${this.streamWidth}px · ${this.streamFps}F · ${Math.round(this.streamQuality * 100)}%`)
             .fontSize(11)
             .fontColor('#38BDF8')
-            .margin({ right: 8 })
-          Button('✕')
-            .height(24)
-            .fontSize(11)
-            .backgroundColor('#1E293B')
-            .fontColor('#94A3B8')
-            .borderRadius(6)
-            .padding({ left: 7, right: 7 })
-            .onClick(() => this.closeOverlays())
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -2874,13 +2886,7 @@ struct Index {
       }
       .width('100%')
     }
-    .width(420)
-    .padding(14)
-    .backgroundColor('#0F172A')
-    .border({ width: 1, color: '#334155' })
-    .borderRadius(14)
-    .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: 33, right: 14 })
+    .width('100%')
   }
 
   // ==================== Root Build ====================
@@ -2914,17 +2920,10 @@ struct Index {
 
       // Active Popover (non-blocking: no full-screen backdrop)
       if (this.activePopover.length > 0) {
-        Stack({
-          alignContent: this.activePopover === 'connection' ? Alignment.TopStart : Alignment.TopEnd
-        }) {
-          if (this.activePopover === 'connection') {
-            this.ConnectionPopover()
-          } else if (this.activePopover === 'audio') {
-            this.AudioPopover()
-          } else if (this.activePopover === 'settings') {
-            this.SettingsPopover()
-          }
+        Stack({ alignContent: Alignment.Top }) {
+          this.SettingsPanel()
         }
+        .padding({ top: 32, left: 14, right: 14, bottom: 14 })
         .width('100%')
         .height('100%')
         .hitTestBehavior(HitTestMode.None)
