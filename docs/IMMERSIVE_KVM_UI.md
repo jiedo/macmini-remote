@@ -16,7 +16,7 @@
 
 ### 1.2 设计目标
 1. **专业远程桌面 / KVM 级 UI**：主画布优先、浮层收纳、零布局抖动，统一 Dark Pro 视觉规范。
-2. **沉浸式全屏投屏**：默认使用全屏黑色画布，远程桌面四周留出查看边缘内容的空间。
+2. **沉浸式全屏投屏**：默认使用全屏黑色画布，远程桌面等比铺满画布，超出部分可平移查看。
 3. **完整外接键鼠透传**：支持绝对定位、左/右/中键、原生窗口拖拽、双击/三击、平滑滚轮、长按连发、修饰键+鼠标组合（`⌘+点击`、`⇧+点击`、`⌥+拖拽`）、F13–F20（PrintScreen/ScrollLock/Pause）及完整小键盘区。
 
 ---
@@ -25,14 +25,14 @@
 
 ### 2.1 全屏工具栏
 
-投屏只保留全屏布局。顶部常驻工具栏可直接访问连接、鼠标模式、音频、隐私遮罩、锁屏、文本输入和设置。
+投屏只保留全屏布局。九宫格浮窗第一行显示连接状态与下行速率、缩放比例、设置，第二行为麦克风、拖动手柄、扬声器，第三行为隐私遮罩、键盘、锁屏。
 ### 2.2 无遮罩毛玻璃浮层（Non-blocking Popovers）
 - 「连接与诊断」「语音与音频」「画质与键鼠」三个浮层采用 `Stack` 叠加渲染，**不挤压视频画布高度**。
-- 外层容器采用 `HitTestMode.Transparent`（**不铺全屏遮罩背景**），打开浮层调整画质或光标开关时仍可直接点击顶栏切换面板或直接操作 Mac 画面；每个浮层右上角提供 `✕` 关闭按钮（再次点击对应顶栏按钮也可收起）。
+- 浮层外不铺全屏遮罩，可直接操作未被遮挡的画面。点击浮层右上角的 `✕` 即可关闭。
 
-### 2.3 沉浸式全屏与悬浮胶囊（Immersive Fullscreen）
+### 2.3 沉浸式全屏与九宫格浮窗（Immersive Fullscreen）
 - 配合 [EntryAbility.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/entryability/EntryAbility.ets) 已开启的 `setWindowLayoutFullScreen(true)` 与 `setWindowSystemBarEnable([])`，隐藏应用内所有顶栏、底栏、圆角与边框，纯黑 `#000000` 背景 `100% × 100%` 铺满。
-- **顶部悬浮胶囊（Floating HUD）**：工具栏始终展开，距顶部 8vp，高 42vp。连接后左侧显示当前缩放百分比。
+- **九宫格浮窗（Floating HUD）**：边长 144vp，初始位置为顶部居中。按住中间手柄或浮窗其他位置可拖动，浮窗内的点击不会传给远程桌面。
 - **悬浮文本注入条**：在工具栏点击 `⌨`，于底部居中弹出半透明输入框，方便偶尔调用平板中文/语音输入法整句注入，发送或关闭后自动将焦点还给画布。
 
 ---
@@ -57,7 +57,7 @@
 
 单指快速横滑后，画面沿松手方向减速滑行，到边界即停。滑行中再次按下可停止画面，这次点按不会发送到 Mac。双指缩放以手势中心为锚点，范围为 100%～250%。滚轮合成的首个垂直移动由手势判定，避免同时触发单指平移。
 
-全屏 1 倍时，Mac 合并桌面等比缩放，至少覆盖画布全宽和 95% 的高度。左右和底部不留黑边，顶部最多留出画布高度的 5%。黑边不参与远程输入和 ROI 坐标。以 10:16 的 Pad 为例，18:16 双屏按高度适配、左右平移，切换到 9:16 单屏后按宽度适配、上下平移。最小倍率仍可用鼠标或单指平移。
+全屏 1 倍时，Mac 合并桌面等比缩放，覆盖整个画布，平移到边界时也不预留黑边。以 10:16 的 Pad 为例，18:16 双屏按高度适配、左右平移，切换到 9:16 单屏后按宽度适配、上下平移。最小倍率仍可用鼠标或单指平移。
 
 鼠标推移按应用窗口边界判断，全屏下对应 Pad 屏幕四边，经过黑边不会触发。根据窗口内指针的实际位移与 `rawDeltaX/Y` 估算移动比例，仅将超出边界的位移用于平移，停手即停。实际速度取决于系统鼠标加速和边界处的增量上报。
 
@@ -161,7 +161,7 @@
 | Mac 服务端 | [RemoteServer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/RemoteServer.swift) | 协议扩展、`key_event` / `release_all` / `showsCursor` 路由与断连释放 |
 | MatePad 端 | [Protocol.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/Protocol.ets) / [RemoteClient.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/RemoteClient.ets) | 协议定义与 `sendKeyEvent` / `sendReleaseAll` / `showsCursor` 发送封装 |
 | MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
-| MatePad 端 | [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) | 专业化 Dark Pro UI、无遮罩毛玻璃浮层、沉浸式全屏与悬浮胶囊、平板鼠标/滚轮/键盘完整适配 |
+| MatePad 端 | [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) | 专业化 Dark Pro UI、无遮罩毛玻璃浮层、沉浸式全屏与九宫格浮窗、平板鼠标/滚轮/键盘完整适配 |
 
 ---
 
