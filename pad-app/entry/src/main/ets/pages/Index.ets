@@ -42,7 +42,7 @@ interface RoiRect {
 }
 
 const MAX_DISPLAY_SLOTS: number = 4;
-const FULLSCREEN_BORDER: number = 0.025;
+const FULLSCREEN_TOP_BORDER: number = 0.05;
 const MAX_SCREEN_SCALE: number = 2.5;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
@@ -109,7 +109,6 @@ struct Index {
   // Navigation & overlay states
   // Active popover: '' | 'connection' | 'audio' | 'settings'
   @State activePopover: string = '';
-  @State hudExpanded: boolean = true;
   @State showCommandDock: boolean = false;
   @State showCmdShortcuts: boolean = false;
 
@@ -204,7 +203,6 @@ struct Index {
   private twoFingerPrevMidY: number = 0;
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
-  private hudHideTimer: number = -1;
   private pinchStartScale: number = 1.0;
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
@@ -301,8 +299,6 @@ struct Index {
         this.statusText = this.activeViaSsh ? '已连接 (SSH)' : '已连接';
         if (this.activePopover === 'connection') {
           this.closeOverlays();
-        } else {
-          this.scheduleHudAutoHide(2600);
         }
         this.syncStreamConfig();
       },
@@ -338,8 +334,6 @@ struct Index {
         this.clearRoiDebounce();
         this.resetZoom();
         this.stopAllAudio();
-        this.hudExpanded = true;
-        this.clearHudHideTimer();
       },
       onPrivacyCurtainChange: (enabled: boolean) => {
         this.privacyCurtainOn = enabled;
@@ -495,7 +489,6 @@ struct Index {
   aboutToDisappear(): void {
     this.releaseAllRemoteInputs();
     this.clearLongPressTimer();
-    this.clearHudHideTimer();
     this.clearRoiDebounce();
     this.stopAllAudio();
     this.activeViaSsh = false;
@@ -579,40 +572,13 @@ struct Index {
     }
   }
 
-  private clearHudHideTimer(): void {
-    if (this.hudHideTimer >= 0) {
-      clearTimeout(this.hudHideTimer);
-      this.hudHideTimer = -1;
-    }
-  }
-
-  private scheduleHudAutoHide(delayMs: number = 3500): void {
-    this.clearHudHideTimer();
-    if (!this.isConnected || this.activePopover.length > 0 || this.showCommandDock) {
-      return;
-    }
-    this.hudHideTimer = setTimeout(() => {
-      this.hudHideTimer = -1;
-      if (this.activePopover.length === 0 && !this.showCommandDock && this.isConnected) {
-        this.hudExpanded = false;
-      }
-    }, delayMs);
-  }
-
-  private showImmersiveHud(): void {
-    this.hudExpanded = true;
-    this.scheduleHudAutoHide(3500);
-  }
-
   private toggleCommandDock(): void {
     this.showCommandDock = !this.showCommandDock;
     if (this.showCommandDock) {
       this.activePopover = '';
-      this.clearHudHideTimer();
     } else {
       this.showCmdShortcuts = false;
       this.dismissKeyboard();
-      this.scheduleHudAutoHide(2000);
       setTimeout(() => {
         this.focusScreenCanvas();
       }, 50);
@@ -628,13 +594,11 @@ struct Index {
       this.dismissKeyboard();
     }
     this.activePopover = name;
-    this.clearHudHideTimer();
   }
 
   private closeOverlays(): void {
     this.dismissKeyboard();
     this.activePopover = '';
-    this.scheduleHudAutoHide(2500);
     setTimeout(() => {
       this.focusScreenCanvas();
     }, 40);
@@ -1016,7 +980,6 @@ struct Index {
       this.showCommandDock = false;
       this.showCmdShortcuts = false;
       this.dismissKeyboard();
-      this.scheduleHudAutoHide(2000);
       setTimeout(() => {
         this.focusScreenCanvas();
       }, 60);
@@ -1112,9 +1075,8 @@ struct Index {
 
   private desktopBaseScale(): number {
     const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
-    const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
-    // Cover the viewport with the framed desktop, keeping input in unframed coordinates.
-    return Math.max(sx, sy) / (1 + 2 * FULLSCREEN_BORDER);
+    const sy = Math.max(this.screenViewHeight, 1) * (1 - FULLSCREEN_TOP_BORDER) / this.desktopHeight;
+    return Math.max(sx, sy);
   }
 
   private getDrawWidth(): number {
@@ -1128,18 +1090,17 @@ struct Index {
   private clampScreenOffset(ox: number, oy: number, scale: number): void {
     const width = this.getDrawWidth() * scale;
     const height = this.getDrawHeight() * scale;
-    const borderX = Math.min(width, this.screenViewWidth) * FULLSCREEN_BORDER;
-    const borderY = Math.min(height, this.screenViewHeight) * FULLSCREEN_BORDER;
-    const limitX = Math.max(0, (width - this.screenViewWidth) / 2 + borderX);
-    const limitY = Math.max(0, (height - this.screenViewHeight) / 2 + borderY);
+    const limitX = Math.max(0, (width - this.screenViewWidth) / 2);
+    // A shorter desktop must stay bottom-aligned so all spare space is above it.
+    const limitY = (height - this.screenViewHeight) / 2;
+    const topBorder = this.screenViewHeight * FULLSCREEN_TOP_BORDER;
     this.screenOffsetX = Math.min(Math.max(ox, -limitX), limitX);
-    this.screenOffsetY = Math.min(Math.max(oy, -limitY), limitY);
+    this.screenOffsetY = Math.min(Math.max(oy, -limitY), limitY + topBorder);
   }
 
   private resetZoom(): void {
     this.screenScale = 1.0;
-    this.screenOffsetX = 0;
-    this.screenOffsetY = 0;
+    this.clampScreenOffset(0, 0, this.screenScale);
     this.disableRoiOverlay();
   }
 
@@ -1907,119 +1868,89 @@ struct Index {
 
   @Builder
   ImmersiveFloatingHud() {
-    if (!this.hudExpanded) {
+    Row({ space: 8 }) {
       Row({ space: 6 }) {
-        Button('菜单')
-          .height(30)
-          .fontSize(12)
-          .fontColor('#F8FAFC')
-          .backgroundColor('#0F172A')
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.showImmersiveHud())
-        if (this.mouseCaptured) {
-          this.MouseModeControl()
+        Circle({ width: 7, height: 7 })
+          .fill(this.isConnected ? '#22C55E' : '#F59E0B')
+        if (this.isConnected) {
+          Text(`↓${this.formatBandwidth(this.rxBandwidthBps)}`)
+            .width(54)
+            .textAlign(TextAlign.End)
+            .maxLines(1)
+            .fontSize(11)
+            .fontColor('#E2E8F0')
+        } else {
+          Text(this.statusText)
+            .fontSize(11)
+            .fontColor('#E2E8F0')
         }
       }
-      .margin({ top: 12 })
-    } else {
-      Row({ space: 8 }) {
-        Row({ space: 6 }) {
-          Circle({ width: 7, height: 7 })
-            .fill(this.isConnected ? '#22C55E' : '#F59E0B')
-          if (this.isConnected) {
-            Text(`↓${this.formatBandwidth(this.rxBandwidthBps)}`)
-              .width(54)
-              .textAlign(TextAlign.End)
-              .maxLines(1)
-              .fontSize(11)
-              .fontColor('#E2E8F0')
-          } else {
-            Text(this.statusText)
-              .fontSize(11)
-              .fontColor('#E2E8F0')
-          }
-        }
-        .padding({ left: 6, right: 4 })
-        .onClick(() => this.togglePopover('connection'))
+      .padding({ left: 6, right: 4 })
+      .onClick(() => this.togglePopover('connection'))
 
-        this.MouseModeControl()
+      this.MouseModeControl()
 
-        Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
-          .height(30)
-          .fontSize(13)
-          .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => this.togglePopover('audio'))
+      Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
+        .height(30)
+        .fontSize(13)
+        .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.togglePopover('audio'))
 
-        Button(this.downlinkAudioOn ? '🔊' : '🔇')
-          .height(30)
-          .fontSize(13)
-          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => {
-            this.toggleDownlinkAudio();
-            this.scheduleHudAutoHide(3000);
-          })
+      Button(this.downlinkAudioOn ? '🔊' : '🔇')
+        .height(30)
+        .fontSize(13)
+        .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.toggleDownlinkAudio())
 
-        Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
-          .height(30)
-          .fontSize(13)
-          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => {
-            this.togglePrivacyCurtain();
-            this.scheduleHudAutoHide(3000);
-          })
+      Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
+        .height(30)
+        .fontSize(13)
+        .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.togglePrivacyCurtain())
 
-        Button('🔒')
-          .height(30)
-          .fontSize(13)
-          .backgroundColor('#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => {
-            this.lockRemoteScreen();
-            this.scheduleHudAutoHide(3000);
-          })
+      Button('🔒')
+        .height(30)
+        .fontSize(13)
+        .backgroundColor('#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.lockRemoteScreen())
 
-        Button('⌨')
-          .height(30)
-          .fontSize(14)
-          .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => this.toggleCommandDock())
+      Button('⌨')
+        .height(30)
+        .fontSize(14)
+        .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.toggleCommandDock())
 
-        Button('⚙')
-          .height(30)
-          .fontSize(13)
-          .backgroundColor(this.activePopover === 'settings' ? '#2563EB' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => this.togglePopover('settings'))
-      }
-      .height(42)
-      .padding({ left: 10, right: 10 })
-      .margin({ top: 8 })
-      .backgroundColor('#0F172A')
-      .border({ width: 1, color: '#334155' })
-      .borderRadius(21)
-      .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
-      .onMouse((event: MouseEvent) => {
-        if (event.action === MouseAction.Move) {
-          this.scheduleHudAutoHide(4000);
-        }
-      })
+      Button('⚙')
+        .height(30)
+        .fontSize(13)
+        .backgroundColor(this.activePopover === 'settings' ? '#2563EB' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(15)
+        .padding({ left: 11, right: 11 })
+        .onClick(() => this.togglePopover('settings'))
     }
+    .height(42)
+    .padding({ left: 10, right: 10 })
+    .margin({ top: 8 })
+    .backgroundColor('#0F172A')
+    .border({ width: 1, color: '#334155' })
+    .borderRadius(21)
+    .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
   }
 
   // ==================== Floating Command & Input Dock ====================
