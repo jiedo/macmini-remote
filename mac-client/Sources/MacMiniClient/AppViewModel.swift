@@ -17,7 +17,6 @@ final class AppViewModel: ObservableObject {
     @Published var statusBanner: String?
 
     // Display & Stream
-    @Published var activeDisplayIndex: Int = 0
     @Published var streamSettings: StreamSettings = StreamSettings()
     @Published var bandwidthKBps: Double = 0
     @Published var currentFPS: Int = 0
@@ -35,7 +34,6 @@ final class AppViewModel: ObservableObject {
     @Published var systemShortcutInterceptEnabled: Bool = false
     @Published var accessibilityGranted: Bool = false
     @Published var isFullScreen: Bool = false
-    @Published var showTopToolbarInFullScreen: Bool = false
     @Published var resetZoomTrigger: Int = 0
 
     let client = RemoteClient()
@@ -49,12 +47,21 @@ final class AppViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var bannerClearWorkItem: DispatchWorkItem?
 
-    var currentDisplay: RemoteDisplayInfo {
-        if let displays = serverInfo?.displays,
-           let matched = displays.first(where: { $0.index == activeDisplayIndex }) ?? displays.first {
-            return matched
+    var renderDisplays: [RemoteDisplayInfo] {
+        if let displays = serverInfo?.displays, !displays.isEmpty {
+            return displays
         }
-        return RemoteDisplayInfo(index: 0, name: "主屏", x: 0, y: 0, width: 1920, height: 1080)
+        let bounds = desktopBounds
+        return [
+            RemoteDisplayInfo(
+                index: 0,
+                name: "主屏",
+                x: Int(bounds.origin.x),
+                y: Int(bounds.origin.y),
+                width: Int(bounds.width),
+                height: Int(bounds.height)
+            )
+        ]
     }
 
     var desktopBounds: CGRect {
@@ -98,10 +105,6 @@ final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 self.serverInfo = hello
                 self.privacyCurtainEnabled = hello.privacyCurtain
-                if !hello.displays.contains(where: { $0.index == self.activeDisplayIndex }) {
-                    self.activeDisplayIndex = hello.activeDisplayIndex
-                }
-                self.rendererHub.switchDisplay(to: self.activeDisplayIndex)
                 self.applyStreamConfig()
             }
         }
@@ -139,12 +142,10 @@ final class AppViewModel: ObservableObject {
             self?.client.sendRequestKeyFrame(displayIndex: displayIdx)
         }
 
-        rendererHub.onActiveFrameResolution = { [weak self] w, h, isRoi in
+        rendererHub.onResolutionSummaryChange = { [weak self] summary in
             guard let self else { return }
-            let suffix = isRoi ? " ROI" : ""
-            let text = "\(w)×\(h)\(suffix)"
-            if self.transformState.activeResolutionText != text {
-                self.transformState.activeResolutionText = text
+            if self.transformState.activeResolutionText != summary {
+                self.transformState.activeResolutionText = summary
             }
         }
 
@@ -195,7 +196,6 @@ final class AppViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.isFullScreen = true
-                self?.showTopToolbarInFullScreen = false
             }
             .store(in: &cancellables)
 
@@ -203,7 +203,6 @@ final class AppViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.isFullScreen = false
-                self?.showTopToolbarInFullScreen = false
             }
             .store(in: &cancellables)
     }
@@ -332,7 +331,7 @@ final class AppViewModel: ObservableObject {
         if connectionState.isConnected {
             client.sendReleaseAll()
             if transformState.roiActive {
-                client.sendSetRoi(active: false, displayIndex: activeDisplayIndex, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
+                client.sendSetRoi(active: false, displayIndex: 0, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
             }
         }
         shortcutInterceptor.stop()
@@ -348,25 +347,12 @@ final class AppViewModel: ObservableObject {
         client.sendStreamConfig(screen: true, downlinkAudio: downlinkAudioEnabled, settings: streamSettings)
     }
 
-    func selectDisplay(_ index: Int) {
-        guard index != activeDisplayIndex else { return }
-        if transformState.roiActive {
-            client.sendSetRoi(active: false, displayIndex: activeDisplayIndex, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
-            rendererHub.hideRoi(for: activeDisplayIndex)
-            transformState.roiActive = false
-        }
-        activeDisplayIndex = index
-        transformState.zoomScale = 1.0
-        rendererHub.switchDisplay(to: index)
-        client.sendRequestKeyFrame(displayIndex: index)
-    }
-
     func resetZoom() {
         resetZoomTrigger += 1
     }
 
     func requestKeyFrame() {
-        client.sendRequestKeyFrame(displayIndex: activeDisplayIndex)
+        client.sendRequestKeyFrame(displayIndex: nil)
     }
 
     // MARK: - Audio Controls
@@ -452,10 +438,7 @@ final class AppViewModel: ObservableObject {
         client.sendReleaseAll()
         if kvmCaptureEnabled {
             kvmCaptureEnabled = false
-            showBanner("已通过 ⌃⌥Esc 释放 KVM 键盘捕获（再次点击顶部 KVM 按钮恢复）")
-        }
-        if isFullScreen {
-            showTopToolbarInFullScreen = true
+            showBanner("已通过 ⌃⌥Esc 释放 KVM 键盘捕获（点击悬浮球恢复）")
         }
     }
 

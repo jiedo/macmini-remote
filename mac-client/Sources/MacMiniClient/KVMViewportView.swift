@@ -10,13 +10,14 @@ final class ViewportTransformState: ObservableObject {
 }
 
 /// Manages per-display video layer controllers and routes incoming H.264 packets on the main thread.
+/// All connected displays are rendered simultaneously on a unified multi-display desktop canvas.
 final class VideoRendererHub {
     private var controllers: [Int: DisplayVideoLayerController] = [:]
-    private weak var activeHostView: KVMViewportNSView?
-    private var activeDisplayIndex: Int = 0
+    private weak var hostView: KVMViewportNSView?
+    private var displayResolutions: [Int: (w: Int, h: Int)] = [:]
 
     var onRequestKeyFrame: ((Int) -> Void)?
-    var onActiveFrameResolution: ((Int, Int, Bool) -> Void)?
+    var onResolutionSummaryChange: ((String) -> Void)?
 
     func controller(for displayIndex: Int) -> DisplayVideoLayerController {
         if let existing = controllers[displayIndex] {
@@ -30,17 +31,12 @@ final class VideoRendererHub {
         return ctrl
     }
 
-    func attach(hostView: KVMViewportNSView, displayIndex: Int) {
-        activeHostView = hostView
-        activeDisplayIndex = displayIndex
-        hostView.attachLayerController(controller(for: displayIndex))
-    }
-
-    func switchDisplay(to displayIndex: Int) {
-        activeDisplayIndex = displayIndex
-        if let host = activeHostView {
-            host.attachLayerController(controller(for: displayIndex))
+    func attach(hostView: KVMViewportNSView, displays: [RemoteDisplayInfo]) {
+        self.hostView = hostView
+        let pairs: [(RemoteDisplayInfo, DisplayVideoLayerController)] = displays.map { disp in
+            (disp, controller(for: disp.index))
         }
+        hostView.attachDisplayLayers(pairs)
     }
 
     func enqueue(_ packet: H264VideoPacket) {
@@ -48,8 +44,15 @@ final class VideoRendererHub {
             guard let self else { return }
             let ctrl = self.controller(for: packet.displayIndex)
             ctrl.enqueue(packet)
-            if packet.displayIndex == self.activeDisplayIndex {
-                self.onActiveFrameResolution?(packet.width, packet.height, packet.isRoi)
+            if packet.isRoi {
+                self.onResolutionSummaryChange?("\(packet.width)×\(packet.height) ROI")
+            } else {
+                self.displayResolutions[packet.displayIndex] = (packet.width, packet.height)
+                let summary = self.displayResolutions
+                    .sorted { $0.key < $1.key }
+                    .map { "\($0.value.w)×\($0.value.h)" }
+                    .joined(separator: " + ")
+                self.onResolutionSummaryChange?(summary)
             }
         }
     }
@@ -60,9 +63,19 @@ final class VideoRendererHub {
         }
     }
 
+    func hideAllRoi() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for ctrl in self.controllers.values {
+                ctrl.hideRoi()
+            }
+        }
+    }
+
     func resetAll() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.displayResolutions.removeAll()
             for ctrl in self.controllers.values {
                 ctrl.reset()
             }
@@ -70,38 +83,35 @@ final class VideoRendererHub {
     }
 }
 
-/// High-performance AppKit viewport hosting the hardware H.264 AVSampleBufferDisplayLayer,
-/// absolute pointer mapping, MacBook trackpad smooth scrolling & pinch-to-zoom ROI, and KVM keyboard capture.
+/// High-performance AppKit viewport hosting all remote displays simultaneously on a unified
+/// multi-display desktop canvas, with hardware H.264 decoding, cross-display pointer mapping,
+/// MacBook trackpad smooth scrolling & pinch-to-zoom ROI, and KVM keyboard capture.
 final class KVMViewportNSView: NSView {
     weak var client: RemoteClient?
+    weak var rendererHub: VideoRendererHub?
     var transformState: ViewportTransformState?
 
-    var currentDisplay: RemoteDisplayInfo = RemoteDisplayInfo(index: 0, name: "主屏", x: 0, y: 0, width: 1920, height: 1080) {
-        didSet {
-            if oldValue != currentDisplay {
-                resetZoom(sendRoiOff: false)
-                needsLayout = true
-            }
-        }
-    }
+    var displays: [RemoteDisplayInfo] = [
+        RemoteDisplayInfo(index: 0, name: "主屏", x: 0, y: 0, width: 1920, height: 1080)
+    ]
     var desktopBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     var kvmCaptureEnabled: Bool = true
     var onEscapeHatch: (() -> Void)?
-    var onTopEdgeHover: ((Bool) -> Void)?
 
-    private weak var layerController: DisplayVideoLayerController?
+    private var attachedLayers: [(display: RemoteDisplayInfo, controller: DisplayVideoLayerController)] = []
     private var trackingArea: NSTrackingArea?
     private var localKeyMonitor: Any?
 
-    // Zoom & pan state
+    // Zoom & pan state (applied across the unified multi-display desktop)
     private var zoomScale: CGFloat = 1.0
     private var panOffset: CGPoint = .zero
     private var roiDebounceWorkItem: DispatchWorkItem?
     private var isRoiSentActive: Bool = false
+    private var lastRoiDisplayIndex: Int?
+    private var lastRoiRect: CGRect = .zero
 
     // Mouse move throttling (~120Hz)
     private var lastMouseMoveSentAt: CFAbsoluteTime = 0
-    private var lastTopHoverState: Bool = false
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -124,15 +134,22 @@ final class KVMViewportNSView: NSView {
         roiDebounceWorkItem?.cancel()
     }
 
-    func attachLayerController(_ controller: DisplayVideoLayerController) {
-        if layerController === controller {
-            layoutVideoLayers()
-            return
+    func attachDisplayLayers(_ pairs: [(RemoteDisplayInfo, DisplayVideoLayerController)]) {
+        // Remove any previous layers not in the new set
+        let newControllers = Set(pairs.map { ObjectIdentifier($0.1) })
+        for existing in attachedLayers {
+            if !newControllers.contains(ObjectIdentifier(existing.controller)) {
+                existing.controller.containerLayer.removeFromSuperlayer()
+            }
         }
-        layerController?.containerLayer.removeFromSuperlayer()
-        layerController = controller
+
+        attachedLayers = pairs
         if let rootLayer = self.layer {
-            rootLayer.addSublayer(controller.containerLayer)
+            for (_, ctrl) in pairs {
+                if ctrl.containerLayer.superlayer !== rootLayer {
+                    rootLayer.addSublayer(ctrl.containerLayer)
+                }
+            }
         }
         updateBackingScale()
         layoutVideoLayers()
@@ -153,7 +170,9 @@ final class KVMViewportNSView: NSView {
     private func updateBackingScale() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         layer?.contentsScale = scale
-        layerController?.updateBackingScale(scale)
+        for item in attachedLayers {
+            item.controller.updateBackingScale(scale)
+        }
     }
 
     override func updateTrackingAreas() {
@@ -176,23 +195,16 @@ final class KVMViewportNSView: NSView {
         layoutVideoLayers()
     }
 
-    // MARK: - Geometry & Zoom / ROI
+    // MARK: - Unified Multi-Display Geometry & Zoom / ROI
 
-    private func baseFittedRect() -> CGRect {
+    private func baseDesktopRect() -> CGRect {
         let viewW = max(bounds.width, 1)
         let viewH = max(bounds.height, 1)
-        let aspect = currentDisplay.aspectRatio
-        let viewAspect = viewW / viewH
-
-        let fitW: CGFloat
-        let fitH: CGFloat
-        if viewAspect > aspect {
-            fitH = viewH
-            fitW = fitH * aspect
-        } else {
-            fitW = viewW
-            fitH = fitW / aspect
-        }
+        let deskW = max(desktopBounds.width, 1)
+        let deskH = max(desktopBounds.height, 1)
+        let scale = min(viewW / deskW, viewH / deskH)
+        let fitW = deskW * scale
+        let fitH = deskH * scale
         return CGRect(
             x: (viewW - fitW) * 0.5,
             y: (viewH - fitH) * 0.5,
@@ -201,8 +213,8 @@ final class KVMViewportNSView: NSView {
         )
     }
 
-    private func currentVideoRect() -> CGRect {
-        let base = baseFittedRect()
+    private func currentDesktopRect() -> CGRect {
+        let base = baseDesktopRect()
         let scaledW = base.width * zoomScale
         let scaledH = base.height * zoomScale
         let x = (bounds.width - scaledW) * 0.5 + panOffset.x
@@ -211,7 +223,7 @@ final class KVMViewportNSView: NSView {
     }
 
     private func clampPanOffset() {
-        let base = baseFittedRect()
+        let base = baseDesktopRect()
         let scaledW = base.width * zoomScale
         let scaledH = base.height * zoomScale
         let maxPanX = max(0, (scaledW - bounds.width) * 0.5)
@@ -222,12 +234,31 @@ final class KVMViewportNSView: NSView {
 
     private func layoutVideoLayers() {
         clampPanOffset()
-        guard let ctrl = layerController else { return }
+        let deskRect = currentDesktopRect()
+        let union = desktopBounds
+        let unionW = max(union.width, 1)
+        let unionH = max(union.height, 1)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ctrl.containerLayer.frame = bounds
+        for item in attachedLayers {
+            let d = item.display
+            let rx = (CGFloat(d.x) - union.minX) / unionW
+            let ry = (CGFloat(d.y) - union.minY) / unionH
+            let rw = CGFloat(max(d.width, 1)) / unionW
+            let rh = CGFloat(max(d.height, 1)) / unionH
+
+            let dispRectInView = CGRect(
+                x: deskRect.minX + rx * deskRect.width,
+                y: deskRect.minY + ry * deskRect.height,
+                width: rw * deskRect.width,
+                height: rh * deskRect.height
+            )
+
+            item.controller.containerLayer.frame = bounds
+            item.controller.layout(videoRect: dispRectInView)
+        }
         CATransaction.commit()
-        ctrl.layout(videoRect: currentVideoRect())
     }
 
     func resetZoom(sendRoiOff: Bool = true) {
@@ -237,11 +268,18 @@ final class KVMViewportNSView: NSView {
         transformState?.zoomScale = 1.0
         roiDebounceWorkItem?.cancel()
         if sendRoiOff && isRoiSentActive {
-            isRoiSentActive = false
-            transformState?.roiActive = false
-            layerController?.hideRoi()
-            client?.sendSetRoi(active: false, displayIndex: currentDisplay.index, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            disableRoi()
         }
+    }
+
+    private func disableRoi() {
+        let prevIdx = lastRoiDisplayIndex ?? 0
+        isRoiSentActive = false
+        lastRoiDisplayIndex = nil
+        lastRoiRect = .zero
+        transformState?.roiActive = false
+        rendererHub?.hideAllRoi()
+        client?.sendSetRoi(active: false, displayIndex: prevIdx, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
     private func scheduleRoiUpdate() {
@@ -249,45 +287,104 @@ final class KVMViewportNSView: NSView {
 
         if zoomScale <= 1.08 {
             if isRoiSentActive {
-                isRoiSentActive = false
-                transformState?.roiActive = false
-                layerController?.hideRoi()
-                client?.sendSetRoi(active: false, displayIndex: currentDisplay.index, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
+                disableRoi()
             }
             return
         }
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            let videoRect = self.currentVideoRect()
-            guard videoRect.width > 1, videoRect.height > 1 else { return }
-
-            let visibleInVideo = videoRect.intersection(self.bounds)
-            guard !visibleInVideo.isEmpty else { return }
-
-            let nx = min(max((visibleInVideo.minX - videoRect.minX) / videoRect.width, 0.0), 0.95)
-            let ny = min(max((visibleInVideo.minY - videoRect.minY) / videoRect.height, 0.0), 0.95)
-            let nw = min(max(visibleInVideo.width / videoRect.width, 0.05), 1.0 - nx)
-            let nh = min(max(visibleInVideo.height / videoRect.height, 0.05), 1.0 - ny)
-
-            // Add a small 4% margin around the visible viewport so subtle pans stay crisp
-            let padX = nw * 0.04
-            let padY = nh * 0.04
-            let rx = max(0.0, nx - padX)
-            let ry = max(0.0, ny - padY)
-            let rw = min(1.0 - rx, nw + padX * 2)
-            let rh = min(1.0 - ry, nh + padY * 2)
-
-            self.isRoiSentActive = true
-            self.transformState?.roiActive = true
-            self.client?.sendSetRoi(
-                active: true,
-                displayIndex: self.currentDisplay.index,
-                rect: CGRect(x: rx, y: ry, width: rw, height: rh)
-            )
+            self?.sendVisibleRoiIfNeeded()
         }
         roiDebounceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    /// Mirrors pad-app's multi-display ROI selection: picks the display with the largest visible
+    /// intersection area in the zoomed viewport and requests 1:1 Retina ROI for that region.
+    private func sendVisibleRoiIfNeeded() {
+        let deskRect = currentDesktopRect()
+        guard deskRect.width > 1, deskRect.height > 1 else { return }
+
+        let visibleInDesk = deskRect.intersection(bounds)
+        guard !visibleInDesk.isEmpty else {
+            if isRoiSentActive { disableRoi() }
+            return
+        }
+
+        let union = desktopBounds
+        let visDeskMinX = union.minX + ((visibleInDesk.minX - deskRect.minX) / deskRect.width) * union.width
+        let visDeskMinY = union.minY + ((visibleInDesk.minY - deskRect.minY) / deskRect.height) * union.height
+        let visDeskMaxX = union.minX + ((visibleInDesk.maxX - deskRect.minX) / deskRect.width) * union.width
+        let visDeskMaxY = union.minY + ((visibleInDesk.maxY - deskRect.minY) / deskRect.height) * union.height
+        let visDesktopRect = CGRect(
+            x: visDeskMinX,
+            y: visDeskMinY,
+            width: max(visDeskMaxX - visDeskMinX, 0),
+            height: max(visDeskMaxY - visDeskMinY, 0)
+        )
+
+        var bestDisplay: RemoteDisplayInfo?
+        var bestIntersection: CGRect = .null
+        var bestArea: CGFloat = 0
+
+        for disp in displays {
+            let inter = visDesktopRect.intersection(disp.frame)
+            if !inter.isNull && !inter.isEmpty {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestDisplay = disp
+                    bestIntersection = inter
+                }
+            }
+        }
+
+        guard let targetDisp = bestDisplay, bestArea > 0 else {
+            if isRoiSentActive { disableRoi() }
+            return
+        }
+
+        let dispW = max(targetDisp.frame.width, 1)
+        let dispH = max(targetDisp.frame.height, 1)
+        let visX = (bestIntersection.minX - targetDisp.frame.minX) / dispW
+        let visY = (bestIntersection.minY - targetDisp.frame.minY) / dispH
+        let visW = max(bestIntersection.width / dispW, 0.05)
+        let visH = max(bestIntersection.height / dispH, 0.05)
+
+        let padX = visW * 0.08
+        let padY = visH * 0.08
+        let rx = min(max(visX - padX, 0.0), 0.94)
+        let ry = min(max(visY - padY, 0.0), 0.94)
+        let right = min(max(visX + visW + padX, rx + 0.06), 1.0)
+        let bottom = min(max(visY + visH + padY, ry + 0.06), 1.0)
+        let rw = right - rx
+        let rh = bottom - ry
+
+        if rw >= 0.95 && rh >= 0.95 {
+            if isRoiSentActive { disableRoi() }
+            return
+        }
+
+        let newRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+        if isRoiSentActive, lastRoiDisplayIndex == targetDisp.index {
+            let dx = abs(newRect.origin.x - lastRoiRect.origin.x)
+            let dy = abs(newRect.origin.y - lastRoiRect.origin.y)
+            let dw = abs(newRect.width - lastRoiRect.width)
+            let dh = abs(newRect.height - lastRoiRect.height)
+            if dx < rw * 0.03 && dy < rh * 0.03 && dw < rw * 0.05 && dh < rh * 0.05 {
+                return
+            }
+        }
+
+        if let prevIdx = lastRoiDisplayIndex, prevIdx != targetDisp.index {
+            rendererHub?.hideRoi(for: prevIdx)
+        }
+
+        isRoiSentActive = true
+        lastRoiDisplayIndex = targetDisp.index
+        lastRoiRect = newRect
+        transformState?.roiActive = true
+        client?.sendSetRoi(active: true, displayIndex: targetDisp.index, rect: newRect)
     }
 
     // MARK: - Trackpad Pinch-to-Zoom & Smooth Scroll
@@ -299,12 +396,12 @@ final class KVMViewportNSView: NSView {
         guard abs(newScale - oldScale) > 0.0005 else { return }
 
         // Keep the point under the cursor fixed while zooming
-        let oldRect = currentVideoRect()
+        let oldRect = currentDesktopRect()
         let relX = oldRect.width > 0 ? (anchor.x - oldRect.minX) / oldRect.width : 0.5
         let relY = oldRect.height > 0 ? (anchor.y - oldRect.minY) / oldRect.height : 0.5
 
         zoomScale = newScale
-        let base = baseFittedRect()
+        let base = baseDesktopRect()
         let newW = base.width * zoomScale
         let newH = base.height * zoomScale
         let desiredMinX = anchor.x - relX * newW
@@ -320,7 +417,7 @@ final class KVMViewportNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // When zoomed in, holding Option + two-finger scroll pans the zoomed viewport
+        // When zoomed in, holding Option + two-finger scroll pans the zoomed multi-display viewport
         if zoomScale > 1.05 && event.modifierFlags.contains(.option) {
             let mult: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
             panOffset.x += event.scrollingDeltaX * mult
@@ -334,7 +431,6 @@ final class KVMViewportNSView: NSView {
         let dx: Double
         let dy: Double
         if event.hasPreciseScrollingDeltas {
-            // Trackpad precise pixel deltas -> scale gently for server's 120Hz smooth-scroll interpolator
             dx = Double(event.scrollingDeltaX) * 0.35
             dy = Double(event.scrollingDeltaY) * 0.35
         } else {
@@ -346,7 +442,7 @@ final class KVMViewportNSView: NSView {
         }
     }
 
-    // MARK: - Pointer Coordinate Mapping & Mouse Events
+    // MARK: - Unified Cross-Display Pointer Mapping & Mouse Events
 
     private func sendAbsoluteCursor(for event: NSEvent, force: Bool) {
         let now = CFAbsoluteTimeGetCurrent()
@@ -355,25 +451,11 @@ final class KVMViewportNSView: NSView {
         }
 
         let pt = convert(event.locationInWindow, from: nil)
-        let isNearTop = pt.y <= 36
-        if isNearTop != lastTopHoverState {
-            lastTopHoverState = isNearTop
-            onTopEdgeHover?(isNearTop)
-        }
+        let deskRect = currentDesktopRect()
+        guard deskRect.width > 1, deskRect.height > 1 else { return }
 
-        let videoRect = currentVideoRect()
-        guard videoRect.width > 1, videoRect.height > 1 else { return }
-
-        let localNx = min(max((pt.x - videoRect.minX) / videoRect.width, 0.0), 1.0)
-        let localNy = min(max((pt.y - videoRect.minY) / videoRect.height, 0.0), 1.0)
-
-        let dispFrame = currentDisplay.frame
-        let globalX = dispFrame.minX + localNx * dispFrame.width
-        let globalY = dispFrame.minY + localNy * dispFrame.height
-
-        let union = desktopBounds
-        let globalNx = min(max((globalX - union.minX) / max(union.width, 1), 0.0), 1.0)
-        let globalNy = min(max((globalY - union.minY) / max(union.height, 1), 0.0), 1.0)
+        let globalNx = min(max((pt.x - deskRect.minX) / deskRect.width, 0.0), 1.0)
+        let globalNy = min(max((pt.y - deskRect.minY) / deskRect.height, 0.0), 1.0)
 
         lastMouseMoveSentAt = now
         client?.sendMouseAbs(nx: Double(globalNx), ny: Double(globalNy))
@@ -518,16 +600,16 @@ struct KVMViewportRepresentable: NSViewRepresentable {
     let client: RemoteClient
     let rendererHub: VideoRendererHub
     let transformState: ViewportTransformState
-    let display: RemoteDisplayInfo
+    let displays: [RemoteDisplayInfo]
     let desktopBounds: CGRect
     let kvmCaptureEnabled: Bool
     let resetZoomTrigger: Int
     let onEscapeHatch: () -> Void
-    let onTopEdgeHover: (Bool) -> Void
 
     final class Coordinator {
         var lastResetTrigger: Int = 0
-        var lastDisplayIndex: Int = -1
+        var lastDisplays: [RemoteDisplayInfo] = []
+        var lastDesktopBounds: CGRect = .zero
     }
 
     func makeCoordinator() -> Coordinator {
@@ -537,30 +619,32 @@ struct KVMViewportRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> KVMViewportNSView {
         let view = KVMViewportNSView(frame: .zero)
         view.client = client
+        view.rendererHub = rendererHub
         view.transformState = transformState
-        view.currentDisplay = display
+        view.displays = displays
         view.desktopBounds = desktopBounds
         view.kvmCaptureEnabled = kvmCaptureEnabled
         view.onEscapeHatch = onEscapeHatch
-        view.onTopEdgeHover = onTopEdgeHover
-        rendererHub.attach(hostView: view, displayIndex: display.index)
-        context.coordinator.lastDisplayIndex = display.index
+        rendererHub.attach(hostView: view, displays: displays)
+        context.coordinator.lastDisplays = displays
+        context.coordinator.lastDesktopBounds = desktopBounds
         context.coordinator.lastResetTrigger = resetZoomTrigger
         return view
     }
 
     func updateNSView(_ nsView: KVMViewportNSView, context: Context) {
         nsView.client = client
+        nsView.rendererHub = rendererHub
         nsView.transformState = transformState
-        nsView.currentDisplay = display
+        nsView.displays = displays
         nsView.desktopBounds = desktopBounds
         nsView.kvmCaptureEnabled = kvmCaptureEnabled
         nsView.onEscapeHatch = onEscapeHatch
-        nsView.onTopEdgeHover = onTopEdgeHover
 
-        if context.coordinator.lastDisplayIndex != display.index {
-            context.coordinator.lastDisplayIndex = display.index
-            rendererHub.attach(hostView: nsView, displayIndex: display.index)
+        if context.coordinator.lastDisplays != displays || context.coordinator.lastDesktopBounds != desktopBounds {
+            context.coordinator.lastDisplays = displays
+            context.coordinator.lastDesktopBounds = desktopBounds
+            rendererHub.attach(hostView: nsView, displays: displays)
         }
         if context.coordinator.lastResetTrigger != resetZoomTrigger {
             context.coordinator.lastResetTrigger = resetZoomTrigger
