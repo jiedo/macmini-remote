@@ -5,8 +5,10 @@ export interface QuickHostItem {
   address: string;
 }
 
+export const OFFICE_HOST_ADDRESS: string = '192.168.31.30:8765';
+
 export const QUICK_HOSTS: QuickHostItem[] = [
-  { label: '办公室', address: '192.168.31.30:8765' },
+  { label: '办公室', address: OFFICE_HOST_ADDRESS },
   { label: '外出', address: '192.168.0.158:8765' }
 ];
 

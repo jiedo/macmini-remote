@@ -22,9 +22,15 @@ import {
 import { SshTunnelService } from '../services/SshTunnelService';
 
 import { AudioSettings } from '../components/AudioSettings';
-import { ConnectionSettings, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
+import { ConnectionSettings, OFFICE_HOST_ADDRESS, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
 import { FloatingHud } from '../components/FloatingHud';
-import { StreamSettings, StreamQualityPreset } from '../components/StreamSettings';
+import {
+  BALANCED_STREAM_PRESET,
+  SSH_STREAM_PRESET,
+  StreamQualityPreset,
+  StreamSettings,
+  ULTRA_STREAM_PRESET
+} from '../components/StreamSettings';
 
 interface RoiRect {
   displayIndex: number;
@@ -104,11 +110,11 @@ struct Index {
   @State invertScroll: boolean = false;
   @State swapCtrlCmd: boolean = false;
 
-  // Pad-controlled stream quality & bandwidth states
-  @State streamMode: string = 'balanced';
-  @State streamWidth: number = 1280;
-  @State streamFps: number = 4;
-  @State streamQuality: number = 0.60;
+  // Pad-controlled stream quality & bandwidth states (default to office LAN ultra preset)
+  @State streamMode: string = ULTRA_STREAM_PRESET.id;
+  @State streamWidth: number = ULTRA_STREAM_PRESET.width;
+  @State streamFps: number = ULTRA_STREAM_PRESET.fps;
+  @State streamQuality: number = ULTRA_STREAM_PRESET.quality;
 
   // Text input states
   @State keyboardFocused: boolean = false;
@@ -550,11 +556,27 @@ struct Index {
     this.sshPortText = `${profile.port}`;
     this.sshRemotePortText = `${profile.remotePort}`;
     this.persistSshProfile();
+    this.applyStreamPresetState(SSH_STREAM_PRESET);
     this.sshErrorText = '';
     this.activeViaSsh = true;
     this.sshConnecting = true;
     this.statusText = '建立 SSH 隧道...';
     this.sshTunnel?.start(profile);
+  }
+
+  private applyStreamPresetState(preset: StreamQualityPreset): void {
+    this.streamMode = preset.id;
+    this.streamWidth = preset.width;
+    this.streamFps = preset.fps;
+    this.streamQuality = preset.quality;
+  }
+
+  private applyDefaultQualityForDirectHost(address: string): void {
+    if (address.trim() === OFFICE_HOST_ADDRESS) {
+      this.applyStreamPresetState(ULTRA_STREAM_PRESET);
+    } else if (this.streamMode === ULTRA_STREAM_PRESET.id) {
+      this.applyStreamPresetState(BALANCED_STREAM_PRESET);
+    }
   }
 
   private toggleConnect(): void {
@@ -568,6 +590,7 @@ struct Index {
     } else {
       this.activeViaSsh = false;
       this.sshTunnel?.stop();
+      this.applyDefaultQualityForDirectHost(this.serverAddress);
       this.statusText = '连接中...';
       this.client?.connect(this.serverAddress);
     }
@@ -583,6 +606,7 @@ struct Index {
       return;
     }
     this.serverAddress = target;
+    this.applyDefaultQualityForDirectHost(target);
     if (this.isConnected || this.sshConnecting || this.activeViaSsh) {
       this.disconnectAll('连接中...');
     }

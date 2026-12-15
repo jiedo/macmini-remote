@@ -8,17 +8,41 @@ export interface StreamQualityPreset {
   quality: number;
 }
 
-const STREAM_PRESETS: StreamQualityPreset[] = [
+export const BALANCED_STREAM_PRESET: StreamQualityPreset = {
+  id: 'balanced',
+  label: '均衡',
+  width: 1280,
+  fps: 4,
+  quality: 0.60
+};
+
+export const SSH_STREAM_PRESET: StreamQualityPreset = {
+  id: 'ssh_hd',
+  label: '清晰',
+  width: 1600,
+  fps: 4,
+  quality: 0.60
+};
+
+export const ULTRA_STREAM_PRESET: StreamQualityPreset = {
+  id: 'ultra',
+  label: '超清',
+  width: 1600,
+  fps: 30,
+  quality: 0.90
+};
+
+export const STREAM_PRESETS: StreamQualityPreset[] = [
   { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.45 },
-  { id: 'clear1fps', label: '1F清晰', width: 1280, fps: 1, quality: 0.60 },
-  { id: 'balanced', label: '均衡', width: 1280, fps: 4, quality: 0.60 },
-  { id: 'smooth', label: '流畅', width: 1280, fps: 15, quality: 0.60 },
-  { id: 'hd', label: '高清流畅', width: 1600, fps: 15, quality: 0.60 }
+  BALANCED_STREAM_PRESET,
+  SSH_STREAM_PRESET,
+  { id: 'hd', label: '高清流畅', width: 1600, fps: 15, quality: 0.60 },
+  ULTRA_STREAM_PRESET
 ];
 
 const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920];
-const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15];
-const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75];
+const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15, 30];
+const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75, 0.90];
 
 @Component
 export struct StreamSettings {
@@ -53,7 +77,7 @@ export struct StreamSettings {
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        Row({ space: 5 }) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
           ForEach(STREAM_PRESETS, (preset: StreamQualityPreset) => {
             Button(preset.label)
               .height(28)
@@ -62,6 +86,7 @@ export struct StreamSettings {
               .fontColor('#F8FAFC')
               .borderRadius(6)
               .padding({ left: 8, right: 8 })
+              .margin({ right: 5, bottom: 4 })
               .onClick(() => this.selectStreamPreset(preset))
           }, (preset: StreamQualityPreset) => preset.id)
         }
