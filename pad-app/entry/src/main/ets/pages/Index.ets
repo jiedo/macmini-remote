@@ -2849,24 +2849,25 @@ struct Index {
       .height('100%')
       .backgroundColor('#000000')
 
-      // Immersive Top Floating HUD
+      // Only the visible controls should intercept input over the canvas.
       Row() {
         this.ImmersiveFloatingHud()
       }
       .width('100%')
       .justifyContent(FlexAlign.Center)
-      .hitTestBehavior(HitTestMode.Transparent)
+      .hitTestBehavior(HitTestMode.None)
 
       // Floating Command & Text Input Dock
       if (this.showCommandDock) {
         Column() {
           Blank()
+            .hitTestBehavior(HitTestMode.None)
           this.FloatingCommandDock()
         }
         .width('100%')
         .height('100%')
         .alignItems(HorizontalAlign.Center)
-        .hitTestBehavior(HitTestMode.Transparent)
+        .hitTestBehavior(HitTestMode.None)
       }
 
       // Active Popover (non-blocking: no full-screen backdrop)
@@ -2884,7 +2885,7 @@ struct Index {
         }
         .width('100%')
         .height('100%')
-        .hitTestBehavior(HitTestMode.Transparent)
+        .hitTestBehavior(HitTestMode.None)
       }
     }
     .width('100%')
