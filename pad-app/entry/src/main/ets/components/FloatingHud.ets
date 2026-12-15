@@ -8,7 +8,7 @@ const HUD_SIZE: number = 144;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET: number = (HUD_SIZE - HUD_COMPACT_SIZE) / 2;
 const KEY_PANEL_WIDTH: number = 600;
-const DOCK_ROW_HEIGHT: number = 42 + 2 * (8 + 1);
+const KEY_PANEL_HEIGHT: number = 38 + 8 + 38 + 8 + 42 + 2 * (8 + 1);
 
 @Component
 export struct FloatingHud {
@@ -113,7 +113,7 @@ export struct FloatingHud {
   private hudTop(height: number): number {
     if (this.showCommandDock && this.hudExpanded) {
       // Reserve the floating key panel below the HUD, its gap and bottom margin.
-      height -= 8 + DOCK_ROW_HEIGHT + 38 + 8 + 8;
+      height -= 8 + KEY_PANEL_HEIGHT + 8;
     }
     return this.hudPosition(this.hudY, height);
   }

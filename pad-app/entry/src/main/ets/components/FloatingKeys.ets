@@ -13,10 +13,16 @@ const QUICK_CMD_SHORTCUTS: ShortcutItem[] = [
   { label: '⌘V', code: 'v', modifiers: ['cmd'] },
   { label: '⌘Z', code: 'z', modifiers: ['cmd'] },
   { label: '⌘S', code: 's', modifiers: ['cmd'] },
-  { label: '⌘A', code: 'a', modifiers: ['cmd'] },
+  { label: '⌘A', code: 'a', modifiers: ['cmd'] }
+];
+
+const ZOOM_SHORTCUTS: ShortcutItem[] = [
   { label: '⌘-', code: '-', modifiers: ['cmd'] },
   { label: '⌘0', code: '0', modifiers: ['cmd'] },
-  { label: '⌘+', code: '=', modifiers: ['cmd'] },
+  { label: '⌘+', code: '=', modifiers: ['cmd'] }
+];
+
+const FUNCTION_KEYS: ShortcutItem[] = [
   { label: 'F13', code: 'f13', modifiers: [] },
   { label: 'F14', code: 'f14', modifiers: [] },
   { label: 'F15', code: 'f15', modifiers: [] },
@@ -29,22 +35,27 @@ export struct FloatingKeys {
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
   @Require rightClick: () => void = () => {};
 
+  @Builder
+  ShortcutButton(item: ShortcutItem) {
+    Button(item.label)
+      .height(38)
+      .fontSize(14)
+      .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
+      .backgroundColor(item.accent ? '#1D4ED8' : '#1E293B')
+      .fontColor('#F8FAFC')
+      .border({ width: 1, color: item.accent ? '#3B82F6' : '#334155' })
+      .borderRadius(10)
+      .padding({ left: 10, right: 10 })
+      .onClick(() => this.sendKey(item.code, item.modifiers))
+  }
+
   build() {
     Column({ space: 8 }) {
-      // Secondary Row: Mac Cmd Shortcuts (always visible)
+      // Row 1: Mac Cmd Shortcuts
       Scroll() {
         Row({ space: 6 }) {
           ForEach(QUICK_CMD_SHORTCUTS, (item: ShortcutItem) => {
-            Button(item.label)
-              .height(38)
-              .fontSize(14)
-              .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
-              .backgroundColor(item.accent ? '#1D4ED8' : '#1E293B')
-              .fontColor('#F8FAFC')
-              .border({ width: 1, color: item.accent ? '#3B82F6' : '#334155' })
-              .borderRadius(10)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.sendKey(item.code, item.modifiers))
+            this.ShortcutButton(item)
           }, (item: ShortcutItem) => item.label)
         }
         .alignItems(VerticalAlign.Center)
@@ -54,7 +65,30 @@ export struct FloatingKeys {
       .width('100%')
       .height(38)
 
-      // Primary Row: Touch-Emergency Keys + Nav Arrows
+      // Row 2: Zoom Shortcuts + Function Keys
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(ZOOM_SHORTCUTS, (item: ShortcutItem) => {
+            this.ShortcutButton(item)
+          }, (item: ShortcutItem) => item.label)
+
+          Divider()
+            .vertical(true)
+            .height(22)
+            .color('#334155')
+
+          ForEach(FUNCTION_KEYS, (item: ShortcutItem) => {
+            this.ShortcutButton(item)
+          }, (item: ShortcutItem) => item.label)
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height(38)
+
+      // Row 3: Touch-Emergency Keys + Nav Arrows
       Scroll() {
         Row({ space: 5 }) {
           Button('Esc')
