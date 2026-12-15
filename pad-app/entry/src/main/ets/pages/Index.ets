@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { AnimatorResult, KeyboardAvoidMode, router, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -45,6 +46,8 @@ const MAX_DISPLAY_SLOTS: number = 4;
 const HUD_SIZE: number = 144;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET: number = (HUD_SIZE - HUD_COMPACT_SIZE) / 2;
+const KEY_PANEL_WIDTH: number = 600;
+const DOCK_ROW_HEIGHT: number = 42 + 2 * (8 + 1);
 const MAX_SCREEN_SCALE: number = 2.5;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
@@ -116,6 +119,8 @@ struct Index {
   @State hudY: number = 8;
   private hudStartX: number = 0;
   private hudStartY: number = 0;
+  private hudStore: preferences.Preferences | null = null;
+  private hudPositionKey: string = '';
   @State showCommandDock: boolean = false;
   @State showCmdShortcuts: boolean = false;
 
@@ -1857,6 +1862,43 @@ struct Index {
     .borderRadius(10)
   }
 
+  private restoreHudPosition(): void {
+    // Keyboard avoidance resizes the content, not the actual window.
+    const rect = this.cursorWindow?.getWindowProperties().windowRect;
+    const landscape = rect ? rect.width > rect.height : this.windowWidth > this.windowHeight;
+    const key = landscape ? 'landscape' : 'portrait';
+    if (key === this.hudPositionKey) {
+      return;
+    }
+    this.hudPositionKey = key;
+    this.hudX = Math.max(0, (this.windowWidth - HUD_COMPACT_SIZE) / 2);
+    this.hudY = 8;
+    try {
+      if (!this.hudStore) {
+        this.hudStore = preferences.getPreferencesSync(this.getAbilityContext(), { name: 'floating_hud' });
+      }
+      const point = this.hudStore.getSync(key, []) as number[];
+      if (Array.isArray(point) && point.length === 2 && Number.isFinite(point[0]) && Number.isFinite(point[1])) {
+        this.hudX = point[0];
+        this.hudY = point[1];
+      }
+    } catch (_e) {
+      hilog.warn(0x0001, 'FloatingHud', 'Failed to load HUD position');
+    }
+  }
+
+  private async saveHudPosition(): Promise<void> {
+    if (!this.hudStore || !this.hudPositionKey) {
+      return;
+    }
+    try {
+      this.hudStore.putSync(this.hudPositionKey, [this.hudX, this.hudY]);
+      await this.hudStore.flush();
+    } catch (_e) {
+      hilog.warn(0x0001, 'FloatingHud', 'Failed to save HUD position');
+    }
+  }
+
   private moveHud(x: number, y: number): void {
     this.hudX = Math.max(0, Math.min(x, this.windowWidth - HUD_COMPACT_SIZE));
     this.hudY = Math.max(0, Math.min(y, this.windowHeight - HUD_COMPACT_SIZE));
@@ -1864,7 +1906,19 @@ struct Index {
 
   // Keep the compact anchor when expansion near an edge shifts the grid inward.
   private hudPosition(anchor: number, extent: number): number {
-    return this.hudExpanded ? Math.max(0, Math.min(anchor - HUD_INSET, extent - HUD_SIZE)) : anchor;
+    const size = this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE;
+    return Math.max(0, Math.min(anchor - (this.hudExpanded ? HUD_INSET : 0), extent - size));
+  }
+
+  private hudTop(height: number): number {
+    if (this.showCommandDock) {
+      // Reserve the input bar, its bottom margin and a gap.
+      height -= DOCK_ROW_HEIGHT + 8 + 8;
+      if (this.hudExpanded) {
+        height -= 8 + DOCK_ROW_HEIGHT + (this.showCmdShortcuts ? 38 + 8 : 0);
+      }
+    }
+    return this.hudPosition(this.hudY, height);
   }
 
   @Builder
@@ -1975,7 +2029,7 @@ struct Index {
     .height(this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE)
     .position({
       x: this.hudPosition(this.hudX, this.screenViewWidth),
-      y: this.hudPosition(this.hudY, this.screenViewHeight)
+      y: this.hudTop(this.screenViewHeight)
     })
     .hitTestBehavior(HitTestMode.Default)
     .onTouch((event: TouchEvent) => event.stopPropagation())
@@ -1985,10 +2039,13 @@ struct Index {
         .onActionStart(() => {
           const inset = this.hudExpanded ? HUD_INSET : 0;
           this.hudStartX = this.hudPosition(this.hudX, this.windowWidth) + inset;
-          this.hudStartY = this.hudPosition(this.hudY, this.windowHeight) + inset;
+          this.hudStartY = this.hudTop(this.windowHeight) + inset;
         })
         .onActionUpdate((event: GestureEvent) => {
           this.moveHud(this.hudStartX + event.offsetX, this.hudStartY + event.offsetY);
+        })
+        .onActionEnd(() => {
+          this.saveHudPosition();
         })
     )
   }
@@ -1996,7 +2053,7 @@ struct Index {
   // ==================== Floating Command & Input Dock ====================
 
   @Builder
-  FloatingCommandDock() {
+  FloatingKeys() {
     Column({ space: 8 }) {
       // Optional Secondary Row: Mac Cmd Shortcuts
       if (this.showCmdShortcuts) {
@@ -2020,6 +2077,7 @@ struct Index {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
+        .height(38)
       }
 
       // Primary Row: Touch-Emergency Keys + Nav Arrows + Cmd Drawer Toggle
@@ -2159,8 +2217,25 @@ struct Index {
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
+      .height(42)
+    }
+    .width(Math.min(KEY_PANEL_WIDTH, this.screenViewWidth))
+    .padding(8)
+    .backgroundColor('#0F172A')
+    .border({ width: 1, color: '#334155' })
+    .borderRadius(12)
+    .position({
+      x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
+        this.screenViewWidth - KEY_PANEL_WIDTH)),
+      y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
+    })
+    .onTouch((event: TouchEvent) => event.stopPropagation())
+    .onMouse((event: MouseEvent) => event.stopPropagation())
+  }
 
-      // Bottom Row: Text / Voice IME Injection Bar
+  @Builder
+  FloatingInputBar() {
+    Column() {
       Row({ space: 6 }) {
         TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac（支持平板语音输入法）' })
           .layoutWeight(1)
@@ -2822,12 +2897,14 @@ struct Index {
 
       this.ImmersiveFloatingHud()
 
-      // Floating Command & Text Input Dock
       if (this.showCommandDock) {
+        if (this.hudExpanded) {
+          this.FloatingKeys()
+        }
         Column() {
           Blank()
             .hitTestBehavior(HitTestMode.None)
-          this.FloatingCommandDock()
+          this.FloatingInputBar()
         }
         .width('100%')
         .height('100%')
@@ -2861,7 +2938,7 @@ struct Index {
       this.windowWidth = Number(area.width);
       this.windowHeight = Number(area.height);
       if (this.windowWidth > 0 && this.windowHeight > 0) {
-        this.moveHud(this.hudX < 0 ? (this.windowWidth - HUD_COMPACT_SIZE) / 2 : this.hudX, this.hudY);
+        this.restoreHudPosition();
       }
     })
     .onMouse((event: MouseEvent) => this.updateEdgePan(event))
