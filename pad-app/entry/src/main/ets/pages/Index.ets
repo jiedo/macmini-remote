@@ -43,6 +43,8 @@ interface RoiRect {
 
 const MAX_DISPLAY_SLOTS: number = 4;
 const HUD_SIZE: number = 144;
+const HUD_COMPACT_SIZE: number = 48;
+const HUD_INSET: number = (HUD_SIZE - HUD_COMPACT_SIZE) / 2;
 const MAX_SCREEN_SCALE: number = 2.5;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
@@ -109,6 +111,7 @@ struct Index {
   // Navigation & overlay states
   // Active popover: '' | 'connection' | 'audio' | 'settings'
   @State activePopover: string = '';
+  @State hudExpanded: boolean = false;
   @State hudX: number = -1;
   @State hudY: number = 8;
   private hudStartX: number = 0;
@@ -1835,12 +1838,17 @@ struct Index {
   }
 
   private moveHud(x: number, y: number): void {
-    this.hudX = Math.max(0, Math.min(x, this.windowWidth - HUD_SIZE));
-    this.hudY = Math.max(0, Math.min(y, this.windowHeight - HUD_SIZE));
+    this.hudX = Math.max(0, Math.min(x, this.windowWidth - HUD_COMPACT_SIZE));
+    this.hudY = Math.max(0, Math.min(y, this.windowHeight - HUD_COMPACT_SIZE));
+  }
+
+  // Keep the compact anchor when expansion near an edge shifts the grid inward.
+  private hudPosition(anchor: number, extent: number): number {
+    return this.hudExpanded ? Math.max(0, Math.min(anchor - HUD_INSET, extent - HUD_SIZE)) : anchor;
   }
 
   @Builder
-  ImmersiveFloatingHud() {
+  ExpandedHud() {
     Column({ space: 4 }) {
       Row({ space: 4 }) {
         Column({ space: 3 }) {
@@ -1879,13 +1887,14 @@ struct Index {
           .fontColor('#F8FAFC')
           .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
           .onClick(() => this.togglePopover('audio'))
-        Text('⠿')
+        Text('−')
           .width(42)
           .height(42)
           .textAlign(TextAlign.Center)
           .fontSize(24)
           .fontColor('#94A3B8')
-          .accessibilityText('拖动浮窗')
+          .accessibilityText('收起浮窗')
+          .onClick(() => { this.hudExpanded = false; })
         Button(this.downlinkAudioOn ? '🔊' : '🔇', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
@@ -1917,19 +1926,46 @@ struct Index {
     .width(HUD_SIZE)
     .height(HUD_SIZE)
     .justifyContent(FlexAlign.Center)
-    .position({ x: this.hudX, y: this.hudY })
     .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(15)
     .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
+  }
+
+  @Builder
+  ImmersiveFloatingHud() {
+    Stack() {
+      if (this.hudExpanded) {
+        this.ExpandedHud()
+      } else {
+        Text(this.isConnected ? this.formatBandwidth(this.rxBandwidthBps) : '—')
+          .width(HUD_COMPACT_SIZE)
+          .height(HUD_COMPACT_SIZE)
+          .textAlign(TextAlign.Center)
+          .maxLines(1)
+          .fontSize(11)
+          .fontColor('#F8FAFC')
+          .backgroundColor('#E60F172A')
+          .borderRadius(10)
+          .accessibilityText('展开浮窗')
+          .onClick(() => { this.hudExpanded = true; })
+      }
+    }
+    .width(this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE)
+    .height(this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE)
+    .position({
+      x: this.hudPosition(this.hudX, this.screenViewWidth),
+      y: this.hudPosition(this.hudY, this.screenViewHeight)
+    })
     .hitTestBehavior(HitTestMode.Default)
     .onTouch((event: TouchEvent) => event.stopPropagation())
     .onMouse((event: MouseEvent) => event.stopPropagation())
     .priorityGesture(
       PanGesture({ fingers: 1, direction: PanDirection.All, distance: 5 })
         .onActionStart(() => {
-          this.hudStartX = this.hudX;
-          this.hudStartY = this.hudY;
+          const inset = this.hudExpanded ? HUD_INSET : 0;
+          this.hudStartX = this.hudPosition(this.hudX, this.windowWidth) + inset;
+          this.hudStartY = this.hudPosition(this.hudY, this.windowHeight) + inset;
         })
         .onActionUpdate((event: GestureEvent) => {
           this.moveHud(this.hudStartX + event.offsetX, this.hudStartY + event.offsetY);
@@ -2805,7 +2841,7 @@ struct Index {
       this.windowWidth = Number(area.width);
       this.windowHeight = Number(area.height);
       if (this.windowWidth > 0 && this.windowHeight > 0) {
-        this.moveHud(this.hudX < 0 ? (this.windowWidth - HUD_SIZE) / 2 : this.hudX, this.hudY);
+        this.moveHud(this.hudX < 0 ? (this.windowWidth - HUD_COMPACT_SIZE) / 2 : this.hudX, this.hudY);
       }
     })
     .onMouse((event: MouseEvent) => this.updateEdgePan(event))
