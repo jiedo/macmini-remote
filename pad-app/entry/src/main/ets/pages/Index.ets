@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { AnimatorResult, KeyboardAvoidMode, router, window } from '@kit.ArkUI';
+import { AnimatorResult, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
@@ -22,17 +22,10 @@ import {
 } from '../services/SshProfileStore';
 import { SshTunnelService } from '../services/SshTunnelService';
 
-interface ShortcutItem {
-  label: string;
-  code: string;
-  modifiers: string[];
-  accent?: boolean;
-}
-
-interface QuickHostItem {
-  label: string;
-  address: string;
-}
+import { AudioSettings } from '../components/AudioSettings';
+import { ConnectionSettings, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
+import { FloatingKeys } from '../components/FloatingKeys';
+import { StreamSettings, StreamQualityPreset } from '../components/StreamSettings';
 
 interface RoiRect {
   displayIndex: number;
@@ -51,42 +44,6 @@ const DOCK_ROW_HEIGHT: number = 42 + 2 * (8 + 1);
 const MAX_SCREEN_SCALE: number = 2.5;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
-
-interface StreamQualityPreset {
-  id: string;
-  label: string;
-  width: number;
-  fps: number;
-  quality: number;
-}
-
-const STREAM_PRESETS: StreamQualityPreset[] = [
-  { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.45 },
-  { id: 'clear1fps', label: '1F清晰', width: 1280, fps: 1, quality: 0.60 },
-  { id: 'balanced', label: '均衡', width: 1280, fps: 4, quality: 0.60 },
-  { id: 'smooth', label: '流畅', width: 1280, fps: 15, quality: 0.60 },
-  { id: 'hd', label: '高清流畅', width: 1600, fps: 15, quality: 0.60 }
-];
-
-const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920];
-const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15];
-const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75];
-
-const QUICK_HOSTS: QuickHostItem[] = [
-  { label: '办公室', address: '192.168.31.30:8765' },
-  { label: '外出', address: '192.168.0.158:8765' }
-];
-
-const QUICK_CMD_SHORTCUTS: ShortcutItem[] = [
-  { label: '⌘Space', code: 'space', modifiers: ['cmd'] },
-  { label: '⌘K', code: 'k', modifiers: ['cmd'], accent: true },
-  { label: '⌘L', code: 'l', modifiers: ['cmd'], accent: true },
-  { label: '⌘C', code: 'c', modifiers: ['cmd'] },
-  { label: '⌘V', code: 'v', modifiers: ['cmd'] },
-  { label: '⌘Z', code: 'z', modifiers: ['cmd'] },
-  { label: '⌘S', code: 's', modifiers: ['cmd'] },
-  { label: '⌘A', code: 'a', modifiers: ['cmd'] }
-];
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 
@@ -599,19 +556,6 @@ struct Index {
     setTimeout(() => {
       this.focusScreenCanvas();
     }, 40);
-  }
-
-  private formatBytes(bytes: number): string {
-    if (bytes < 1024) {
-      return `${Math.round(bytes)} B`;
-    }
-    if (bytes < 1024 * 1024) {
-      return `${(bytes / 1024).toFixed(1)} KB`;
-    }
-    if (bytes < 1024 * 1024 * 1024) {
-      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-    }
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   private formatBandwidth(bytesPerSec: number): string {
@@ -2053,187 +1997,6 @@ struct Index {
   // ==================== Floating Command & Input Dock ====================
 
   @Builder
-  FloatingKeys() {
-    Column({ space: 8 }) {
-      // Optional Secondary Row: Mac Cmd Shortcuts
-      if (this.showCmdShortcuts) {
-        Scroll() {
-          Row({ space: 6 }) {
-            ForEach(QUICK_CMD_SHORTCUTS, (item: ShortcutItem) => {
-              Button(item.label)
-                .height(38)
-                .fontSize(14)
-                .fontWeight(item.accent ? FontWeight.Medium : FontWeight.Normal)
-                .backgroundColor(item.accent ? '#1D4ED8' : '#1E293B')
-                .fontColor('#F8FAFC')
-                .border({ width: 1, color: item.accent ? '#3B82F6' : '#334155' })
-                .borderRadius(10)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => this.client?.sendKey(item.code, item.modifiers))
-            }, (item: ShortcutItem) => item.label)
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-        .height(38)
-      }
-
-      // Primary Row: Touch-Emergency Keys + Nav Arrows + Cmd Drawer Toggle
-      Scroll() {
-        Row({ space: 5 }) {
-          Button('Esc')
-            .height(42)
-            .fontSize(14)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => this.client?.sendKey('escape', []))
-
-          Button('Tab')
-            .height(42)
-            .fontSize(14)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => this.client?.sendKey('tab', []))
-
-          Button('⌃C')
-            .height(42)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#991B1B')
-            .fontColor('#FEF2F2')
-            .border({ width: 1, color: '#DC2626' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => this.client?.sendKey('c', ['ctrl']))
-
-          Divider()
-            .vertical(true)
-            .height(24)
-            .color('#334155')
-
-          Button('←')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.client?.sendKey('left', []))
-
-          Button('↑')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.client?.sendKey('up', []))
-
-          Button('↓')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.client?.sendKey('down', []))
-
-          Button('→')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.client?.sendKey('right', []))
-
-          Divider()
-            .vertical(true)
-            .height(24)
-            .color('#334155')
-
-          Button('⌫')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.client?.sendKey('backspace', []))
-
-          Button('Enter ↵')
-            .height(42)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#1D4ED8')
-            .fontColor('#FFFFFF')
-            .border({ width: 1, color: '#3B82F6' })
-            .borderRadius(10)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.client?.sendKey('enter', []))
-
-          Button('右键')
-            .height(42)
-            .fontSize(14)
-            .backgroundColor('#1E293B')
-            .fontColor('#E2E8F0')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => this.client?.sendClick('right', 1))
-
-          Divider()
-            .vertical(true)
-            .height(24)
-            .color('#334155')
-
-          Button(this.showCmdShortcuts ? '⌘ ▴' : '⌘ ▾')
-            .height(42)
-            .fontSize(14)
-            .backgroundColor(this.showCmdShortcuts ? '#0284C7' : '#111827')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: this.showCmdShortcuts ? '#38BDF8' : '#334155' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => {
-              this.showCmdShortcuts = !this.showCmdShortcuts;
-            })
-        }
-        .alignItems(VerticalAlign.Center)
-      }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .width('100%')
-      .height(42)
-    }
-    .width(Math.min(KEY_PANEL_WIDTH, this.screenViewWidth))
-    .padding(8)
-    .backgroundColor('#0F172A')
-    .border({ width: 1, color: '#334155' })
-    .borderRadius(12)
-    .position({
-      x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
-        this.screenViewWidth - KEY_PANEL_WIDTH)),
-      y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
-    })
-    .onTouch((event: TouchEvent) => event.stopPropagation())
-    .onMouse((event: MouseEvent) => event.stopPropagation())
-  }
-
-  @Builder
   FloatingInputBar() {
     Column() {
       Row({ space: 6 }) {
@@ -2337,11 +2100,58 @@ struct Index {
 
       Scroll() {
         if (this.activePopover === 'connection') {
-          this.ConnectionContent()
+          ConnectionSettings({
+            serverAddress: $serverAddress,
+            sshHost: $sshHost,
+            sshPortText: $sshPortText,
+            sshUsername: $sshUsername,
+            sshRemotePortText: $sshRemotePortText,
+            sshPrivateKey: $sshPrivateKey,
+            sshPassphrase: $sshPassphrase,
+            sshHostFingerprint: $sshHostFingerprint,
+            keyboardFocused: $keyboardFocused,
+            downloadRate: this.formatBandwidth(this.rxBandwidthBps),
+            uploadRate: this.formatBandwidth(this.txBandwidthBps),
+            connectionMode: this.connectionMode,
+            isConnected: this.isConnected,
+            sshConnecting: this.sshConnecting,
+            sshErrorText: this.sshErrorText,
+            hostSummary: this.hostSummary,
+            hasPermissionWarn: this.hasPermissionWarn,
+            totalTrafficBytes: this.totalTrafficBytes,
+            selectQuickHost: (address: string) => this.selectQuickHost(address),
+            selectSshMode: () => this.selectSshMode(),
+            dismissKeyboard: () => this.dismissKeyboard(),
+            toggleConnect: () => this.toggleConnect(),
+            persistSshProfile: () => this.persistSshProfile(),
+            resetTrafficStats: () => this.client?.resetTrafficStats()
+          })
         } else if (this.activePopover === 'audio') {
-          this.AudioContent()
+          AudioSettings({
+            pttPressed: $pttPressed,
+            micLockedOn: this.micLockedOn,
+            downlinkAudioOn: this.downlinkAudioOn,
+            setMicActive: (enable: boolean) => this.setMicActive(enable),
+            toggleMicLock: () => this.toggleMicLock(),
+            toggleDownlinkAudio: () => this.toggleDownlinkAudio()
+          })
         } else {
-          this.SettingsContent()
+          StreamSettings({
+            autoHdEnabled: $autoHdEnabled,
+            showRemoteCursor: $showRemoteCursor,
+            invertScroll: $invertScroll,
+            swapCtrlCmd: $swapCtrlCmd,
+            streamMode: this.streamMode,
+            streamWidth: this.streamWidth,
+            streamFps: this.streamFps,
+            streamQuality: this.streamQuality,
+            selectStreamPreset: (preset: StreamQualityPreset) => this.selectStreamPreset(preset),
+            applyCustomStreamSettings: (width: number, fps: number, quality: number) =>
+              this.applyCustomStreamSettings(width, fps, quality),
+            scheduleRoiUpdate: (delayMs: number) => this.scheduleRoiUpdate(delayMs),
+            syncStreamConfig: () => this.syncStreamConfig(),
+            closeOverlays: () => this.closeOverlays()
+          })
         }
       }
       .width('100%')
@@ -2356,537 +2166,6 @@ struct Index {
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-  }
-
-  @Builder
-  ConnectionContent() {
-    Column({ space: 12 }) {
-      Row() {
-        Row({ space: 8 }) {
-          Circle({ width: 9, height: 9 })
-            .fill(this.isConnected ? '#22C55E' : '#F59E0B')
-          Text('连接与诊断')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#F8FAFC')
-        }
-        Blank()
-        Text(`Pad v${APP_VERSION}`)
-          .fontSize(11)
-          .fontColor('#64748B')
-          .margin({ right: 8 })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Row({ space: 8 }) {
-        Text('常用主机')
-          .fontSize(12)
-          .fontColor('#94A3B8')
-        ForEach(QUICK_HOSTS, (item: QuickHostItem) => {
-          Button(item.label)
-            .height(28)
-            .fontSize(12)
-            .backgroundColor(
-              this.connectionMode === 'direct' && this.serverAddress.trim() === item.address
-                ? '#0284C7'
-                : '#1E293B'
-            )
-            .fontColor('#F8FAFC')
-            .borderRadius(7)
-            .padding({ left: 12, right: 12 })
-            .onClick(() => this.selectQuickHost(item.address))
-        }, (item: QuickHostItem) => item.address)
-        Button('SSH 隧道')
-          .height(28)
-          .fontSize(12)
-          .backgroundColor(this.connectionMode === 'ssh' ? '#0284C7' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(7)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.selectSshMode())
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.connectionMode === 'direct') {
-        Row({ space: 8 }) {
-          TextInput({ text: this.serverAddress, placeholder: 'Mac mini IP:8765' })
-            .layoutWeight(1)
-            .height(36)
-            .fontSize(13)
-            .fontColor('#F8FAFC')
-            .placeholderColor('#64748B')
-            .backgroundColor('#1E293B')
-            .borderRadius(8)
-            .padding({ left: 10, right: 10 })
-            .onFocus(() => {
-              this.keyboardFocused = true;
-            })
-            .onBlur(() => {
-              this.keyboardFocused = false;
-            })
-            .onChange((val: string) => {
-              this.serverAddress = val;
-            })
-            .onSubmit(() => {
-              this.dismissKeyboard();
-              if (!this.isConnected) {
-                this.toggleConnect();
-              }
-            })
-
-          Button(this.isConnected ? '断开' : '连接')
-            .height(36)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor(this.isConnected ? '#DC2626' : '#2563EB')
-            .fontColor('#FFFFFF')
-            .borderRadius(8)
-            .padding({ left: 14, right: 14 })
-            .onClick(() => this.toggleConnect())
-        }
-        .width('100%')
-      } else {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            TextInput({ text: this.sshHost, placeholder: '外网 IP 或域名' })
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .fontColor('#F8FAFC')
-              .placeholderColor('#64748B')
-              .backgroundColor('#1E293B')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onFocus(() => {
-                this.keyboardFocused = true;
-              })
-              .onBlur(() => {
-                this.keyboardFocused = false;
-              })
-              .onChange((val: string) => {
-                if (val.trim() !== this.sshHost.trim()) {
-                  this.sshHostFingerprint = '';
-                }
-                this.sshHost = val;
-              })
-
-            TextInput({ text: this.sshPortText, placeholder: 'SSH 端口' })
-              .width(86)
-              .height(34)
-              .fontSize(12)
-              .type(InputType.Number)
-              .fontColor('#F8FAFC')
-              .placeholderColor('#64748B')
-              .backgroundColor('#1E293B')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onFocus(() => {
-                this.keyboardFocused = true;
-              })
-              .onBlur(() => {
-                this.keyboardFocused = false;
-              })
-              .onChange((val: string) => {
-                if (val.trim() !== this.sshPortText.trim()) {
-                  this.sshHostFingerprint = '';
-                }
-                this.sshPortText = val;
-              })
-          }
-          .width('100%')
-
-          Row({ space: 8 }) {
-            TextInput({ text: this.sshUsername, placeholder: 'SSH 用户名 (如 hk)' })
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .fontColor('#F8FAFC')
-              .placeholderColor('#64748B')
-              .backgroundColor('#1E293B')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onFocus(() => {
-                this.keyboardFocused = true;
-              })
-              .onBlur(() => {
-                this.keyboardFocused = false;
-              })
-              .onChange((val: string) => {
-                this.sshUsername = val;
-              })
-
-            TextInput({ text: this.sshRemotePortText, placeholder: '服务端口' })
-              .width(86)
-              .height(34)
-              .fontSize(12)
-              .type(InputType.Number)
-              .fontColor('#F8FAFC')
-              .placeholderColor('#64748B')
-              .backgroundColor('#1E293B')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onFocus(() => {
-                this.keyboardFocused = true;
-              })
-              .onBlur(() => {
-                this.keyboardFocused = false;
-              })
-              .onChange((val: string) => {
-                this.sshRemotePortText = val;
-              })
-          }
-          .width('100%')
-
-          TextArea({
-            text: this.sshPrivateKey,
-            placeholder: 'SSH 私钥 (粘贴 PEM 原文或 Base64)'
-          })
-            .width('100%')
-            .height(74)
-            .fontSize(11)
-            .fontColor('#F8FAFC')
-            .placeholderColor('#64748B')
-            .backgroundColor('#1E293B')
-            .borderRadius(8)
-            .padding(8)
-            .onFocus(() => {
-              this.keyboardFocused = true;
-            })
-            .onBlur(() => {
-              this.keyboardFocused = false;
-            })
-            .onChange((val: string) => {
-              this.sshPrivateKey = val;
-            })
-
-          Row({ space: 8 }) {
-            TextInput({ text: this.sshPassphrase, placeholder: '私钥口令 (无则留空)' })
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .type(InputType.Password)
-              .fontColor('#F8FAFC')
-              .placeholderColor('#64748B')
-              .backgroundColor('#1E293B')
-              .borderRadius(8)
-              .padding({ left: 10, right: 10 })
-              .onFocus(() => {
-                this.keyboardFocused = true;
-              })
-              .onBlur(() => {
-                this.keyboardFocused = false;
-              })
-              .onChange((val: string) => {
-                this.sshPassphrase = val;
-              })
-
-            Button(this.isConnected ? '断开' : (this.sshConnecting ? '取消' : 'SSH 连接'))
-              .height(34)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .backgroundColor(this.isConnected || this.sshConnecting ? '#DC2626' : '#2563EB')
-              .fontColor('#FFFFFF')
-              .borderRadius(8)
-              .padding({ left: 14, right: 14 })
-              .onClick(() => this.toggleConnect())
-          }
-          .width('100%')
-
-          if (this.sshHostFingerprint.length > 0) {
-            Row({ space: 6 }) {
-              Text(`已信任指纹: ${this.sshHostFingerprint}`)
-                .layoutWeight(1)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .fontSize(10)
-                .fontColor('#64748B')
-              Button('重置')
-                .height(22)
-                .fontSize(10)
-                .backgroundColor('#1E293B')
-                .fontColor('#94A3B8')
-                .borderRadius(5)
-                .padding({ left: 6, right: 6 })
-                .onClick(() => {
-                  this.sshHostFingerprint = '';
-                  this.persistSshProfile();
-                })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-          }
-
-          if (this.sshErrorText.length > 0) {
-            Text(this.sshErrorText)
-              .fontSize(11)
-              .fontColor('#FCA5A5')
-              .width('100%')
-              .padding(8)
-              .backgroundColor('#450A0A')
-              .borderRadius(8)
-          }
-        }
-        .width('100%')
-      }
-
-      if (this.hostSummary.length > 0) {
-        Text(this.hostSummary)
-          .fontSize(11)
-          .fontColor(this.hasPermissionWarn ? '#FBBF24' : '#94A3B8')
-          .width('100%')
-          .padding(8)
-          .backgroundColor('#0B1120')
-          .borderRadius(8)
-      }
-
-      Row({ space: 10 }) {
-        Text(`↓ ${this.formatBandwidth(this.rxBandwidthBps)}`)
-          .fontSize(12)
-          .fontColor('#38BDF8')
-        Text(`↑ ${this.formatBandwidth(this.txBandwidthBps)}`)
-          .fontSize(12)
-          .fontColor('#4ADE80')
-        Text(`总计 ${this.formatBytes(this.totalTrafficBytes)}`)
-          .fontSize(12)
-          .fontColor('#CBD5E1')
-        Blank()
-        if (this.totalTrafficBytes > 0) {
-          Button('清零')
-            .height(24)
-            .fontSize(11)
-            .backgroundColor('#1E293B')
-            .fontColor('#94A3B8')
-            .borderRadius(6)
-            .padding({ left: 8, right: 8 })
-            .onClick(() => this.client?.resetTrafficStats())
-        }
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-  }
-
-  @Builder
-  AudioContent() {
-    Column({ space: 10 }) {
-      Button(this.pttPressed ? '● 正在转发到 BlackHole...' : '按住说话 (PTT → BlackHole)')
-        .width('100%')
-        .height(44)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .backgroundColor(this.pttPressed ? '#16A34A' : '#1E293B')
-        .fontColor('#FFFFFF')
-        .border({ width: 1, color: this.pttPressed ? '#4ADE80' : '#334155' })
-        .borderRadius(10)
-        .onTouch((event: TouchEvent) => {
-          if (event.type === TouchType.Down) {
-            this.pttPressed = true;
-            this.setMicActive(true);
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-            this.pttPressed = false;
-            this.setMicActive(this.micLockedOn);
-          }
-        })
-
-      Row({ space: 8 }) {
-        Button(this.micLockedOn ? '麦克风常开: 开' : '麦克风常开: 关')
-          .layoutWeight(1)
-          .height(36)
-          .fontSize(12)
-          .backgroundColor(this.micLockedOn ? '#15803D' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(8)
-          .onClick(() => {
-            this.toggleMicLock();
-          })
-
-        Button(this.downlinkAudioOn ? 'Mac 声音: 开' : 'Mac 声音: 关')
-          .layoutWeight(1)
-          .height(36)
-          .fontSize(12)
-          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(8)
-          .onClick(() => {
-            this.toggleDownlinkAudio();
-          })
-      }
-      .width('100%')
-    }
-    .width('100%')
-  }
-
-  @Builder
-  SettingsContent() {
-    Column({ space: 12 }) {
-      // Section 1: Stream quality
-      Column({ space: 8 }) {
-        Row() {
-          Text('画质与带宽')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#F8FAFC')
-          Blank()
-          Text(`${this.streamWidth}px · ${this.streamFps}F · ${Math.round(this.streamQuality * 100)}%`)
-            .fontSize(11)
-            .fontColor('#38BDF8')
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Row({ space: 5 }) {
-          ForEach(STREAM_PRESETS, (preset: StreamQualityPreset) => {
-            Button(preset.label)
-              .height(28)
-              .fontSize(11)
-              .backgroundColor(this.streamMode === preset.id ? '#0284C7' : '#1E293B')
-              .fontColor('#F8FAFC')
-              .borderRadius(6)
-              .padding({ left: 8, right: 8 })
-              .onClick(() => this.selectStreamPreset(preset))
-          }, (preset: StreamQualityPreset) => preset.id)
-        }
-        .width('100%')
-
-        Row({ space: 6 }) {
-          Text('宽度')
-            .fontSize(11)
-            .fontColor('#94A3B8')
-            .width(30)
-          ForEach(STREAM_WIDTH_OPTIONS, (w: number) => {
-            Button(`${w}`)
-              .height(26)
-              .fontSize(11)
-              .backgroundColor(this.streamWidth === w ? '#334155' : '#0B1120')
-              .fontColor(this.streamWidth === w ? '#38BDF8' : '#CBD5E1')
-              .borderRadius(6)
-              .padding({ left: 8, right: 8 })
-              .onClick(() => this.applyCustomStreamSettings(w, this.streamFps, this.streamQuality))
-          }, (w: number) => `w_${w}`)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Row({ space: 6 }) {
-          Text('FPS')
-            .fontSize(11)
-            .fontColor('#94A3B8')
-            .width(30)
-          ForEach(STREAM_FPS_OPTIONS, (f: number) => {
-            Button(`${f}`)
-              .height(26)
-              .fontSize(11)
-              .backgroundColor(this.streamFps === f ? '#334155' : '#0B1120')
-              .fontColor(this.streamFps === f ? '#4ADE80' : '#CBD5E1')
-              .borderRadius(6)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.applyCustomStreamSettings(this.streamWidth, f, this.streamQuality))
-          }, (f: number) => `f_${f}`)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Row({ space: 6 }) {
-          Text('质量')
-            .fontSize(11)
-            .fontColor('#94A3B8')
-            .width(30)
-          ForEach(STREAM_QUALITY_OPTIONS, (q: number) => {
-            Button(`${Math.round(q * 100)}%`)
-              .height(26)
-              .fontSize(11)
-              .backgroundColor(Math.abs(this.streamQuality - q) < 0.03 ? '#334155' : '#0B1120')
-              .fontColor(Math.abs(this.streamQuality - q) < 0.03 ? '#FBBF24' : '#CBD5E1')
-              .borderRadius(6)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.applyCustomStreamSettings(this.streamWidth, this.streamFps, q))
-          }, (q: number) => `q_${q}`)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-
-      Divider().color('#1E293B')
-
-      // Section 2: Mouse, Keyboard & Display preferences
-      Column({ space: 8 }) {
-        Text('外接键鼠与光标')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F8FAFC')
-          .width('100%')
-
-        Row({ space: 8 }) {
-          Button(this.autoHdEnabled ? '局部高清 ROI: 开' : '局部高清 ROI: 关')
-            .layoutWeight(1)
-            .height(32)
-            .fontSize(11)
-            .backgroundColor(this.autoHdEnabled ? '#15803D' : '#1E293B')
-            .fontColor('#F8FAFC')
-            .borderRadius(8)
-            .onClick(() => {
-              this.autoHdEnabled = !this.autoHdEnabled;
-              this.scheduleRoiUpdate(0);
-            })
-
-          Button(this.showRemoteCursor ? '远程光标: 显示' : '远程光标: 隐藏')
-            .layoutWeight(1)
-            .height(32)
-            .fontSize(11)
-            .backgroundColor(!this.showRemoteCursor ? '#0284C7' : '#1E293B')
-            .fontColor('#F8FAFC')
-            .borderRadius(8)
-            .onClick(() => {
-              this.showRemoteCursor = !this.showRemoteCursor;
-              this.syncStreamConfig();
-            })
-        }
-        .width('100%')
-
-        Row({ space: 8 }) {
-          Button(this.invertScroll ? '滚轮: 反转' : '滚轮: 默认')
-            .layoutWeight(1)
-            .height(32)
-            .fontSize(11)
-            .backgroundColor(this.invertScroll ? '#0284C7' : '#1E293B')
-            .fontColor('#F8FAFC')
-            .borderRadius(8)
-            .onClick(() => {
-              this.invertScroll = !this.invertScroll;
-            })
-          Button(this.swapCtrlCmd ? '键位: Ctrl→⌘' : '键位: 标准 Meta→⌘')
-            .layoutWeight(1)
-            .height(32)
-            .fontSize(11)
-            .backgroundColor(this.swapCtrlCmd ? '#0284C7' : '#1E293B')
-            .fontColor('#F8FAFC')
-            .borderRadius(8)
-            .onClick(() => {
-              this.swapCtrlCmd = !this.swapCtrlCmd;
-            })
-        }
-        .width('100%')
-
-        Button('🎮 打开 Google G9N9N 遥控器检查页')
-          .width('100%')
-          .height(34)
-          .fontSize(12)
-          .backgroundColor('#1E293B')
-          .fontColor('#38BDF8')
-          .border({ width: 1, color: '#334155' })
-          .borderRadius(8)
-          .onClick(() => {
-            this.closeOverlays();
-            router.pushUrl({ url: 'pages/RemoteInspector' });
-          })
-      }
-      .width('100%')
-    }
-    .width('100%')
   }
 
   // ==================== Root Build ====================
@@ -2905,7 +2184,17 @@ struct Index {
 
       if (this.showCommandDock) {
         if (this.hudExpanded) {
-          this.FloatingKeys()
+          FloatingKeys({
+            panelWidth: Math.min(KEY_PANEL_WIDTH, this.screenViewWidth),
+            showCmdShortcuts: $showCmdShortcuts,
+            sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers),
+            rightClick: () => this.client?.sendClick('right', 1)
+          })
+          .position({
+            x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
+              this.screenViewWidth - KEY_PANEL_WIDTH)),
+            y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
+          })
         }
         Column() {
           Blank()

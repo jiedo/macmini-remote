@@ -166,7 +166,9 @@
 | Mac 服务端 | [RemoteServer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/RemoteServer.swift) | 协议扩展、`key_event` / `release_all` / `showsCursor` 路由与断连释放 |
 | MatePad 端 | [Protocol.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/Protocol.ets) / [RemoteClient.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/RemoteClient.ets) | 协议定义与 `sendKeyEvent` / `sendReleaseAll` / `showsCursor` 发送封装 |
 | MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
-| MatePad 端 | [Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets) | 专业化 Dark Pro UI、无遮罩毛玻璃浮层、沉浸式全屏与九宫格浮窗、平板鼠标/滚轮/键盘完整适配 |
+| MatePad 主页面 | [Index.ets](../pad-app/entry/src/main/ets/pages/Index.ets) | 连接状态、视频画布、输入透传、九宫格浮窗与设置面板布局 |
+| MatePad 设置分页 | [ConnectionSettings.ets](../pad-app/entry/src/main/ets/components/ConnectionSettings.ets)、[StreamSettings.ets](../pad-app/entry/src/main/ets/components/StreamSettings.ets)、[AudioSettings.ets](../pad-app/entry/src/main/ets/components/AudioSettings.ets) | 连接与诊断、画质与键鼠、语音与音频 |
+| MatePad 悬浮按键 | [FloatingKeys.ets](../pad-app/entry/src/main/ets/components/FloatingKeys.ets) | 常用按键与可展开的 ⌘ 快捷键 |
 
 ---
 
