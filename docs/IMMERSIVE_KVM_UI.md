@@ -78,7 +78,7 @@
 | **左键按下/拖动/抬起** | `ac: button-down/up BI:0` | **`onTouch (Down/Move/Up)`** | **`src=2 (TouchScreen)` + `tool=7 (MOUSE)`** | **不触发 `onMouse Press/Release`！** |
 | **滚轮滚动** | `ac: axis-begin/update/end` | **`onTouch (Down/Move/Up)` + `PanGesture`** | **`src=2 (TouchScreen)` + `tool=1 (Finger)`** | **不触发 `onAxisEvent`！** 起点固定在当前光标 `(lastHoverX, lastHoverY)` |
 
-### 4.2 HarmonyOS 端完整处理策略（[Index.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/pages/Index.ets)）
+### 4.2 HarmonyOS 端完整处理策略（[ScreenInputController.ets](../pad-app/entry/src/main/ets/services/ScreenInputController.ets)）
 1. **左键点击与拖拽（覆盖平板模式 + PC 模式）**：
    - 在 `onTouch` 中识别 `event.source === SourceType.Mouse || event.sourceTool === SourceTool.MOUSE || event.sourceTool === 7`（当 `onMouse` 未已接管时）：
      - `TouchType.Down`（落在视频画面内）：发送 `sendMouseAbs(nx, ny)` + `sendMouseDown('left')`，进入 `touchMouseDragging = true`。
@@ -166,7 +166,9 @@
 | Mac 服务端 | [RemoteServer.swift](file:///Users/hk/astudy/matepad/macmini-remote/mac-server/Sources/MacMiniRemote/RemoteServer.swift) | 协议扩展、`key_event` / `release_all` / `showsCursor` 路由与断连释放 |
 | MatePad 端 | [Protocol.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/Protocol.ets) / [RemoteClient.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/RemoteClient.ets) | 协议定义与 `sendKeyEvent` / `sendReleaseAll` / `showsCursor` 发送封装 |
 | MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
-| MatePad 主页面 | [Index.ets](../pad-app/entry/src/main/ets/pages/Index.ets) | 连接状态、视频画布、输入透传、九宫格浮窗与设置面板布局 |
+| MatePad 主页面 | [Index.ets](../pad-app/entry/src/main/ets/pages/Index.ets) | 连接状态、视频画布、ROI、画布事件绑定与设置面板布局 |
+| MatePad 输入处理 | [ScreenInputController.ets](../pad-app/entry/src/main/ets/services/ScreenInputController.ets) | 键鼠透传、触摸手势、惯性平移与按键释放 |
+| MatePad 九宫格浮窗 | [FloatingHud.ets](../pad-app/entry/src/main/ets/components/FloatingHud.ets) | 浮窗展开收起、拖动与位置保存、悬浮按键布局和文本输入栏 |
 | MatePad 设置分页 | [ConnectionSettings.ets](../pad-app/entry/src/main/ets/components/ConnectionSettings.ets)、[StreamSettings.ets](../pad-app/entry/src/main/ets/components/StreamSettings.ets)、[AudioSettings.ets](../pad-app/entry/src/main/ets/components/AudioSettings.ets) | 连接与诊断、画质与键鼠、语音与音频 |
 | MatePad 悬浮按键 | [FloatingKeys.ets](../pad-app/entry/src/main/ets/components/FloatingKeys.ets) | 常用按键与可展开的 ⌘ 快捷键 |
 
