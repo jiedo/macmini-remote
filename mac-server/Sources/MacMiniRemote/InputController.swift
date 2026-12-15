@@ -462,6 +462,7 @@ final class InputController {
             case "shift": flags.insert(.maskShift)
             case "ctrl", "control": flags.insert(.maskControl)
             case "opt", "option", "alt": flags.insert(.maskAlternate)
+            case "fn", "function", "globe": flags.insert(.maskSecondaryFn)
             default: break
             }
         }
@@ -483,6 +484,20 @@ final class InputController {
 
     func pressKey(code: String, modifiers: [String]) {
         let lowered = code.lowercased()
+        if let modInfo = Self.modifierKeyMap[lowered] {
+            let baseFlags = activeModifiers.union(modifierFlags(from: modifiers))
+            let downFlags = baseFlags.union(modInfo.flag)
+            if let downEv = CGEvent(keyboardEventSource: eventSource, virtualKey: modInfo.keyCode, keyDown: true),
+               let upEv = CGEvent(keyboardEventSource: eventSource, virtualKey: modInfo.keyCode, keyDown: false) {
+                downEv.type = .flagsChanged
+                downEv.flags = downFlags
+                upEv.type = .flagsChanged
+                upEv.flags = baseFlags
+                downEv.post(tap: .cghidEventTap)
+                upEv.post(tap: .cghidEventTap)
+            }
+            return
+        }
         guard let keyCode = Self.keyCodeMap[lowered] else { return }
         var flags = modifierFlags(from: modifiers)
         flags.formUnion(intrinsicFlags(for: lowered))
@@ -596,7 +611,10 @@ final class InputController {
         "option": (58, .maskAlternate),
         "alt": (58, .maskAlternate),
         "ctrl": (59, .maskControl),
-        "control": (59, .maskControl)
+        "control": (59, .maskControl),
+        "fn": (63, .maskSecondaryFn),
+        "function": (63, .maskSecondaryFn),
+        "globe": (63, .maskSecondaryFn)
     ]
 
     private static let keyCodeMap: [String: CGKeyCode] = [

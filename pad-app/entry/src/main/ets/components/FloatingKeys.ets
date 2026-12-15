@@ -16,7 +16,11 @@ const QUICK_CMD_SHORTCUTS: ShortcutItem[] = [
   { label: '⌘A', code: 'a', modifiers: ['cmd'] },
   { label: '⌘-', code: '-', modifiers: ['cmd'] },
   { label: '⌘0', code: '0', modifiers: ['cmd'] },
-  { label: '⌘+', code: '=', modifiers: ['cmd'] }
+  { label: '⌘+', code: '=', modifiers: ['cmd'] },
+  { label: 'F13', code: 'f13', modifiers: [] },
+  { label: 'F14', code: 'f14', modifiers: [] },
+  { label: 'F15', code: 'f15', modifiers: [] },
+  { label: 'Fn', code: 'fn', modifiers: [] }
 ];
 
 @Component
