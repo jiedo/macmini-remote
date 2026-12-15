@@ -29,6 +29,7 @@ import {
 } from '../components/BandwidthChart';
 import { ConnectionSettings, OFFICE_HOST_ADDRESS, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
 import { FloatingHud } from '../components/FloatingHud';
+import { InputSettings } from '../components/InputSettings';
 import {
   BALANCED_STREAM_PRESET,
   HD_STREAM_PRESET,
@@ -74,7 +75,7 @@ struct Index {
   @State hasPermissionWarn: boolean = false;
 
   // Navigation & overlay states
-  // Active popover: '' | 'connection' | 'audio' | 'settings'
+  // Active popover: '' | 'connection' | 'settings' | 'input' | 'audio'
   @State activePopover: string = '';
 
   // Voice & Audio states
@@ -1233,9 +1234,10 @@ struct Index {
   SettingsPanel() {
     Column({ space: 12 }) {
       Row({ space: 6 }) {
-        this.SettingsTab('connection', '连接与诊断')
-        this.SettingsTab('settings', '画质与键鼠')
-        this.SettingsTab('audio', '语音与音频')
+        this.SettingsTab('connection', '连接')
+        this.SettingsTab('settings', '分辨率')
+        this.SettingsTab('input', '键鼠')
+        this.SettingsTab('audio', '音频')
         Button('✕')
           .width(32)
           .height(32)
@@ -1287,24 +1289,25 @@ struct Index {
             toggleMicLock: () => this.toggleMicLock(),
             toggleDownlinkAudio: () => this.toggleDownlinkAudio()
           })
-        } else {
-          StreamSettings({
-            autoHdEnabled: $autoHdEnabled,
+        } else if (this.activePopover === 'input') {
+          InputSettings({
             showRemoteCursor: $showRemoteCursor,
             invertScroll: $invertScroll,
             swapCtrlCmd: $swapCtrlCmd,
+            syncStreamConfig: () => this.syncStreamConfig(),
+            closeOverlays: () => this.closeOverlays()
+          })
+        } else {
+          StreamSettings({
+            autoHdEnabled: $autoHdEnabled,
             streamMode: this.streamMode,
             streamWidth: this.streamWidth,
             streamFps: this.streamFps,
             streamQuality: this.streamQuality,
-            bandwidthSamples: this.bandwidthHistory,
-            bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectStreamPreset: (preset: StreamQualityPreset) => this.selectStreamPreset(preset),
             applyCustomStreamSettings: (width: number, fps: number, quality: number) =>
               this.applyCustomStreamSettings(width, fps, quality),
-            scheduleRoiUpdate: (delayMs: number) => this.scheduleRoiUpdate(delayMs),
-            syncStreamConfig: () => this.syncStreamConfig(),
-            closeOverlays: () => this.closeOverlays()
+            scheduleRoiUpdate: (delayMs: number) => this.scheduleRoiUpdate(delayMs)
           })
         }
       }

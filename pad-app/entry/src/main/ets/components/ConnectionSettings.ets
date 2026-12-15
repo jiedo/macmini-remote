@@ -60,7 +60,7 @@ export struct ConnectionSettings {
         Row({ space: 8 }) {
           Circle({ width: 9, height: 9 })
             .fill(this.isConnected ? '#22C55E' : '#F59E0B')
-          Text('连接与诊断')
+          Text('连接与网速')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor('#F8FAFC')
@@ -335,6 +335,8 @@ export struct ConnectionSettings {
           .backgroundColor('#0B1120')
           .borderRadius(8)
       }
+
+      Divider().color('#1E293B')
 
       Row({ space: 10 }) {
         Text(`↓ ${this.downloadRate}`)

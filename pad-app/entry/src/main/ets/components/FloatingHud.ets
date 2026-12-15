@@ -148,7 +148,7 @@ export struct FloatingHud {
           .hudButtonStyle()
           .fontSize(17)
           .fontColor('#F8FAFC')
-          .backgroundColor(this.activePopover === 'settings' ? '#2563EB' : '#1E293B')
+          .backgroundColor(this.activePopover === 'settings' || this.activePopover === 'input' ? '#2563EB' : '#1E293B')
           .onClick(() => this.togglePopover('settings'))
       }
       Row({ space: 4 }) {
