@@ -299,7 +299,11 @@ struct Index {
         this.sshConnecting = false;
         this.sshErrorText = '';
         this.statusText = this.activeViaSsh ? '已连接 (SSH)' : '已连接';
-        this.scheduleHudAutoHide(2600);
+        if (this.activePopover === 'connection') {
+          this.closeOverlays();
+        } else {
+          this.scheduleHudAutoHide(2600);
+        }
         this.syncStreamConfig();
       },
       onDisconnected: (reason: string) => {
@@ -1909,7 +1913,7 @@ struct Index {
           .height(30)
           .fontSize(12)
           .fontColor('#F8FAFC')
-          .backgroundColor('#0F172ACC')
+          .backgroundColor('#0F172A')
           .padding({ left: 12, right: 12 })
           .onClick(() => this.showImmersiveHud())
         if (this.mouseCaptured) {
@@ -1918,7 +1922,6 @@ struct Index {
       }
       .margin({ top: 12 })
     } else {
-      // Expanded translucent glass capsule
       Row({ space: 8 }) {
         Row({ space: 6 }) {
           Circle({ width: 7, height: 7 })
@@ -2007,7 +2010,7 @@ struct Index {
       .height(42)
       .padding({ left: 10, right: 10 })
       .margin({ top: 8 })
-      .backgroundColor('#0F172AE6')
+      .backgroundColor('#0F172A')
       .border({ width: 1, color: '#334155' })
       .borderRadius(21)
       .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
@@ -2242,7 +2245,7 @@ struct Index {
     .constraintSize({ maxWidth: 960 })
     .padding(8)
     .margin({ bottom: 8 })
-    .backgroundColor('#0F172AF0')
+    .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(12)
     .shadow({ radius: 22, color: '#000000AA', offsetX: 0, offsetY: 6 })
@@ -2568,7 +2571,7 @@ struct Index {
     }
     .width(this.connectionMode === 'ssh' ? 408 : 380)
     .padding(14)
-    .backgroundColor('#0F172AF2')
+    .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
@@ -2642,7 +2645,7 @@ struct Index {
     }
     .width(300)
     .padding(14)
-    .backgroundColor('#0F172AF2')
+    .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
@@ -2827,7 +2830,7 @@ struct Index {
     }
     .width(420)
     .padding(14)
-    .backgroundColor('#0F172AF2')
+    .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
