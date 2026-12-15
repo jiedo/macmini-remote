@@ -1,7 +1,6 @@
 import { common } from '@kit.AbilityKit';
-import { KeyboardAvoidMode, router } from '@kit.ArkUI';
+import { KeyboardAvoidMode, router, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
-import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
@@ -43,6 +42,8 @@ interface RoiRect {
 }
 
 const MAX_DISPLAY_SLOTS: number = 4;
+const FULLSCREEN_BORDER: number = 0.025;
+const MAX_SCREEN_SCALE: number = 3;
 const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
 
@@ -108,7 +109,6 @@ struct Index {
   // Navigation & overlay states
   // Active popover: '' | 'connection' | 'audio' | 'settings'
   @State activePopover: string = '';
-  @State isImmersive: boolean = false;
   @State hudExpanded: boolean = true;
   @State showCommandDock: boolean = false;
   @State showCmdShortcuts: boolean = false;
@@ -210,13 +210,22 @@ struct Index {
   private pinchStartOffsetY: number = 0;
   private lastMouseMoveSent: number = 0;
   private heldMacModifiers: Set<string> = new Set<string>();
-  private rawCtrlHeld: boolean = false;
-  private rawAltHeld: boolean = false;
   private activeMouseButton: string | null = null;
+  @State mouseCaptured: boolean = false;
+  private cursorWindow: window.Window | null = null;
+  private mouseVpPerUnit: number = 1;
+  private windowWidth: number = 0;
+  private windowHeight: number = 0;
+  private lastWindowX: number = -1;
+  private lastWindowY: number = -1;
+  private capturePress: boolean = false;
   private touchMouseDragging: boolean = false;
   private touchWheelActive: boolean = false;
   private lastHoverX: number = -9999;
   private lastHoverY: number = -9999;
+  private wheelStartX: number = -1;
+  private wheelStartY: number = -1;
+  private wheelPanActive: boolean = false;
   private lastWheelPanX: number = 0;
   private lastWheelPanY: number = 0;
   private lastAxisEventTime: number = 0;
@@ -290,6 +299,7 @@ struct Index {
         this.sshConnecting = false;
         this.sshErrorText = '';
         this.statusText = this.activeViaSsh ? '已连接 (SSH)' : '已连接';
+        this.scheduleHudAutoHide(2600);
         this.syncStreamConfig();
       },
       onDisconnected: (reason: string) => {
@@ -324,10 +334,8 @@ struct Index {
         this.clearRoiDebounce();
         this.resetZoom();
         this.stopAllAudio();
-        if (this.isImmersive) {
-          this.hudExpanded = true;
-          this.clearHudHideTimer();
-        }
+        this.hudExpanded = true;
+        this.clearHudHideTimer();
       },
       onPrivacyCurtainChange: (enabled: boolean) => {
         this.privacyCurtainOn = enabled;
@@ -502,13 +510,51 @@ struct Index {
     this.h264RoiGen += 1;
   }
 
+  private onCursorWindowEvent = (type: window.WindowEventType): void => {
+    if (type === window.WindowEventType.WINDOW_INACTIVE) {
+      this.releaseAllRemoteInputs();
+    }
+  };
+
+  private beginMouseCapture(x: number, y: number): void {
+    this.capturePress = this.isPointInsideVideoRect(x, y);
+  }
+
+  private finishMouseCapture(released: boolean, x: number, y: number): void {
+    const capture = this.capturePress && released && this.isPointInsideVideoRect(x, y);
+    this.capturePress = false;
+    if (!capture) {
+      return;
+    }
+    const win = this.getAbilityContext().windowStage.getMainWindowSync();
+    const result = h264Decoder.setCursorLock(win.getWindowProperties().id, true);
+    if (result !== 0) {
+      this.getUIContext().getPromptAction().showToast({ message: `鼠标锁定失败 (${result})` });
+      return;
+    }
+    win.on('windowEvent', this.onCursorWindowEvent);
+    this.cursorWindow = win;
+    this.mouseCaptured = true;
+    this.focusScreenCanvas();
+  }
+
   private clearHeldInputState(): void {
+    this.lastHoverX = -9999;
+    this.lastHoverY = -9999;
+    this.mouseVpPerUnit = 1;
+    this.lastWindowX = -1;
+    this.lastWindowY = -1;
+    this.capturePress = false;
+    if (this.cursorWindow) {
+      this.cursorWindow.off('windowEvent', this.onCursorWindowEvent);
+      h264Decoder.setCursorLock(this.cursorWindow.getWindowProperties().id, false);
+      this.cursorWindow = null;
+    }
+    this.mouseCaptured = false;
     this.heldMacModifiers.clear();
-    this.rawCtrlHeld = false;
-    this.rawAltHeld = false;
     this.activeMouseButton = null;
     this.touchMouseDragging = false;
-    this.touchWheelActive = false;
+    this.handleMouseWheelPanEnd();
   }
 
   private releaseAllRemoteInputs(): void {
@@ -538,12 +584,12 @@ struct Index {
 
   private scheduleHudAutoHide(delayMs: number = 3500): void {
     this.clearHudHideTimer();
-    if (!this.isImmersive || !this.isConnected || this.activePopover.length > 0 || this.showCommandDock) {
+    if (!this.isConnected || this.activePopover.length > 0 || this.showCommandDock) {
       return;
     }
     this.hudHideTimer = setTimeout(() => {
       this.hudHideTimer = -1;
-      if (this.isImmersive && this.activePopover.length === 0 && !this.showCommandDock && this.isConnected) {
+      if (this.activePopover.length === 0 && !this.showCommandDock && this.isConnected) {
         this.hudExpanded = false;
       }
     }, delayMs);
@@ -554,30 +600,6 @@ struct Index {
     this.scheduleHudAutoHide(3500);
   }
 
-  private enterImmersive(): void {
-    this.dismissKeyboard();
-    this.activePopover = '';
-    this.showCommandDock = false;
-    this.showCmdShortcuts = false;
-    this.isImmersive = true;
-    this.hudExpanded = true;
-    this.syncStreamConfig();
-    this.scheduleHudAutoHide(2600);
-    setTimeout(() => {
-      this.focusScreenCanvas();
-    }, 60);
-  }
-
-  private exitImmersive(): void {
-    this.releaseAllRemoteInputs();
-    this.clearHudHideTimer();
-    this.isImmersive = false;
-    this.hudExpanded = true;
-    this.showCommandDock = false;
-    this.showCmdShortcuts = false;
-    this.activePopover = '';
-  }
-
   private toggleCommandDock(): void {
     this.showCommandDock = !this.showCommandDock;
     if (this.showCommandDock) {
@@ -586,9 +608,7 @@ struct Index {
     } else {
       this.showCmdShortcuts = false;
       this.dismissKeyboard();
-      if (this.isImmersive) {
-        this.scheduleHudAutoHide(2000);
-      }
+      this.scheduleHudAutoHide(2000);
       setTimeout(() => {
         this.focusScreenCanvas();
       }, 50);
@@ -610,12 +630,10 @@ struct Index {
   private closeOverlays(): void {
     this.dismissKeyboard();
     this.activePopover = '';
-    if (this.isImmersive) {
-      this.scheduleHudAutoHide(2500);
-      setTimeout(() => {
-        this.focusScreenCanvas();
-      }, 40);
-    }
+    this.scheduleHudAutoHide(2500);
+    setTimeout(() => {
+      this.focusScreenCanvas();
+    }, 40);
   }
 
   private formatBytes(bytes: number): string {
@@ -769,15 +787,6 @@ struct Index {
       this.streamWidth,
       this.showRemoteCursor
     );
-  }
-
-  private getStreamModeLabel(): string {
-    for (let i = 0; i < STREAM_PRESETS.length; i++) {
-      if (STREAM_PRESETS[i].id === this.streamMode) {
-        return STREAM_PRESETS[i].label;
-      }
-    }
-    return `${this.streamWidth}·${this.streamFps}F`;
   }
 
   private selectStreamPreset(preset: StreamQualityPreset): void {
@@ -1003,9 +1012,7 @@ struct Index {
       this.showCommandDock = false;
       this.showCmdShortcuts = false;
       this.dismissKeyboard();
-      if (this.isImmersive) {
-        this.scheduleHudAutoHide(2000);
-      }
+      this.scheduleHudAutoHide(2000);
       setTimeout(() => {
         this.focusScreenCanvas();
       }, 60);
@@ -1028,23 +1035,6 @@ struct Index {
     const isDown = event.type === KeyType.Down;
     const keyCode = event.keyCode;
     hilog.info(0x0002, 'KeyInput', 'keyCode=%{public}d type=%{public}d connected=%{public}s', keyCode, event.type, `${this.isConnected}`);
-
-    // Track raw Ctrl & Alt for local escape hotkey (Ctrl + Alt + Esc)
-    if (keyCode === KeyCode.KEYCODE_CTRL_LEFT || keyCode === KeyCode.KEYCODE_CTRL_RIGHT) {
-      this.rawCtrlHeld = isDown;
-    } else if (keyCode === KeyCode.KEYCODE_ALT_LEFT || keyCode === KeyCode.KEYCODE_ALT_RIGHT) {
-      this.rawAltHeld = isDown;
-    }
-
-    if (isDown && keyCode === KeyCode.KEYCODE_ESCAPE && this.rawCtrlHeld && this.rawAltHeld) {
-      event.stopPropagation();
-      if (this.isImmersive) {
-        this.exitImmersive();
-      } else {
-        this.enterImmersive();
-      }
-      return true;
-    }
 
     if (!this.isConnected) {
       return false;
@@ -1116,32 +1106,30 @@ struct Index {
     return (rh * d.height) / Math.max(this.desktopHeight, 1);
   }
 
+  private desktopBaseScale(): number {
+    const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
+    const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
+    // Cover the viewport with the framed desktop, keeping input in unframed coordinates.
+    return Math.max(sx, sy) / (1 + 2 * FULLSCREEN_BORDER);
+  }
+
   private getDrawWidth(): number {
-    const viewW = Math.max(this.screenViewWidth, 1);
-    const viewH = Math.max(this.screenViewHeight, 1);
-    const remoteAspect = Math.max(this.desktopWidth, 1) / Math.max(this.desktopHeight, 1);
-    const viewAspect = viewW / viewH;
-    return viewAspect > remoteAspect ? viewH * remoteAspect : viewW;
+    return this.desktopWidth * this.desktopBaseScale();
   }
 
   private getDrawHeight(): number {
-    const viewW = Math.max(this.screenViewWidth, 1);
-    const viewH = Math.max(this.screenViewHeight, 1);
-    const remoteAspect = Math.max(this.desktopWidth, 1) / Math.max(this.desktopHeight, 1);
-    const viewAspect = viewW / viewH;
-    return viewAspect > remoteAspect ? viewH : viewW / remoteAspect;
+    return this.desktopHeight * this.desktopBaseScale();
   }
 
   private clampScreenOffset(ox: number, oy: number, scale: number): void {
-    if (scale <= 1.01) {
-      this.screenOffsetX = 0;
-      this.screenOffsetY = 0;
-      return;
-    }
-    const maxX = Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
-    const maxY = Math.max(0, (this.getDrawHeight() * scale - this.screenViewHeight) / 2);
-    this.screenOffsetX = Math.min(Math.max(ox, -maxX), maxX);
-    this.screenOffsetY = Math.min(Math.max(oy, -maxY), maxY);
+    const width = this.getDrawWidth() * scale;
+    const height = this.getDrawHeight() * scale;
+    const borderX = Math.min(width, this.screenViewWidth) * FULLSCREEN_BORDER;
+    const borderY = Math.min(height, this.screenViewHeight) * FULLSCREEN_BORDER;
+    const limitX = Math.max(0, (width - this.screenViewWidth) / 2 + borderX);
+    const limitY = Math.max(0, (height - this.screenViewHeight) / 2 + borderY);
+    this.screenOffsetX = Math.min(Math.max(ox, -limitX), limitX);
+    this.screenOffsetY = Math.min(Math.max(oy, -limitY), limitY);
   }
 
   private resetZoom(): void {
@@ -1183,28 +1171,110 @@ struct Index {
     return [nx, ny];
   }
 
+  private updateEdgePan(event: MouseEvent): void {
+    if (!this.isConnected || this.mouseCaptured || event.action !== MouseAction.Move) {
+      return;
+    }
+    const prevX = this.lastWindowX;
+    const prevY = this.lastWindowY;
+    this.lastWindowX = event.x;
+    this.lastWindowY = event.y;
+    if (this.capturePress || this.wheelPanActive || prevX < 0 || prevY < 0 ||
+      this.windowWidth <= 0 || this.windowHeight <= 0) {
+      return;
+    }
+    const rawX = event.rawDeltaX ?? 0;
+    const rawY = event.rawDeltaY ?? 0;
+    const dx = event.x - prevX;
+    const dy = event.y - prevY;
+    const left = event.x <= 1;
+    const right = event.x >= this.windowWidth - 1;
+    const top = event.y <= 1;
+    const bottom = event.y >= this.windowHeight - 1;
+    if (!left && !right && !top && !bottom) {
+      // Learn the system pointer gain only from unconstrained motion.
+      const rawDistance = Math.hypot(rawX, rawY);
+      if (rawDistance > 0 && dx * rawX + dy * rawY > 0) {
+        this.mouseVpPerUnit = Math.hypot(dx, dy) / rawDistance;
+      }
+      return;
+    }
+    // Only the part of each outward movement lost to clipping moves the desktop.
+    const excessX = rawX * this.mouseVpPerUnit - dx;
+    const excessY = rawY * this.mouseVpPerUnit - dy;
+    const panX = left && rawX < 0 ? Math.min(0, excessX) : right && rawX > 0 ? Math.max(0, excessX) : 0;
+    const panY = top && rawY < 0 ? Math.min(0, excessY) : bottom && rawY > 0 ? Math.max(0, excessY) : 0;
+    if (panX === 0 && panY === 0) {
+      return;
+    }
+    const x = this.screenOffsetX;
+    const y = this.screenOffsetY;
+    this.clampScreenOffset(x - panX, y - panY, this.screenScale);
+    if (x !== this.screenOffsetX || y !== this.screenOffsetY) {
+      this.scheduleRoiUpdate(100);
+    }
+  }
+
+  private routeWheel(dx: number, dy: number, x: number, y: number): void {
+    if (this.mouseCaptured) {
+      const dir = this.invertScroll ? 1 : -1;
+      this.client?.sendScroll(dx * dir, dy * dir);
+      return;
+    }
+    if (dy === 0 || x < 0 || y < 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+      return;
+    }
+    const next = Math.min(MAX_SCREEN_SCALE, Math.max(1, this.screenScale * Math.exp(-dy / 240)));
+    if (next === this.screenScale) {
+      return;
+    }
+    // Keep the desktop point under the pointer fixed, even across letterbox margins.
+    const anchor = this.mapScreenPoint(x, y);
+    const delta = next - this.screenScale;
+    this.screenOffsetX -= (anchor[0] - 0.5) * this.getDrawWidth() * delta;
+    this.screenOffsetY -= (anchor[1] - 0.5) * this.getDrawHeight() * delta;
+    this.screenScale = next;
+    this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, next);
+    this.scheduleRoiUpdate(120);
+  }
+
   private handleScreenTouch(event: TouchEvent): void {
     if (event.type === TouchType.Down && this.keyboardFocused) {
       this.dismissKeyboard();
     }
-    if (!this.isConnected || event.touches.length === 0) {
+    if (!this.isConnected) {
       return;
     }
 
-    // If HarmonyOS routes mouse wheel axis events into onTouch, forward as scroll instead of moving cursor
+    const t = event.touches[0] ?? event.changedTouches[0];
+    // Keep the local touch origin separate from hover and synthetic pan movement.
+    if (!this.wheelPanActive) {
+      if (event.type === TouchType.Down && event.touches.length === 1) {
+        this.wheelStartX = t.x;
+        this.wheelStartY = t.y;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.wheelStartX = -1;
+        this.wheelStartY = -1;
+      }
+    }
+
+    // HarmonyOS can deliver wheel axes through touch events.
     const axisV = event.axisVertical ?? 0;
     const axisH = event.axisHorizontal ?? 0;
     if (axisV !== 0 || axisH !== 0) {
       this.lastAxisEventTime = Date.now();
-      const dir = this.invertScroll ? 1 : -1;
       const scaleV = Math.abs(axisV) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(axisH) <= 2 ? 32.0 : 4.0;
       hilog.info(0x0001, 'MouseInput', 'TouchAxis v=%{public}s h=%{public}s', axisV.toFixed(2), axisH.toFixed(2));
-      this.client?.sendScroll(axisH * scaleH * dir, axisV * scaleV * dir);
+      this.routeWheel(axisH * scaleH, axisV * scaleV,
+        this.wheelStartX >= 0 ? this.wheelStartX : (t?.x ?? this.lastHoverX),
+        this.wheelStartY >= 0 ? this.wheelStartY : (t?.y ?? this.lastHoverY));
       return;
     }
 
-    const t = event.touches[0];
+    if (!t) {
+      return;
+    }
 
     // On HarmonyOS tablets, external mouse left-click & drag is delivered to onTouch with
     // source=TouchScreen(2) and sourceTool=MOUSE(7 or SourceTool.MOUSE), bypassing onMouse Press/Release.
@@ -1212,6 +1282,14 @@ struct Index {
       event.sourceTool === SourceTool.MOUSE ||
       event.sourceTool === 7;
     if (isMouseTool) {
+      if (!this.mouseCaptured) {
+        if (event.type === TouchType.Down) {
+          this.beginMouseCapture(t.x, t.y);
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.finishMouseCapture(event.type === TouchType.Up, t.x, t.y);
+        }
+        return;
+      }
       if (this.activeMouseButton !== null) {
         return;
       }
@@ -1254,6 +1332,7 @@ struct Index {
     if (event.touches.length === 1 && event.type === TouchType.Down) {
       const nearMouseCursor = Math.abs(t.x - this.lastHoverX) <= 6 && Math.abs(t.y - this.lastHoverY) <= 6;
       if (t.id >= 10000 || nearMouseCursor) {
+        this.touchMoved = true;
         this.touchWheelActive = true;
         this.lastTouchX = t.x;
         this.lastTouchY = t.y;
@@ -1310,7 +1389,7 @@ struct Index {
         }
         if (this.twoFingerMode === 'pinch') {
           const rawScale = dist / this.twoFingerStartDist;
-          const next = Math.min(Math.max(this.pinchStartScale * rawScale, 1.0), 6.0);
+          const next = Math.min(Math.max(this.pinchStartScale * rawScale, 1.0), MAX_SCREEN_SCALE);
           const ratio = next / Math.max(this.pinchStartScale, 0.1);
           const cx = this.screenViewWidth / 2;
           const cy = this.screenViewHeight / 2;
@@ -1358,7 +1437,7 @@ struct Index {
     // Unified single-finger touch:
     // - Tap / Double-tap -> Mac left click / double-click
     // - Long press (450ms) -> Mac right click
-    // - Drag (when zoomed) -> Pan unified canvas across displays
+    // - Drag -> Pan the overflow, including at minimum fullscreen zoom
     if (event.type === TouchType.Down) {
       this.clearLongPressTimer();
       this.clearRoiDebounce();
@@ -1397,7 +1476,7 @@ struct Index {
         this.touchMoved = true;
         this.clearLongPressTimer();
       }
-      if (this.touchMoved && this.screenScale > 1.01) {
+      if (this.touchMoved) {
         this.clampScreenOffset(this.screenOffsetX + dx, this.screenOffsetY + dy, this.screenScale);
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
@@ -1447,11 +1526,6 @@ struct Index {
     this.lastHoverX = event.x;
     this.lastHoverY = event.y;
 
-    // Top-edge hover reveals floating HUD in immersive fullscreen
-    if (this.isImmersive && event.action === MouseAction.Move && event.y <= 6 && !this.hudExpanded) {
-      this.showImmersiveHud();
-    }
-
     if (event.action === MouseAction.Press && this.keyboardFocused) {
       this.dismissKeyboard();
     }
@@ -1460,7 +1534,20 @@ struct Index {
       return;
     }
 
+    // Let floating moves reach the full window, including the area above the canvas.
+    if (!this.mouseCaptured && event.action === MouseAction.Move) {
+      return;
+    }
     event.stopPropagation();
+
+    if (!this.mouseCaptured) {
+      if (event.action === MouseAction.Press && event.button === MouseButton.Left) {
+        this.beginMouseCapture(event.x, event.y);
+      } else if (event.action === MouseAction.Release || event.action === MouseAction.CANCEL) {
+        this.finishMouseCapture(event.action === MouseAction.Release, event.x, event.y);
+      }
+      return;
+    }
 
     const mapped = this.mapScreenPoint(event.x, event.y);
     const nx = mapped[0];
@@ -1487,7 +1574,7 @@ struct Index {
         this.client?.sendMouseDown(btn);
       }
     } else if (event.action === MouseAction.Release) {
-      const btn = this.mapMouseButton(event.button) ?? this.activeMouseButton;
+      const btn = this.activeMouseButton;
       if (btn !== null) {
         this.activeMouseButton = null;
         hilog.info(0x0002, 'MouseInput', 'Release btn=%{public}s nx=%{public}s ny=%{public}s', btn, nx.toFixed(3), ny.toFixed(3));
@@ -1515,18 +1602,23 @@ struct Index {
     }
     if (v !== 0 || h !== 0) {
       this.lastAxisEventTime = Date.now();
-      const dir = this.invertScroll ? 1 : -1;
       const scaleV = Math.abs(v) <= 2 ? 32.0 : 4.0;
       const scaleH = Math.abs(h) <= 2 ? 32.0 : 4.0;
-      this.client?.sendScroll(h * scaleH * dir, v * scaleV * dir);
+      this.routeWheel(h * scaleH, v * scaleV, event.x, event.y);
     }
   }
 
   private handleMouseWheelPanStart(event: GestureEvent): void {
     this.lastWheelPanX = event.offsetX;
     this.lastWheelPanY = event.offsetY;
-    if (!this.isConnected) {
+    if (!this.isConnected || this.capturePress) {
       return;
+    }
+    this.wheelPanActive = true;
+    if (this.wheelStartX < 0 || this.wheelStartY < 0) {
+      const finger = event.fingerList[0];
+      this.wheelStartX = finger ? finger.localX - event.offsetX : this.lastHoverX;
+      this.wheelStartY = finger ? finger.localY - event.offsetY : this.lastHoverY;
     }
     // Even if mouse moved slightly right before scrolling (missing TouchDown cursor check),
     // a HarmonyOS wheel pan always has exact 0 horizontal offset with non-zero vertical offset.
@@ -1534,16 +1626,16 @@ struct Index {
       event.offsetX === 0 && Math.abs(event.offsetY) >= 2) {
       this.touchWheelActive = true;
     }
-    if (this.touchWheelActive && (event.offsetX !== 0 || event.offsetY !== 0)) {
-      const dir = this.invertScroll ? -1 : 1;
-      hilog.info(0x0001, 'MouseInput', 'PanWheelStart ox=%{public}s oy=%{public}s',
-        event.offsetX.toFixed(1), event.offsetY.toFixed(1));
-      this.client?.sendScroll(event.offsetX * 2.2 * dir, event.offsetY * 2.2 * dir);
+    if (this.touchWheelActive && Date.now() - this.lastAxisEventTime >= 40 &&
+      (event.offsetX !== 0 || event.offsetY !== 0)) {
+      hilog.info(0x0001, 'MouseInput', 'PanWheelStart anchor=(%{public}f,%{public}f) hover=(%{public}f,%{public}f)',
+        this.wheelStartX, this.wheelStartY, this.lastHoverX, this.lastHoverY);
+      this.routeWheel(-event.offsetX * 2.2, -event.offsetY * 2.2, this.wheelStartX, this.wheelStartY);
     }
   }
 
   private handleMouseWheelPanUpdate(event: GestureEvent): void {
-    if (!this.isConnected) {
+    if (!this.isConnected || this.capturePress) {
       return;
     }
     // Skip if onAxisEvent already handled this wheel event
@@ -1573,172 +1665,37 @@ struct Index {
     const scrollX = axisH !== 0 ? axisH * (Math.abs(axisH) <= 2 ? 32.0 : 4.0) : dx * 2.2;
     const scrollY = axisV !== 0 ? axisV * (Math.abs(axisV) <= 2 ? 32.0 : 4.0) : dy * 2.2;
     if (scrollX !== 0 || scrollY !== 0) {
-      const dir = this.touchWheelActive ? (this.invertScroll ? -1 : 1) : (this.invertScroll ? 1 : -1);
-      this.client?.sendScroll(scrollX * dir, scrollY * dir);
+      const dir = this.touchWheelActive ? -1 : 1;
+      this.routeWheel(scrollX * dir, scrollY * dir, this.wheelStartX, this.wheelStartY);
     }
   }
 
   private handleMouseWheelPanEnd(): void {
+    this.wheelPanActive = false;
     this.touchWheelActive = false;
+    this.wheelStartX = -1;
+    this.wheelStartY = -1;
   }
 
   // ==================== Top Navigation Bar ====================
 
   @Builder
-  TopNavBar() {
-    Row() {
-      // Left: Compact Connection Status Pill (fixed-width bandwidth prevents horizontal jitter)
-      Row({ space: 8 }) {
-        Circle({ width: 9, height: 9 })
-          .fill(this.isConnected ? (this.hasPermissionWarn ? '#F59E0B' : '#22C55E') : '#64748B')
-
-        Text(this.isConnected ? this.hostName : this.statusText)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F8FAFC')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .constraintSize({ maxWidth: 140 })
-
-        if (this.isConnected) {
-          Text(`↓${this.formatBandwidth(this.rxBandwidthBps)}`)
-            .width(58)
-            .textAlign(TextAlign.End)
-            .maxLines(1)
-            .fontSize(12)
-            .fontColor('#38BDF8')
-        }
-
-        Text('▾')
-          .fontSize(12)
-          .fontColor('#94A3B8')
-      }
-      .height(38)
-      .padding({ left: 12, right: 12 })
-      .backgroundColor(this.activePopover === 'connection' ? '#1E293B' : '#111827')
-      .border({ width: 1, color: this.activePopover === 'connection' ? '#3B82F6' : '#1E293B' })
-      .borderRadius(19)
-      .onClick(() => this.togglePopover('connection'))
-
-      Blank()
-
-      // Right: Action Controls
-      Row({ space: 8 }) {
-        if (this.keyboardFocused) {
-          Button('收起键盘')
-            .height(38)
-            .fontSize(13)
-            .backgroundColor('#D97706')
-            .fontColor('#FFFFFF')
-            .borderRadius(10)
-            .padding({ left: 12, right: 12 })
-            .onClick(() => this.dismissKeyboard())
-        }
-
-        // Voice / Mic Popover Trigger
-        Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
-          .height(38)
-          .fontSize(14)
-          .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : (this.activePopover === 'audio' ? '#1E293B' : '#111827'))
-          .fontColor('#F8FAFC')
-          .border({ width: 1, color: this.micLockedOn || this.pttPressed ? '#22C55E' : '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.togglePopover('audio'))
-
-        // Quick Mac Speaker Toggle
-        Button(this.downlinkAudioOn ? '🔊' : '🔇')
-          .height(38)
-          .fontSize(14)
-          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#111827')
-          .fontColor('#F8FAFC')
-          .border({ width: 1, color: this.downlinkAudioOn ? '#38BDF8' : '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => {
-            this.toggleDownlinkAudio();
-          })
-
-        // Privacy Curtain Toggle (blacks out local Mac display while keeping remote view visible)
-        Button(this.privacyCurtainOn ? '🕶 开' : '🕶')
-          .height(38)
-          .fontSize(14)
-          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#111827')
-          .fontColor('#F8FAFC')
-          .border({ width: 1, color: this.privacyCurtainOn ? '#A78BFA' : '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => {
-            this.togglePrivacyCurtain();
-          })
-
-        // One-Click Lock Mac Screen
-        Button('🔒')
-          .height(38)
-          .fontSize(14)
-          .backgroundColor('#111827')
-          .fontColor('#F8FAFC')
-          .border({ width: 1, color: '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => {
-            this.lockRemoteScreen();
-          })
-
-        // On-Demand Command & Voice/Text Input Dock Trigger
-        Button('⌨')
-          .height(38)
-          .fontSize(15)
-          .backgroundColor(this.showCommandDock ? '#2563EB' : '#111827')
-          .fontColor('#F8FAFC')
-          .border({ width: 1, color: this.showCommandDock ? '#3B82F6' : '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.toggleCommandDock())
-
-        // Remote Controller Inspector Page Trigger
-        Button('🎮 遥控器')
-          .height(38)
-          .fontSize(13)
-          .backgroundColor('#111827')
-          .fontColor('#E2E8F0')
-          .border({ width: 1, color: '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => {
-            this.closeOverlays();
-            router.pushUrl({ url: 'pages/RemoteInspector' });
-          })
-
-        // Quality & Input Settings Popover Trigger
-        Button(`⚙ ${this.getStreamModeLabel()}`)
-          .height(38)
-          .fontSize(13)
-          .backgroundColor(this.activePopover === 'settings' ? '#1E293B' : '#111827')
-          .fontColor('#E2E8F0')
-          .border({ width: 1, color: this.activePopover === 'settings' ? '#3B82F6' : '#1E293B' })
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.togglePopover('settings'))
-
-        // Immersive Fullscreen Trigger
-        Button('⛶ 全屏')
-          .height(38)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor('#2563EB')
-          .fontColor('#FFFFFF')
-          .borderRadius(10)
-          .padding({ left: 14, right: 14 })
-          .onClick(() => this.enterImmersive())
-      }
+  MouseModeControl() {
+    if (this.isConnected) {
+      Button(this.mouseCaptured ? '解锁鼠标' : '浮动')
+        .height(30)
+        .fontSize(12)
+        .fontColor(this.mouseCaptured ? '#FFFFFF' : '#7DD3FC')
+        .backgroundColor(this.mouseCaptured ? '#0369A1' : '#1E293B')
+        .padding({ left: 10, right: 10 })
+        .onClick(() => {
+          if (this.mouseCaptured) {
+            this.releaseAllRemoteInputs();
+          } else {
+            this.getUIContext().getPromptAction().showToast({ message: '滚轮缩放，靠边平移，左键点击画面抓取鼠标' });
+          }
+        })
     }
-    .width('100%')
-    .height(52)
-    .padding({ left: 14, right: 14 })
-    .backgroundColor('#0B1120')
-    .border({ width: { bottom: 1 }, color: '#1E293B' })
-    .alignItems(VerticalAlign.Center)
   }
 
   // ==================== Unified Live Screen Canvas ====================
@@ -1905,6 +1862,13 @@ struct Index {
     })
     .onTouch((event: TouchEvent) => this.handleScreenTouch(event))
     .onMouse((event: MouseEvent) => this.handleScreenMouse(event))
+    .onHover((inside: boolean) => {
+      if (!inside) {
+        this.lastHoverX = -9999;
+        this.lastHoverY = -9999;
+        this.capturePress = false;
+      }
+    })
     .onAxisEvent((event: AxisEvent) => this.handleMouseWheel(event))
     .gesture(
       PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
@@ -1929,21 +1893,19 @@ struct Index {
   @Builder
   ImmersiveFloatingHud() {
     if (!this.hudExpanded) {
-      // Minimal translucent top handle
       Row({ space: 6 }) {
-        Circle({ width: 6, height: 6 })
-          .fill(this.isConnected ? '#22C55E' : '#F59E0B')
-        Row()
-          .width(36)
-          .height(4)
-          .backgroundColor('#CBD5E1')
-          .borderRadius(2)
+        Button('菜单')
+          .height(30)
+          .fontSize(12)
+          .fontColor('#F8FAFC')
+          .backgroundColor('#0F172ACC')
+          .padding({ left: 12, right: 12 })
+          .onClick(() => this.showImmersiveHud())
+        if (this.mouseCaptured) {
+          this.MouseModeControl()
+        }
       }
-      .padding({ left: 12, right: 12, top: 6, bottom: 8 })
-      .backgroundColor('#0F172A66')
-      .borderRadius({ bottomLeft: 12, bottomRight: 12 })
-      .opacity(0.65)
-      .onClick(() => this.showImmersiveHud())
+      .margin({ top: 12 })
     } else {
       // Expanded translucent glass capsule
       Row({ space: 8 }) {
@@ -1965,6 +1927,8 @@ struct Index {
         }
         .padding({ left: 6, right: 4 })
         .onClick(() => this.togglePopover('connection'))
+
+        this.MouseModeControl()
 
         Button(this.micLockedOn || this.pttPressed ? '🎤 开' : '🎤')
           .height(30)
@@ -2028,16 +1992,6 @@ struct Index {
           .borderRadius(15)
           .padding({ left: 11, right: 11 })
           .onClick(() => this.togglePopover('settings'))
-
-        Button('退出全屏')
-          .height(30)
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor('#334155')
-          .fontColor('#F8FAFC')
-          .borderRadius(15)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.exitImmersive())
       }
       .height(42)
       .padding({ left: 10, right: 10 })
@@ -2607,7 +2561,7 @@ struct Index {
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
-    .margin({ top: this.isImmersive ? 56 : 58, left: 14 })
+    .margin({ top: 56, left: 14 })
   }
 
   @Builder
@@ -2857,11 +2811,6 @@ struct Index {
             this.closeOverlays();
             router.pushUrl({ url: 'pages/RemoteInspector' });
           })
-
-        Text('提示：全屏下按 Ctrl + Alt + Esc 可快速切换/退出全屏')
-          .fontSize(10)
-          .fontColor('#64748B')
-          .width('100%')
       }
       .width('100%')
     }
@@ -2880,27 +2829,21 @@ struct Index {
     Stack({ alignContent: Alignment.TopStart }) {
       // Main workspace (Unified Live Screen Mirroring)
       Column() {
-        if (!this.isImmersive) {
-          this.TopNavBar()
-        }
-
         this.ScreenModeBody()
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.isImmersive ? '#000000' : '#090D16')
+      .backgroundColor('#000000')
 
       // Immersive Top Floating HUD
-      if (this.isImmersive) {
-        Row() {
-          this.ImmersiveFloatingHud()
-        }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-        .hitTestBehavior(HitTestMode.Transparent)
+      Row() {
+        this.ImmersiveFloatingHud()
       }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .hitTestBehavior(HitTestMode.Transparent)
 
-      // Floating Command & Text Input Dock (Normal / Immersive)
+      // Floating Command & Text Input Dock
       if (this.showCommandDock) {
         Column() {
           Blank()
@@ -2932,8 +2875,13 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.isImmersive ? '#000000' : '#090D16')
+    .backgroundColor('#000000')
     .focusable(true)
+    .onAreaChange((_oldVal: Area, area: Area) => {
+      this.windowWidth = Number(area.width);
+      this.windowHeight = Number(area.height);
+    })
+    .onMouse((event: MouseEvent) => this.updateEdgePan(event))
     .onKeyEventDispatch((event: KeyEvent): boolean => this.handleHardwareKeyEvent(event))
     .onKeyEvent((event: KeyEvent) => {
       this.handleHardwareKeyEvent(event);

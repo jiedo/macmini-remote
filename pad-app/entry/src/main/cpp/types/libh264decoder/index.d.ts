@@ -1,3 +1,4 @@
+export const setCursorLock: (windowId: number, locked: boolean) => number;
 export const attachSurface: (slot: number, surfaceId: string) => boolean;
 export const detachSurface: (slot: number) => void;
 export const decodeFrame: (
