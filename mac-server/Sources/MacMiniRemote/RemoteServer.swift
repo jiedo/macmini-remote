@@ -49,7 +49,7 @@ final class RemoteServer {
     private(set) var streamQuality: Double = 0.45
     private var clientWantsScreen = false
     private var clientWantsDownlinkAudio = false
-    private var clientShowsCursor = true
+    private var clientShowsCursor = false
 
     init() {
         streamer.onH264Frame = { [weak self] displayIndex, h264Data, isKeyFrame, width, height in
@@ -220,7 +220,7 @@ final class RemoteServer {
                     self.connectedClientVersion = nil
                     self.clientWantsScreen = false
                     self.clientWantsDownlinkAudio = false
-                    self.clientShowsCursor = true
+                    self.clientShowsCursor = false
                     self.wakeRecoveryWorkItem?.cancel()
                     self.wakeRecoveryWorkItem = nil
                     self.displayWakeController.release()

@@ -410,7 +410,7 @@ export class RemoteClient {
     fps: number = 15,
     quality: number = 0.50,
     width: number = 1280,
-    showsCursor: boolean = true
+    showsCursor: boolean = false
   ): void {
     const msg: StreamConfigMessage = {
       type: 'stream_config',

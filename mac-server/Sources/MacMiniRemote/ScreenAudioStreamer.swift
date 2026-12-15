@@ -310,7 +310,7 @@ final class ScreenAudioStreamer {
     private var sendAudio = false
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
-    private var showsCursor: Bool = true
+    private var showsCursor: Bool = false
     private var roiActive = false
     private var roiDisplayIndex: Int = 0
     private var normalizedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -374,7 +374,7 @@ final class ScreenAudioStreamer {
         roiActive = false
         roiDisplayIndex = 0
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        showsCursor = true
+        showsCursor = false
         for session in sessions.values {
             session.resetEncoderState()
         }

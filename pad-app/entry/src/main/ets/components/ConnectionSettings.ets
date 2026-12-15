@@ -1,4 +1,5 @@
 import { APP_VERSION } from '../services/Protocol';
+import { BandwidthChart, BandwidthSample } from './BandwidthChart';
 
 export interface QuickHostItem {
   label: string;
@@ -31,6 +32,8 @@ export struct ConnectionSettings {
   @Prop totalTrafficBytes: number;
   @Prop downloadRate: string;
   @Prop uploadRate: string;
+  @Prop bandwidthSamples: BandwidthSample[] = [];
+  @Prop bandwidthHistoryVersion: number = 0;
   @Require selectQuickHost: (address: string) => void = () => {};
   @Require selectSshMode: () => void = () => {};
   @Require dismissKeyboard: () => void = () => {};
@@ -357,6 +360,11 @@ export struct ConnectionSettings {
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+
+      BandwidthChart({
+        samples: this.bandwidthSamples,
+        historyVersion: this.bandwidthHistoryVersion
+      })
     }
     .width('100%')
   }

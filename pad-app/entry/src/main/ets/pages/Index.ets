@@ -22,10 +22,16 @@ import {
 import { SshTunnelService } from '../services/SshTunnelService';
 
 import { AudioSettings } from '../components/AudioSettings';
+import {
+  BANDWIDTH_BUCKET_SECONDS,
+  BANDWIDTH_HISTORY_MAX_POINTS,
+  BandwidthSample
+} from '../components/BandwidthChart';
 import { ConnectionSettings, OFFICE_HOST_ADDRESS, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
 import { FloatingHud } from '../components/FloatingHud';
 import {
   BALANCED_STREAM_PRESET,
+  HD_STREAM_PRESET,
   SSH_STREAM_PRESET,
   StreamQualityPreset,
   StreamSettings,
@@ -106,15 +112,15 @@ struct Index {
   @State screenOffsetY: number = 0;
 
   // Input & cursor preferences
-  @State showRemoteCursor: boolean = true;
+  @State showRemoteCursor: boolean = false;
   @State invertScroll: boolean = false;
   @State swapCtrlCmd: boolean = false;
 
-  // Pad-controlled stream quality & bandwidth states (default to office LAN ultra preset)
-  @State streamMode: string = ULTRA_STREAM_PRESET.id;
-  @State streamWidth: number = ULTRA_STREAM_PRESET.width;
-  @State streamFps: number = ULTRA_STREAM_PRESET.fps;
-  @State streamQuality: number = ULTRA_STREAM_PRESET.quality;
+  // Pad-controlled stream quality & bandwidth states (default to office LAN HD preset)
+  @State streamMode: string = HD_STREAM_PRESET.id;
+  @State streamWidth: number = HD_STREAM_PRESET.width;
+  @State streamFps: number = HD_STREAM_PRESET.fps;
+  @State streamQuality: number = HD_STREAM_PRESET.quality;
 
   // Text input states
   @State keyboardFocused: boolean = false;
@@ -123,6 +129,13 @@ struct Index {
   @State rxBandwidthBps: number = 0;
   @State txBandwidthBps: number = 0;
   @State totalTrafficBytes: number = 0;
+  @State bandwidthHistory: BandwidthSample[] = [];
+  @State bandwidthHistoryVersion: number = 0;
+  private bwBucketRxSum: number = 0;
+  private bwBucketRxPeak: number = 0;
+  private bwBucketTxSum: number = 0;
+  private bwBucketTicks: number = 0;
+  private bwBucketActive: boolean = false;
 
   client: RemoteClient | null = null;
   private sshTunnel: SshTunnelService | null = null;
@@ -408,6 +421,7 @@ struct Index {
         this.rxBandwidthBps = stats.rxBytesPerSec;
         this.txBandwidthBps = stats.txBytesPerSec;
         this.totalTrafficBytes = stats.totalBytes;
+        this.recordBandwidthSample(stats.rxBytesPerSec, stats.txBytesPerSec);
       }
     });
   }
@@ -571,10 +585,59 @@ struct Index {
     this.streamQuality = preset.quality;
   }
 
+  private recordBandwidthSample(rxBps: number, txBps: number): void {
+    if (!this.bwBucketActive) {
+      this.bwBucketRxSum = rxBps;
+      this.bwBucketRxPeak = rxBps;
+      this.bwBucketTxSum = txBps;
+      this.bwBucketTicks = 1;
+      this.bwBucketActive = true;
+      const sample: BandwidthSample = {
+        rxAvgBps: rxBps,
+        rxPeakBps: rxBps,
+        txAvgBps: txBps
+      };
+      this.bandwidthHistory.push(sample);
+      if (this.bandwidthHistory.length > BANDWIDTH_HISTORY_MAX_POINTS) {
+        this.bandwidthHistory.splice(0, this.bandwidthHistory.length - BANDWIDTH_HISTORY_MAX_POINTS);
+      }
+    } else {
+      this.bwBucketRxSum += rxBps;
+      if (rxBps > this.bwBucketRxPeak) {
+        this.bwBucketRxPeak = rxBps;
+      }
+      this.bwBucketTxSum += txBps;
+      this.bwBucketTicks += 1;
+      const lastIdx = this.bandwidthHistory.length - 1;
+      if (lastIdx >= 0) {
+        this.bandwidthHistory[lastIdx] = {
+          rxAvgBps: this.bwBucketRxSum / this.bwBucketTicks,
+          rxPeakBps: this.bwBucketRxPeak,
+          txAvgBps: this.bwBucketTxSum / this.bwBucketTicks
+        };
+      }
+    }
+    if (this.bwBucketTicks >= BANDWIDTH_BUCKET_SECONDS) {
+      this.bwBucketActive = false;
+    }
+    this.bandwidthHistoryVersion += 1;
+  }
+
+  private resetTrafficStats(): void {
+    this.client?.resetTrafficStats();
+    this.bandwidthHistory = [];
+    this.bwBucketRxSum = 0;
+    this.bwBucketRxPeak = 0;
+    this.bwBucketTxSum = 0;
+    this.bwBucketTicks = 0;
+    this.bwBucketActive = false;
+    this.bandwidthHistoryVersion += 1;
+  }
+
   private applyDefaultQualityForDirectHost(address: string): void {
     if (address.trim() === OFFICE_HOST_ADDRESS) {
-      this.applyStreamPresetState(ULTRA_STREAM_PRESET);
-    } else if (this.streamMode === ULTRA_STREAM_PRESET.id) {
+      this.applyStreamPresetState(HD_STREAM_PRESET);
+    } else if (this.streamMode === HD_STREAM_PRESET.id || this.streamMode === ULTRA_STREAM_PRESET.id) {
       this.applyStreamPresetState(BALANCED_STREAM_PRESET);
     }
   }
@@ -1206,12 +1269,14 @@ struct Index {
             hostSummary: this.hostSummary,
             hasPermissionWarn: this.hasPermissionWarn,
             totalTrafficBytes: this.totalTrafficBytes,
+            bandwidthSamples: this.bandwidthHistory,
+            bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectQuickHost: (address: string) => this.selectQuickHost(address),
             selectSshMode: () => this.selectSshMode(),
             dismissKeyboard: () => this.dismissKeyboard(),
             toggleConnect: () => this.toggleConnect(),
             persistSshProfile: () => this.persistSshProfile(),
-            resetTrafficStats: () => this.client?.resetTrafficStats()
+            resetTrafficStats: () => this.resetTrafficStats()
           })
         } else if (this.activePopover === 'audio') {
           AudioSettings({
@@ -1232,6 +1297,8 @@ struct Index {
             streamWidth: this.streamWidth,
             streamFps: this.streamFps,
             streamQuality: this.streamQuality,
+            bandwidthSamples: this.bandwidthHistory,
+            bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectStreamPreset: (preset: StreamQualityPreset) => this.selectStreamPreset(preset),
             applyCustomStreamSettings: (width: number, fps: number, quality: number) =>
               this.applyCustomStreamSettings(width, fps, quality),
@@ -1269,7 +1336,6 @@ struct Index {
 
       FloatingHud({
         activePopover: $activePopover,
-        keyboardFocused: $keyboardFocused,
         downloadRate: this.formatBandwidth(this.rxBandwidthBps),
         isConnected: this.isConnected,
         statusText: this.statusText,
@@ -1285,9 +1351,7 @@ struct Index {
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
         lockRemoteScreen: () => this.lockRemoteScreen(),
-        dismissKeyboard: () => this.dismissKeyboard(),
         focusScreenCanvas: () => this.focusScreenCanvas(),
-        sendText: (text: string) => this.client?.sendText(text),
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers),
         rightClick: () => this.client?.sendClick('right', 1)
       })

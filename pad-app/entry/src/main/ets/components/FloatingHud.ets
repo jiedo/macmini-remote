@@ -13,7 +13,6 @@ const DOCK_ROW_HEIGHT: number = 42 + 2 * (8 + 1);
 @Component
 export struct FloatingHud {
   @Link activePopover: string;
-  @Link keyboardFocused: boolean;
   @Prop downloadRate: string;
   @Prop isConnected: boolean;
   @Prop statusText: string;
@@ -29,9 +28,7 @@ export struct FloatingHud {
   @Require toggleDownlinkAudio: () => void = () => {};
   @Require togglePrivacyCurtain: () => void = () => {};
   @Require lockRemoteScreen: () => void = () => {};
-  @Require dismissKeyboard: () => void = () => {};
   @Require focusScreenCanvas: () => void = () => {};
-  @Require sendText: (text: string) => void = () => {};
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
   @Require rightClick: () => void = () => {};
 
@@ -43,8 +40,6 @@ export struct FloatingHud {
   private hudStore: preferences.Preferences | null = null;
   private hudPositionKey: string = '';
   @State showCommandDock: boolean = false;
-  @State showCmdShortcuts: boolean = false;
-  @State textInput: string = '';
   private windowWidth: number = 0;
   private windowHeight: number = 0;
 
@@ -53,30 +48,9 @@ export struct FloatingHud {
     if (this.showCommandDock) {
       this.activePopover = '';
     } else {
-      this.showCmdShortcuts = false;
-      this.dismissKeyboard();
       setTimeout(() => {
         this.focusScreenCanvas();
       }, 50);
-    }
-  }
-
-  private sendTypedText(withEnter: boolean, closeFloating: boolean = false): void {
-    const val = this.textInput;
-    if (val.length > 0) {
-      this.sendText(val);
-      this.textInput = '';
-    }
-    if (withEnter) {
-      this.sendKey('enter', []);
-    }
-    if (closeFloating) {
-      this.showCommandDock = false;
-      this.showCmdShortcuts = false;
-      this.dismissKeyboard();
-      setTimeout(() => {
-        this.focusScreenCanvas();
-      }, 60);
     }
   }
 
@@ -137,12 +111,9 @@ export struct FloatingHud {
   }
 
   private hudTop(height: number): number {
-    if (this.showCommandDock) {
-      // Reserve the input bar, its bottom margin and a gap.
-      height -= DOCK_ROW_HEIGHT + 8 + 8;
-      if (this.hudExpanded) {
-        height -= 8 + DOCK_ROW_HEIGHT + (this.showCmdShortcuts ? 38 + 8 : 0);
-      }
+    if (this.showCommandDock && this.hudExpanded) {
+      // Reserve the floating key panel below the HUD, its gap and bottom margin.
+      height -= 8 + DOCK_ROW_HEIGHT + 38 + 8 + 8;
     }
     return this.hudPosition(this.hudY, height);
   }
@@ -276,99 +247,21 @@ export struct FloatingHud {
     )
   }
 
-  // ==================== Floating Command & Input Dock ====================
-
-  @Builder
-  FloatingInputBar() {
-    Column() {
-      Row({ space: 6 }) {
-        TextInput({ text: this.textInput, placeholder: '输入文字发送到 Mac（支持平板语音输入法）' })
-          .layoutWeight(1)
-          .height(42)
-          .fontSize(14)
-          .fontColor('#F8FAFC')
-          .placeholderColor('#64748B')
-          .backgroundColor('#1E293B')
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onFocus(() => {
-            this.keyboardFocused = true;
-          })
-          .onBlur(() => {
-            this.keyboardFocused = false;
-          })
-          .onChange((val: string) => {
-            this.textInput = val;
-          })
-          .onSubmit(() => this.sendTypedText(true, true))
-
-        Button('发送')
-          .height(42)
-          .fontSize(14)
-          .backgroundColor('#334155')
-          .fontColor('#F8FAFC')
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.sendTypedText(false, true))
-
-        Button('发送 ↵')
-          .height(42)
-          .fontSize(14)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor('#2563EB')
-          .fontColor('#FFFFFF')
-          .borderRadius(10)
-          .padding({ left: 12, right: 12 })
-          .onClick(() => this.sendTypedText(true, true))
-
-        Button('✕')
-          .height(42)
-          .fontSize(15)
-          .backgroundColor('#1E293B')
-          .fontColor('#94A3B8')
-          .borderRadius(10)
-          .padding({ left: 11, right: 11 })
-          .onClick(() => this.toggleCommandDock())
-      }
-      .width('100%')
-    }
-    .width('97%')
-    .constraintSize({ maxWidth: 960 })
-    .padding(8)
-    .margin({ bottom: 8 })
-    .backgroundColor('#0F172A')
-    .border({ width: 1, color: '#334155' })
-    .borderRadius(12)
-    .shadow({ radius: 22, color: '#000000AA', offsetX: 0, offsetY: 6 })
-  }
-
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       this.ImmersiveFloatingHud()
 
-      if (this.showCommandDock) {
-        if (this.hudExpanded) {
-          FloatingKeys({
-            panelWidth: Math.min(KEY_PANEL_WIDTH, this.screenViewWidth),
-            showCmdShortcuts: $showCmdShortcuts,
-            sendKey: (code: string, modifiers: string[]) => this.sendKey(code, modifiers),
-            rightClick: () => this.rightClick()
-          })
-          .position({
-            x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
-              this.screenViewWidth - KEY_PANEL_WIDTH)),
-            y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
-          })
-        }
-        Column() {
-          Blank()
-            .hitTestBehavior(HitTestMode.None)
-          this.FloatingInputBar()
-        }
-        .width('100%')
-        .height('100%')
-        .alignItems(HorizontalAlign.Center)
-        .hitTestBehavior(HitTestMode.None)
+      if (this.showCommandDock && this.hudExpanded) {
+        FloatingKeys({
+          panelWidth: Math.min(KEY_PANEL_WIDTH, this.screenViewWidth),
+          sendKey: (code: string, modifiers: string[]) => this.sendKey(code, modifiers),
+          rightClick: () => this.rightClick()
+        })
+        .position({
+          x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
+            this.screenViewWidth - KEY_PANEL_WIDTH)),
+          y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
+        })
       }
     }
     .width('100%')

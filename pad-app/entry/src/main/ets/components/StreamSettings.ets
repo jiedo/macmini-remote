@@ -1,4 +1,5 @@
 import { router } from '@kit.ArkUI';
+import { BandwidthChart, BandwidthSample } from './BandwidthChart';
 
 export interface StreamQualityPreset {
   id: string;
@@ -24,6 +25,14 @@ export const SSH_STREAM_PRESET: StreamQualityPreset = {
   quality: 0.60
 };
 
+export const HD_STREAM_PRESET: StreamQualityPreset = {
+  id: 'hd',
+  label: '高清流畅',
+  width: 1600,
+  fps: 15,
+  quality: 0.60
+};
+
 export const ULTRA_STREAM_PRESET: StreamQualityPreset = {
   id: 'ultra',
   label: '超清',
@@ -36,7 +45,7 @@ export const STREAM_PRESETS: StreamQualityPreset[] = [
   { id: 'saver', label: '极省流', width: 640, fps: 1, quality: 0.45 },
   BALANCED_STREAM_PRESET,
   SSH_STREAM_PRESET,
-  { id: 'hd', label: '高清流畅', width: 1600, fps: 15, quality: 0.60 },
+  HD_STREAM_PRESET,
   ULTRA_STREAM_PRESET
 ];
 
@@ -54,6 +63,8 @@ export struct StreamSettings {
   @Prop streamWidth: number;
   @Prop streamFps: number;
   @Prop streamQuality: number;
+  @Prop bandwidthSamples: BandwidthSample[] = [];
+  @Prop bandwidthHistoryVersion: number = 0;
   @Require selectStreamPreset: (preset: StreamQualityPreset) => void = () => {};
   @Require applyCustomStreamSettings: (width: number, fps: number, quality: number) => void = () => {};
   @Require scheduleRoiUpdate: (delayMs: number) => void = () => {};
@@ -148,6 +159,11 @@ export struct StreamSettings {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
+
+        BandwidthChart({
+          samples: this.bandwidthSamples,
+          historyVersion: this.bandwidthHistoryVersion
+        })
       }
       .width('100%')
 
