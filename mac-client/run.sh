@@ -62,7 +62,14 @@ EOF
 
 codesign --force --deep --sign - "$APP_DIR"
 
+RELEASE_DIR="$SCRIPT_DIR/../release"
+RELEASE_APP_DIR="${RELEASE_DIR}/${APP_NAME}.app"
+mkdir -p "$RELEASE_DIR"
+rm -rf "$RELEASE_APP_DIR"
+cp -R "$APP_DIR" "$RELEASE_APP_DIR"
+
 echo "==> Packaged: $APP_DIR"
+echo "==> Released: $RELEASE_APP_DIR"
 echo "==> BundleID: $BUNDLE_ID"
 
 if [[ "$BUILD_ONLY" == false ]]; then

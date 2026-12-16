@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>MacMiniClient</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.macminiremote.client</string>
+    <key>CFBundleName</key>
+    <string>MacMiniClient</string>
+    <key>CFBundleDisplayName</key>
+    <string>Mac mini Remote</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于将 MacBook 麦克风语音转发到远端 Mac mini（BlackHole 2ch）。</string>
+</dict>
+</plist>

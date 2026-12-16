@@ -21,3 +21,6 @@ pad-app/local.properties
 *.hap
 *.hsp
 *.app
+!release/
+!release/MacMiniClient.app/
+!release/MacMiniClient.app/**
