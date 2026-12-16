@@ -425,6 +425,9 @@ final class RemoteServer {
                             "ok": ok,
                             "message": msg
                         ], to: activeConn)
+                        if ok {
+                            self.scheduleDisplayWakeRecovery(forceRecoverStream: true)
+                        }
                     }
                 }
             } else if profile == "local_dual_portrait" {

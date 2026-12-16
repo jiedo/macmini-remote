@@ -158,6 +158,7 @@ struct Index {
   private h264RoiAXComponentController: XComponentController = new XComponentController();
   private h264RoiBXComponentController: XComponentController = new XComponentController();
   private displaySurfaceReady: boolean[] = [false, false, false, false];
+  private displaySurfaceIds: string[] = ['', '', '', ''];
   private h264RoiASurfaceReady: boolean = false;
   private h264RoiBSurfaceReady: boolean = false;
   private h264RoiGen: number = 0;
@@ -340,11 +341,15 @@ struct Index {
           || prevDesktopH !== this.desktopHeight) {
           this.input.stopPanInertia();
           this.disableRoiOverlay();
-          const offsetX = this.initialDesktopPending
-            ? (this.getDrawWidth() * this.screenScale - this.screenViewWidth) / 2
-            : this.screenOffsetX;
-          this.clampScreenOffset(offsetX, this.screenOffsetY, this.screenScale);
+          this.screenScale = 1.0;
+          this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
           this.initialDesktopPending = false;
+          for (let i = 0; i < this.displays.length; i++) {
+            const slot = this.displays[i].index;
+            if (slot >= 0 && slot < MAX_DISPLAY_SLOTS && this.displaySurfaceReady[slot]) {
+              this.client?.sendRequestKeyFrame(slot);
+            }
+          }
         }
         let warn = '';
         this.hasPermissionWarn = false;
@@ -474,6 +479,7 @@ struct Index {
     h264Decoder.release();
     for (let i = 0; i < MAX_DISPLAY_SLOTS; i++) {
       this.displaySurfaceReady[i] = false;
+      this.displaySurfaceIds[i] = '';
     }
     this.h264RoiASurfaceReady = false;
     this.h264RoiBSurfaceReady = false;
@@ -1024,10 +1030,43 @@ struct Index {
     return (rh * d.height) / Math.max(this.desktopHeight, 1);
   }
 
+  private isPortraitViewport(): boolean {
+    return this.screenViewHeight > this.screenViewWidth;
+  }
+
+  private defaultScreenOffsetX(scale: number): number {
+    if (!this.isPortraitViewport()) {
+      return 0;
+    }
+    return Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
+  }
+
   private desktopBaseScale(): number {
     const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
     const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
-    return Math.max(sx, sy);
+    // Portrait: fit height (no top/bottom crop, show left side by default, allow panning right)
+    // Landscape: fit whole desktop (no left/right crop)
+    return this.isPortraitViewport() ? sy : Math.min(sx, sy);
+  }
+
+  private getDisplayDrawWidth(slot: number): number {
+    const d = this.getDisplayByIndex(slot);
+    return (d.width / Math.max(this.desktopWidth, 1)) * this.getDrawWidth();
+  }
+
+  private getDisplayDrawHeight(slot: number): number {
+    const d = this.getDisplayByIndex(slot);
+    return (d.height / Math.max(this.desktopHeight, 1)) * this.getDrawHeight();
+  }
+
+  private getDisplayDrawX(slot: number): number {
+    const d = this.getDisplayByIndex(slot);
+    return ((d.x - this.desktopX) / Math.max(this.desktopWidth, 1)) * this.getDrawWidth();
+  }
+
+  private getDisplayDrawY(slot: number): number {
+    const d = this.getDisplayByIndex(slot);
+    return ((d.y - this.desktopY) / Math.max(this.desktopHeight, 1)) * this.getDrawHeight();
   }
 
   getDrawWidth(): number {
@@ -1049,7 +1088,7 @@ struct Index {
 
   private resetZoom(): void {
     this.screenScale = 1.0;
-    this.clampScreenOffset(0, 0, this.screenScale);
+    this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
     this.disableRoiOverlay();
   }
 
@@ -1098,11 +1137,11 @@ struct Index {
               type: XComponentType.TEXTURE,
               controller: this.displayControllers[disp.index]
             })
-              .width((disp.width / Math.max(this.desktopWidth, 1)) * this.getDrawWidth())
-              .height((disp.height / Math.max(this.desktopHeight, 1)) * this.getDrawHeight())
+              .width(this.getDisplayDrawWidth(disp.index))
+              .height(this.getDisplayDrawHeight(disp.index))
               .position({
-                x: ((disp.x - this.desktopX) / Math.max(this.desktopWidth, 1)) * this.getDrawWidth(),
-                y: ((disp.y - this.desktopY) / Math.max(this.desktopHeight, 1)) * this.getDrawHeight()
+                x: this.getDisplayDrawX(disp.index),
+                y: this.getDisplayDrawY(disp.index)
               })
               .zIndex(0)
               .hitTestBehavior(HitTestMode.None)
@@ -1111,6 +1150,7 @@ struct Index {
                 if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
                   const sid = this.displayControllers[slot].getXComponentSurfaceId();
                   if (h264Decoder.attachSurface(slot, sid)) {
+                    this.displaySurfaceIds[slot] = sid;
                     this.displaySurfaceReady[slot] = true;
                     this.client?.sendRequestKeyFrame(slot);
                   }
@@ -1119,11 +1159,15 @@ struct Index {
               .onDestroy(() => {
                 const slot = disp.index;
                 if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
-                  this.displaySurfaceReady[slot] = false;
-                  h264Decoder.detachSurface(slot);
+                  const sid = this.displayControllers[slot].getXComponentSurfaceId();
+                  if (this.displaySurfaceIds[slot].length === 0 || this.displaySurfaceIds[slot] === sid) {
+                    this.displaySurfaceIds[slot] = '';
+                    this.displaySurfaceReady[slot] = false;
+                    h264Decoder.detachSurface(slot);
+                  }
                 }
               })
-          }, (disp: RemoteDisplayInfo) => `disp_${disp.index}_${disp.x}_${disp.y}_${disp.width}_${disp.height}`)
+          }, (disp: RemoteDisplayInfo) => `disp_${disp.index}`)
         }
         .width(this.getDrawWidth())
         .height(this.getDrawHeight())
@@ -1251,9 +1295,21 @@ struct Index {
     .clip(true)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.input.stopPanInertia();
-      this.screenViewWidth = Number(newVal.width);
-      this.screenViewHeight = Number(newVal.height);
-      this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
+      const prevW = this.screenViewWidth;
+      const prevH = this.screenViewHeight;
+      const wasPortrait = prevH > prevW;
+      const nextW = Number(newVal.width);
+      const nextH = Number(newVal.height);
+      const isPortrait = nextH > nextW;
+      this.screenViewWidth = nextW;
+      this.screenViewHeight = nextH;
+      if ((prevW > 0 && prevH > 0 && wasPortrait !== isPortrait) || (prevW === 0 && prevH === 0)) {
+        this.screenScale = 1.0;
+        this.disableRoiOverlay();
+        this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
+      } else {
+        this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
+      }
       if (this.screenScale > 1.15) {
         this.scheduleRoiUpdate(220);
       }
