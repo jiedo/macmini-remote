@@ -1125,23 +1125,13 @@ struct Index {
     return (rh * d.height) / Math.max(this.desktopHeight, 1);
   }
 
-  private isPortraitViewport(): boolean {
-    return this.screenViewHeight > this.screenViewWidth;
-  }
-
   private defaultScreenOffsetX(scale: number): number {
-    if (!this.isPortraitViewport()) {
-      return 0;
-    }
     return Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
   }
 
   private desktopBaseScale(): number {
-    const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
-    const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
-    // Portrait: fit height (no top/bottom crop, show left side by default, allow panning right)
-    // Landscape: fit whole desktop (no left/right crop)
-    return this.isPortraitViewport() ? sy : Math.min(sx, sy);
+    // Always fit height (top/bottom flush to viewport edges; align left by default when wider, allow panning right)
+    return Math.max(this.screenViewHeight, 1) / this.desktopHeight;
   }
 
   private getDisplayDrawWidth(slot: number): number {
