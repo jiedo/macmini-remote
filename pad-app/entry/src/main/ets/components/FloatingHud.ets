@@ -27,6 +27,7 @@ export struct FloatingHud {
   @Prop privacyCurtainOn: boolean;
   @Require getWindowRect: () => window.Rect | undefined = () => undefined;
   @Require togglePopover: (name: string) => void = () => {};
+  @Require toggleMicLock: () => void = () => {};
   @Require toggleDownlinkAudio: () => void = () => {};
   @Require togglePrivacyCurtain: () => void = () => {};
   @Require lockRemoteScreen: () => void = () => {};
@@ -166,7 +167,7 @@ export struct FloatingHud {
           .fontSize(17)
           .fontColor('#F8FAFC')
           .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
-          .onClick(() => this.togglePopover('audio'))
+          .onClick(() => this.toggleMicLock())
         Button(this.downlinkAudioOn ? '🔊' : '🔇', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
@@ -177,7 +178,7 @@ export struct FloatingHud {
           .hudButtonStyle()
           .fontSize(17)
           .fontColor('#F8FAFC')
-          .backgroundColor(this.activePopover === 'settings' || this.activePopover === 'input' ? '#2563EB' : '#1E293B')
+          .backgroundColor(this.activePopover === 'settings' || this.activePopover === 'input' || this.activePopover === 'audio' ? '#2563EB' : '#1E293B')
           .onClick(() => this.togglePopover('settings'))
         Text('−')
           .width(42)

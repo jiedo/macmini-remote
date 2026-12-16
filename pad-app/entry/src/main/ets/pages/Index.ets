@@ -1351,6 +1351,7 @@ struct Index {
         privacyCurtainOn: this.privacyCurtainOn,
         getWindowRect: () => this.cursorWindow?.getWindowProperties().windowRect,
         togglePopover: (name: string) => this.togglePopover(name),
+        toggleMicLock: () => this.toggleMicLock(),
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
         lockRemoteScreen: () => this.lockRemoteScreen(),
