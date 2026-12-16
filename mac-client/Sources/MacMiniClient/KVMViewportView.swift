@@ -110,8 +110,9 @@ final class KVMViewportNSView: NSView {
     private var lastRoiDisplayIndex: Int?
     private var lastRoiRect: CGRect = .zero
 
-    // Mouse move throttling (~120Hz)
+    // Mouse move throttling (~120Hz) & active pressed remote buttons
     private var lastMouseMoveSentAt: CFAbsoluteTime = 0
+    private var activeRemoteButtons: Set<String> = []
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -232,29 +233,44 @@ final class KVMViewportNSView: NSView {
         panOffset.y = min(max(panOffset.y, -maxPanY), maxPanY)
     }
 
-    private func layoutVideoLayers() {
-        clampPanOffset()
-        let deskRect = currentDesktopRect()
+    private func displayRectInView(for display: RemoteDisplayInfo, in deskRect: CGRect) -> CGRect {
         let union = desktopBounds
         let unionW = max(union.width, 1)
         let unionH = max(union.height, 1)
+        let rx = (CGFloat(display.x) - union.minX) / unionW
+        let ry = (CGFloat(display.y) - union.minY) / unionH
+        let rw = CGFloat(max(display.width, 1)) / unionW
+        let rh = CGFloat(max(display.height, 1)) / unionH
+        return CGRect(
+            x: deskRect.minX + rx * deskRect.width,
+            y: deskRect.minY + ry * deskRect.height,
+            width: rw * deskRect.width,
+            height: rh * deskRect.height
+        )
+    }
+
+    /// Returns true only when `pt` is inside both the viewport bounds and an actual remote display area
+    /// (excluding letterbox/pillarbox black bars and multi-display dead space).
+    private func isPointInRemoteDisplay(_ pt: CGPoint, deskRect: CGRect) -> Bool {
+        guard bounds.contains(pt), deskRect.contains(pt) else {
+            return false
+        }
+        if displays.isEmpty {
+            return true
+        }
+        return displays.contains { display in
+            displayRectInView(for: display, in: deskRect).contains(pt)
+        }
+    }
+
+    private func layoutVideoLayers() {
+        clampPanOffset()
+        let deskRect = currentDesktopRect()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for item in attachedLayers {
-            let d = item.display
-            let rx = (CGFloat(d.x) - union.minX) / unionW
-            let ry = (CGFloat(d.y) - union.minY) / unionH
-            let rw = CGFloat(max(d.width, 1)) / unionW
-            let rh = CGFloat(max(d.height, 1)) / unionH
-
-            let dispRectInView = CGRect(
-                x: deskRect.minX + rx * deskRect.width,
-                y: deskRect.minY + ry * deskRect.height,
-                width: rw * deskRect.width,
-                height: rh * deskRect.height
-            )
-
+            let dispRectInView = displayRectInView(for: item.display, in: deskRect)
             item.controller.containerLayer.frame = bounds
             item.controller.layout(videoRect: dispRectInView)
         }
@@ -427,6 +443,13 @@ final class KVMViewportNSView: NSView {
             return
         }
 
+        let pt = convert(event.locationInWindow, from: nil)
+        let deskRect = currentDesktopRect()
+        guard deskRect.width > 1, deskRect.height > 1,
+              isPointInRemoteDisplay(pt, deskRect: deskRect) else {
+            return
+        }
+
         guard let client else { return }
         let dx: Double
         let dy: Double
@@ -444,21 +467,24 @@ final class KVMViewportNSView: NSView {
 
     // MARK: - Unified Cross-Display Pointer Mapping & Mouse Events
 
-    private func sendAbsoluteCursor(for event: NSEvent, force: Bool) {
-        let now = CFAbsoluteTimeGetCurrent()
-        if !force && (now - lastMouseMoveSentAt) < 0.008 {
-            return
-        }
-
+    @discardableResult
+    private func sendAbsoluteCursor(for event: NSEvent, force: Bool) -> Bool {
         let pt = convert(event.locationInWindow, from: nil)
         let deskRect = currentDesktopRect()
-        guard deskRect.width > 1, deskRect.height > 1 else { return }
+        guard deskRect.width > 1, deskRect.height > 1 else { return false }
+        guard isPointInRemoteDisplay(pt, deskRect: deskRect) else { return false }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && (now - lastMouseMoveSentAt) < 0.008 {
+            return true
+        }
 
         let globalNx = min(max((pt.x - deskRect.minX) / deskRect.width, 0.0), 1.0)
         let globalNy = min(max((pt.y - deskRect.minY) / deskRect.height, 0.0), 1.0)
 
         lastMouseMoveSentAt = now
         client?.sendMouseAbs(nx: Double(globalNx), ny: Double(globalNy))
+        return true
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -467,46 +493,55 @@ final class KVMViewportNSView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        sendAbsoluteCursor(for: event, force: true)
+        guard sendAbsoluteCursor(for: event, force: true) else { return }
+        activeRemoteButtons.insert("left")
         client?.sendMouseDown(button: "left")
     }
 
     override func mouseUp(with event: NSEvent) {
-        sendAbsoluteCursor(for: event, force: true)
+        guard activeRemoteButtons.remove("left") != nil else { return }
+        _ = sendAbsoluteCursor(for: event, force: true)
         client?.sendMouseUp(button: "left")
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard activeRemoteButtons.contains("left") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        sendAbsoluteCursor(for: event, force: true)
+        guard sendAbsoluteCursor(for: event, force: true) else { return }
+        activeRemoteButtons.insert("right")
         client?.sendMouseDown(button: "right")
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        sendAbsoluteCursor(for: event, force: true)
+        guard activeRemoteButtons.remove("right") != nil else { return }
+        _ = sendAbsoluteCursor(for: event, force: true)
         client?.sendMouseUp(button: "right")
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        guard activeRemoteButtons.contains("right") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
 
     override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        sendAbsoluteCursor(for: event, force: true)
+        guard sendAbsoluteCursor(for: event, force: true) else { return }
+        activeRemoteButtons.insert("middle")
         client?.sendMouseDown(button: "middle")
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        sendAbsoluteCursor(for: event, force: true)
+        guard activeRemoteButtons.remove("middle") != nil else { return }
+        _ = sendAbsoluteCursor(for: event, force: true)
         client?.sendMouseUp(button: "middle")
     }
 
     override func otherMouseDragged(with event: NSEvent) {
+        guard activeRemoteButtons.contains("middle") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
 
