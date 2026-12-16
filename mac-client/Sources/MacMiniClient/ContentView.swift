@@ -174,6 +174,17 @@ struct ContentView: View {
                     }
 
                     HStack {
+                        Toggle("连接后自动开启远程黑屏遮罩", isOn: Binding(
+                            get: { viewModel.autoPrivacyCurtainOnConnect },
+                            set: { viewModel.setAutoPrivacyCurtainOnConnect($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .font(.caption)
+                        Spacer()
+                    }
+
+                    HStack {
                         Button("保存配置") {
                             viewModel.saveDraftProfile()
                             viewModel.showBanner("已保存主机配置")

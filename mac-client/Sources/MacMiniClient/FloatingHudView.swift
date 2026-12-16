@@ -177,6 +177,11 @@ struct FloatingHudView: View {
 
                 // 9. More / Disconnect Menu
                 Menu {
+                    Toggle("连接时自动黑屏遮罩", isOn: Binding(
+                        get: { viewModel.autoPrivacyCurtainOnConnect },
+                        set: { viewModel.setAutoPrivacyCurtainOnConnect($0) }
+                    ))
+                    Divider()
                     Button("锁屏 Mac mini") {
                         viewModel.lockRemoteScreen()
                     }

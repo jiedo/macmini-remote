@@ -22,6 +22,7 @@ final class AppViewModel: ObservableObject {
     @Published var currentFPS: Int = 0
     @Published var rttMs: Int?
     @Published var privacyCurtainEnabled: Bool = false
+    @Published var autoPrivacyCurtainOnConnect: Bool = true
 
     // Audio
     @Published var downlinkAudioEnabled: Bool = false
@@ -44,6 +45,8 @@ final class AppViewModel: ObservableObject {
 
     private let profilesKey = "com.macminiclient.profiles.v1"
     private let settingsKey = "com.macminiclient.streamSettings.v1"
+    private let autoPrivacyCurtainKey = "com.macminiclient.autoPrivacyCurtainOnConnect.v1"
+    private var hasAppliedAutoPrivacyCurtainForSession: Bool = false
     private var cancellables = Set<AnyCancellable>()
     private var bannerClearWorkItem: DispatchWorkItem?
 
@@ -94,6 +97,7 @@ final class AppViewModel: ObservableObject {
                     self.showBanner(msg)
                 case .connecting:
                     self.statusBanner = nil
+                    self.hasAppliedAutoPrivacyCurtainForSession = false
                 case .connected:
                     break
                 }
@@ -104,7 +108,15 @@ final class AppViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.serverInfo = hello
-                self.privacyCurtainEnabled = hello.privacyCurtain
+                if self.autoPrivacyCurtainOnConnect && !self.hasAppliedAutoPrivacyCurtainForSession {
+                    self.hasAppliedAutoPrivacyCurtainForSession = true
+                    self.privacyCurtainEnabled = true
+                    if !hello.privacyCurtain {
+                        self.client.sendPrivacyCurtain(enabled: true)
+                    }
+                } else {
+                    self.privacyCurtainEnabled = hello.privacyCurtain
+                }
                 self.applyStreamConfig()
             }
         }
@@ -216,6 +228,8 @@ final class AppViewModel: ObservableObject {
         bandwidthKBps = 0
         currentFPS = 0
         rttMs = nil
+        privacyCurtainEnabled = false
+        hasAppliedAutoPrivacyCurtainForSession = false
         transformState.zoomScale = 1.0
         transformState.roiActive = false
         transformState.activeResolutionText = ""
@@ -241,6 +255,12 @@ final class AppViewModel: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: settingsKey),
            let decoded = try? JSONDecoder().decode(StreamSettings.self, from: data) {
             streamSettings = decoded
+        }
+
+        if UserDefaults.standard.object(forKey: autoPrivacyCurtainKey) != nil {
+            autoPrivacyCurtainOnConnect = UserDefaults.standard.bool(forKey: autoPrivacyCurtainKey)
+        } else {
+            autoPrivacyCurtainOnConnect = true
         }
     }
 
@@ -446,6 +466,11 @@ final class AppViewModel: ObservableObject {
         let next = !privacyCurtainEnabled
         privacyCurtainEnabled = next
         client.sendPrivacyCurtain(enabled: next)
+    }
+
+    func setAutoPrivacyCurtainOnConnect(_ enabled: Bool) {
+        autoPrivacyCurtainOnConnect = enabled
+        UserDefaults.standard.set(enabled, forKey: autoPrivacyCurtainKey)
     }
 
     func lockRemoteScreen() {
