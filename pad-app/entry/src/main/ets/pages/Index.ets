@@ -5,6 +5,7 @@ import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
+import { mapCharToMacKey } from '../services/KeyMapper';
 import { ScreenInputController } from '../services/ScreenInputController';
 import {
   APP_VERSION,
@@ -53,6 +54,7 @@ const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
+const UNLOCK_PASSWORD_KEY: string = 'lock_screen_unlock_password';
 
 @Entry
 @Component
@@ -119,6 +121,9 @@ struct Index {
   @State showRemoteCursor: boolean = false;
   @State invertScroll: boolean = false;
   @State swapCtrlCmd: boolean = false;
+  @State unlockPassword: string = '';
+  @State unlockingScreen: boolean = false;
+  private unlockToken: number = 0;
 
   // Pad-controlled stream quality & bandwidth states (default to office LAN HD preset)
   @State streamMode: string = HD_STREAM_PRESET.id;
@@ -282,6 +287,8 @@ struct Index {
         this.lastRequestedRoi = null;
         this.input.clearLongPressTimer();
         this.input.clearHeldInputState();
+        this.unlockToken += 1;
+        this.unlockingScreen = false;
         this.clearRoiDebounce();
         this.resetZoom();
         this.stopAllAudio();
@@ -470,6 +477,8 @@ struct Index {
     this.cursorWindow = null;
     this.input.releaseAllRemoteInputs();
     this.input.clearLongPressTimer();
+    this.unlockToken += 1;
+    this.unlockingScreen = false;
     this.clearRoiDebounce();
     this.stopAllAudio();
     this.activeViaSsh = false;
@@ -511,7 +520,7 @@ struct Index {
       this.closeOverlays();
       return;
     }
-    if (name !== 'connection') {
+    if (name !== 'connection' && name !== 'input') {
       this.dismissKeyboard();
     }
     this.activePopover = name;
@@ -803,10 +812,96 @@ struct Index {
       this.autoPrivacyCurtainOnConnect = typeof saved === 'boolean' ? saved : true;
       const savedDisplayProfile = this.appPrefsStore.getSync(AUTO_DISPLAY_PROFILE_KEY, true);
       this.autoDisplayProfileOnConnect = typeof savedDisplayProfile === 'boolean' ? savedDisplayProfile : true;
+      const savedUnlockPassword = this.appPrefsStore.getSync(UNLOCK_PASSWORD_KEY, '');
+      this.unlockPassword = typeof savedUnlockPassword === 'string' ? savedUnlockPassword : '';
     } catch (_e) {
       this.autoPrivacyCurtainOnConnect = true;
       this.autoDisplayProfileOnConnect = true;
+      this.unlockPassword = '';
       hilog.warn(0x0001, 'Index', 'Failed to load app preferences');
+    }
+  }
+
+  private showToast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message, duration: 1800 });
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  private saveUnlockPassword(password: string): void {
+    this.unlockPassword = password;
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(UNLOCK_PASSWORD_KEY, password);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush unlock password');
+      });
+      this.showToast(password.length > 0 ? '解锁密码已保存' : '解锁密码已清除');
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save unlock password');
+    }
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => resolve(), ms);
+    });
+  }
+
+  private async unlockRemoteScreen(): Promise<void> {
+    if (!this.isConnected) {
+      this.statusText = '请先连接 Mac mini';
+      this.showToast('请先连接 Mac mini');
+      return;
+    }
+    if (this.unlockPassword.length === 0) {
+      this.activePopover = 'input';
+      this.showToast('请先设置锁屏解锁密码');
+      return;
+    }
+    if (this.unlockingScreen) {
+      return;
+    }
+    const token = ++this.unlockToken;
+    const pwd = this.unlockPassword;
+    this.unlockingScreen = true;
+    try {
+      this.input.releaseAllRemoteInputs();
+      // Tap Shift to wake a dimmed lock screen without entering any character
+      this.client?.sendKey('shift', []);
+      await this.delay(120);
+      if (token !== this.unlockToken || !this.isConnected) {
+        return;
+      }
+      const chars = Array.from(pwd);
+      for (let i = 0; i < chars.length; i++) {
+        if (token !== this.unlockToken || !this.isConnected) {
+          return;
+        }
+        const ch = chars[i];
+        const mapped = mapCharToMacKey(ch);
+        if (mapped !== null) {
+          this.client?.sendKey(mapped.code, mapped.modifiers);
+        } else {
+          this.client?.sendText(ch);
+        }
+        await this.delay(25);
+      }
+      await this.delay(45);
+      if (token !== this.unlockToken || !this.isConnected) {
+        return;
+      }
+      this.client?.sendKey('enter', []);
+    } finally {
+      if (token === this.unlockToken) {
+        this.unlockingScreen = false;
+      }
     }
   }
 
@@ -1434,8 +1529,12 @@ struct Index {
             showRemoteCursor: $showRemoteCursor,
             invertScroll: $invertScroll,
             swapCtrlCmd: $swapCtrlCmd,
+            keyboardFocused: $keyboardFocused,
+            unlockPassword: this.unlockPassword,
             syncStreamConfig: () => this.syncStreamConfig(),
-            closeOverlays: () => this.closeOverlays()
+            closeOverlays: () => this.closeOverlays(),
+            dismissKeyboard: () => this.dismissKeyboard(),
+            saveUnlockPassword: (password: string) => this.saveUnlockPassword(password)
           })
         } else {
           StreamSettings({
@@ -1489,12 +1588,15 @@ struct Index {
         pttPressed: this.pttPressed,
         downlinkAudioOn: this.downlinkAudioOn,
         privacyCurtainOn: this.privacyCurtainOn,
+        hasUnlockPassword: this.unlockPassword.length > 0,
+        unlockingScreen: this.unlockingScreen,
         getWindowRect: () => this.cursorWindow?.getWindowProperties().windowRect,
         togglePopover: (name: string) => this.togglePopover(name),
         toggleMicLock: () => this.toggleMicLock(),
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
         lockRemoteScreen: () => this.lockRemoteScreen(),
+        unlockRemoteScreen: () => this.unlockRemoteScreen(),
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
 

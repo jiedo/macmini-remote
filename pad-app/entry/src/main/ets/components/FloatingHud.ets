@@ -3,7 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-const HUD_EXPANDED_WIDTH: number = 374;
+const HUD_EXPANDED_WIDTH: number = 420;
 const HUD_EXPANDED_HEIGHT: number = 98;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET_X: number = (HUD_EXPANDED_WIDTH - HUD_COMPACT_SIZE) / 2;
@@ -22,12 +22,15 @@ export struct FloatingHud {
   @Prop pttPressed: boolean;
   @Prop downlinkAudioOn: boolean;
   @Prop privacyCurtainOn: boolean;
+  @Prop hasUnlockPassword: boolean;
+  @Prop unlockingScreen: boolean;
   @Require getWindowRect: () => window.Rect | undefined = () => undefined;
   @Require togglePopover: (name: string) => void = () => {};
   @Require toggleMicLock: () => void = () => {};
   @Require toggleDownlinkAudio: () => void = () => {};
   @Require togglePrivacyCurtain: () => void = () => {};
   @Require lockRemoteScreen: () => void = () => {};
+  @Require unlockRemoteScreen: () => void = () => {};
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
 
   @State hudExpanded: boolean = false;
@@ -164,7 +167,16 @@ export struct FloatingHud {
           .fontSize(17)
           .fontColor('#F8FAFC')
           .backgroundColor('#1E293B')
+          .accessibilityText('锁屏')
           .onClick(() => this.lockRemoteScreen())
+        Button('🔓', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontColor('#F8FAFC')
+          .backgroundColor(this.unlockingScreen ? '#0F766E' : '#1E293B')
+          .opacity(this.hasUnlockPassword ? 1 : 0.65)
+          .accessibilityText('输入解锁密码')
+          .onClick(() => this.unlockRemoteScreen())
         Button('⚙', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
@@ -202,7 +214,10 @@ export struct FloatingHud {
           .accessibilityText('删除')
           .onClick(() => this.sendKey('backspace', []))
         Button('↵', { type: ButtonType.Normal })
-          .hudButtonStyle()
+          .width(88)
+          .height(42)
+          .padding(0)
+          .borderRadius(10)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')

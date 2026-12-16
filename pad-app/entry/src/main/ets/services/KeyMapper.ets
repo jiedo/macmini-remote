@@ -156,3 +156,62 @@ export function mapKeyCodeToMac(keyCode: number, swapCtrlCmd: boolean): string |
       return null;
   }
 }
+
+export interface MacKeyStroke {
+  code: string;
+  modifiers: string[];
+}
+
+export function mapCharToMacKey(ch: string): MacKeyStroke | null {
+  if (ch.length !== 1) {
+    return null;
+  }
+  const code = ch.charCodeAt(0);
+  if (code >= 97 && code <= 122) {
+    return { code: ch, modifiers: [] };
+  }
+  if (code >= 65 && code <= 90) {
+    return { code: ch.toLowerCase(), modifiers: ['shift'] };
+  }
+  if (code >= 48 && code <= 57) {
+    return { code: ch, modifiers: [] };
+  }
+  switch (ch) {
+    case ' ': return { code: 'space', modifiers: [] };
+    case '-':
+    case '=':
+    case '[':
+    case ']':
+    case '\\':
+    case ';':
+    case '\'':
+    case '`':
+    case ',':
+    case '.':
+    case '/':
+      return { code: ch, modifiers: [] };
+    case '!': return { code: '1', modifiers: ['shift'] };
+    case '@': return { code: '2', modifiers: ['shift'] };
+    case '#': return { code: '3', modifiers: ['shift'] };
+    case '$': return { code: '4', modifiers: ['shift'] };
+    case '%': return { code: '5', modifiers: ['shift'] };
+    case '^': return { code: '6', modifiers: ['shift'] };
+    case '&': return { code: '7', modifiers: ['shift'] };
+    case '*': return { code: '8', modifiers: ['shift'] };
+    case '(': return { code: '9', modifiers: ['shift'] };
+    case ')': return { code: '0', modifiers: ['shift'] };
+    case '_': return { code: '-', modifiers: ['shift'] };
+    case '+': return { code: '=', modifiers: ['shift'] };
+    case '{': return { code: '[', modifiers: ['shift'] };
+    case '}': return { code: ']', modifiers: ['shift'] };
+    case '|': return { code: '\\', modifiers: ['shift'] };
+    case ':': return { code: ';', modifiers: ['shift'] };
+    case '"': return { code: '\'', modifiers: ['shift'] };
+    case '<': return { code: ',', modifiers: ['shift'] };
+    case '>': return { code: '.', modifiers: ['shift'] };
+    case '?': return { code: '/', modifiers: ['shift'] };
+    case '~': return { code: '`', modifiers: ['shift'] };
+    default:
+      return null;
+  }
+}
