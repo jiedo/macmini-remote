@@ -3,7 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-const HUD_EXPANDED_WIDTH: number = 420;
+const HUD_EXPANDED_WIDTH: number = 328;
 const HUD_EXPANDED_HEIGHT: number = 98;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET_X: number = (HUD_EXPANDED_WIDTH - HUD_COMPACT_SIZE) / 2;
@@ -15,7 +15,6 @@ export struct FloatingHud {
   @Prop downloadRate: string;
   @Prop isConnected: boolean;
   @Prop statusText: string;
-  @Prop screenScale: number;
   @Prop screenViewWidth: number;
   @Prop screenViewHeight: number;
   @Prop micLockedOn: boolean;
@@ -122,28 +121,6 @@ export struct FloatingHud {
   ExpandedHud() {
     Column({ space: 4 }) {
       Row({ space: 4 }) {
-        Column({ space: 3 }) {
-          Circle({ width: 7, height: 7 })
-            .fill(this.isConnected ? '#22C55E' : '#F59E0B')
-          Text(this.isConnected ? `↓${this.downloadRate}` : this.statusText)
-            .fontSize(10)
-            .fontColor('#E2E8F0')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .width(42)
-        .height(42)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor(this.activePopover === 'connection' ? '#2563EB' : '#1E293B')
-        .borderRadius(10)
-        .onClick(() => this.togglePopover('connection'))
-
-        Text(this.isConnected ? `${Math.round(this.screenScale * 100)}%` : '—')
-          .width(42)
-          .height(42)
-          .textAlign(TextAlign.Center)
-          .fontSize(12)
-          .fontColor('#E2E8F0')
         Button('🎤', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
@@ -221,6 +198,21 @@ export struct FloatingHud {
           .backgroundColor('#1D4ED8')
           .accessibilityText('回车')
           .onClick(() => this.sendKey('enter', []))
+        Column({ space: 3 }) {
+          Circle({ width: 7, height: 7 })
+            .fill(this.isConnected ? '#22C55E' : '#F59E0B')
+          Text(this.isConnected ? `↓${this.downloadRate}` : this.statusText)
+            .fontSize(10)
+            .fontColor('#E2E8F0')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width(42)
+        .height(42)
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor(this.activePopover === 'connection' ? '#2563EB' : '#1E293B')
+        .borderRadius(10)
+        .onClick(() => this.togglePopover('connection'))
       }
     }
     .width(HUD_EXPANDED_WIDTH)

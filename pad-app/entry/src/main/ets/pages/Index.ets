@@ -1571,7 +1571,6 @@ struct Index {
         downloadRate: this.formatBandwidth(this.rxBandwidthBps),
         isConnected: this.isConnected,
         statusText: this.statusText,
-        screenScale: this.screenScale,
         screenViewWidth: this.screenViewWidth,
         screenViewHeight: this.screenViewHeight,
         micLockedOn: this.micLockedOn,
