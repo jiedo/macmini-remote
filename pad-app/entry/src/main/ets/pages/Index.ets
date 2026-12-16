@@ -28,16 +28,13 @@ import {
   BANDWIDTH_HISTORY_MAX_POINTS,
   BandwidthSample
 } from '../components/BandwidthChart';
-import { ConnectionSettings, OFFICE_HOST_ADDRESS, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
+import { ConnectionSettings, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
 import { FloatingHud } from '../components/FloatingHud';
 import { InputSettings } from '../components/InputSettings';
 import {
-  BALANCED_STREAM_PRESET,
   HD_STREAM_PRESET,
-  SSH_STREAM_PRESET,
   StreamQualityPreset,
-  StreamSettings,
-  ULTRA_STREAM_PRESET
+  StreamSettings
 } from '../components/StreamSettings';
 
 interface RoiRect {
@@ -55,6 +52,7 @@ const ROI_SLOT_B: number = 5;
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
+const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
 
 @Entry
 @Component
@@ -87,6 +85,7 @@ struct Index {
   @State downlinkAudioOn: boolean = false;
   @State privacyCurtainOn: boolean = false;
   @State autoPrivacyCurtainOnConnect: boolean = true;
+  @State autoDisplayProfileOnConnect: boolean = true;
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
@@ -147,6 +146,7 @@ struct Index {
   private sshProfileStore: SshProfileStore | null = null;
   private appPrefsStore: preferences.Preferences | null = null;
   private hasAppliedAutoPrivacyCurtainForSession: boolean = false;
+  private hasAppliedAutoDisplayProfileForSession: boolean = false;
   private activeViaSsh: boolean = false;
   private audioBridge: AudioBridge = new AudioBridge();
   private displayControllers: XComponentController[] = [
@@ -240,6 +240,7 @@ struct Index {
       onConnected: () => {
         this.initialDesktopPending = true;
         this.hasAppliedAutoPrivacyCurtainForSession = false;
+        this.hasAppliedAutoDisplayProfileForSession = false;
         this.isConnected = true;
         this.sshConnecting = false;
         this.sshErrorText = '';
@@ -276,6 +277,7 @@ struct Index {
         this.roiActive = false;
         this.privacyCurtainOn = false;
         this.hasAppliedAutoPrivacyCurtainForSession = false;
+        this.hasAppliedAutoDisplayProfileForSession = false;
         this.lastRequestedRoi = null;
         this.input.clearLongPressTimer();
         this.input.clearHeldInputState();
@@ -285,6 +287,11 @@ struct Index {
       },
       onPrivacyCurtainChange: (enabled: boolean) => {
         this.privacyCurtainOn = enabled;
+      },
+      onDisplayProfileState: (ok: boolean, message: string) => {
+        if (!ok && message.length > 0) {
+          this.statusText = message;
+        }
       },
       onHello: (info: ServerHelloMessage) => {
         const serverVer = info.serverVersion ?? '1.0.0';
@@ -302,6 +309,11 @@ struct Index {
           }
         } else {
           this.privacyCurtainOn = info.privacyCurtain === true;
+        }
+        if (this.autoDisplayProfileOnConnect && !this.hasAppliedAutoDisplayProfileForSession) {
+          this.hasAppliedAutoDisplayProfileForSession = true;
+          this.applyStreamPresetState(HD_STREAM_PRESET);
+          this.client?.sendApplyDisplayProfile('remote_mirrored_720p');
         }
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         const prevDisplayCount = this.displays.length;
@@ -566,6 +578,7 @@ struct Index {
     this.isConnected = false;
     this.privacyCurtainOn = false;
     this.hasAppliedAutoPrivacyCurtainForSession = false;
+    this.hasAppliedAutoDisplayProfileForSession = false;
     this.hostSummary = '';
     this.statusText = statusLabel;
   }
@@ -590,7 +603,7 @@ struct Index {
     this.sshPortText = `${profile.port}`;
     this.sshRemotePortText = `${profile.remotePort}`;
     this.persistSshProfile();
-    this.applyStreamPresetState(SSH_STREAM_PRESET);
+    this.applyStreamPresetState(HD_STREAM_PRESET);
     this.sshErrorText = '';
     this.activeViaSsh = true;
     this.sshConnecting = true;
@@ -654,12 +667,8 @@ struct Index {
     this.bandwidthHistoryVersion += 1;
   }
 
-  private applyDefaultQualityForDirectHost(address: string): void {
-    if (address.trim() === OFFICE_HOST_ADDRESS) {
-      this.applyStreamPresetState(HD_STREAM_PRESET);
-    } else if (this.streamMode === HD_STREAM_PRESET.id || this.streamMode === ULTRA_STREAM_PRESET.id) {
-      this.applyStreamPresetState(BALANCED_STREAM_PRESET);
-    }
+  private applyDefaultQualityForDirectHost(_address: string): void {
+    this.applyStreamPresetState(HD_STREAM_PRESET);
   }
 
   private toggleConnect(): void {
@@ -786,9 +795,30 @@ struct Index {
       });
       const saved = this.appPrefsStore.getSync(AUTO_PRIVACY_CURTAIN_KEY, true);
       this.autoPrivacyCurtainOnConnect = typeof saved === 'boolean' ? saved : true;
+      const savedDisplayProfile = this.appPrefsStore.getSync(AUTO_DISPLAY_PROFILE_KEY, true);
+      this.autoDisplayProfileOnConnect = typeof savedDisplayProfile === 'boolean' ? savedDisplayProfile : true;
     } catch (_e) {
       this.autoPrivacyCurtainOnConnect = true;
+      this.autoDisplayProfileOnConnect = true;
       hilog.warn(0x0001, 'Index', 'Failed to load app preferences');
+    }
+  }
+
+  private toggleAutoDisplayProfileOnConnect(): void {
+    const next = !this.autoDisplayProfileOnConnect;
+    this.autoDisplayProfileOnConnect = next;
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(AUTO_DISPLAY_PROFILE_KEY, next);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush app preferences');
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save app preferences');
     }
   }
 
@@ -1322,6 +1352,7 @@ struct Index {
             hasPermissionWarn: this.hasPermissionWarn,
             totalTrafficBytes: this.totalTrafficBytes,
             autoPrivacyCurtainOnConnect: this.autoPrivacyCurtainOnConnect,
+            autoDisplayProfileOnConnect: this.autoDisplayProfileOnConnect,
             bandwidthSamples: this.bandwidthHistory,
             bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectQuickHost: (address: string) => this.selectQuickHost(address),
@@ -1330,7 +1361,8 @@ struct Index {
             toggleConnect: () => this.toggleConnect(),
             persistSshProfile: () => this.persistSshProfile(),
             resetTrafficStats: () => this.resetTrafficStats(),
-            toggleAutoPrivacyCurtainOnConnect: () => this.toggleAutoPrivacyCurtainOnConnect()
+            toggleAutoPrivacyCurtainOnConnect: () => this.toggleAutoPrivacyCurtainOnConnect(),
+            toggleAutoDisplayProfileOnConnect: () => this.toggleAutoDisplayProfileOnConnect()
           })
         } else if (this.activePopover === 'audio') {
           AudioSettings({

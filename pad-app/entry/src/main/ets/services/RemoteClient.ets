@@ -3,6 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
   APP_VERSION,
+  ApplyDisplayProfileMessage,
   ClientHelloMessage,
   KeyEventMessage,
   KeyMessage,
@@ -45,6 +46,7 @@ export interface RemoteClientCallbacks {
   onDisconnected: (reason: string) => void;
   onHello: (info: ServerHelloMessage) => void;
   onPrivacyCurtainChange?: (enabled: boolean) => void;
+  onDisplayProfileState?: (ok: boolean, message: string) => void;
   onVersionMismatch?: (message: string) => void;
   onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
   onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
@@ -273,6 +275,10 @@ export class RemoteClient {
         if (this.callbacks.onPrivacyCurtainChange !== undefined) {
           this.callbacks.onPrivacyCurtainChange(msg.enabled === true);
         }
+      } else if (msg.type === 'display_profile_state') {
+        if (this.callbacks.onDisplayProfileState !== undefined) {
+          this.callbacks.onDisplayProfileState(msg.ok === true, msg.message ?? '');
+        }
       } else if (msg.type === 'version_mismatch') {
         const reason = msg.message ?? `版本不兼容（Server v${msg.serverVersion ?? '?'}）`;
         if (this.callbacks.onVersionMismatch !== undefined) {
@@ -456,6 +462,14 @@ export class RemoteClient {
     const msg: SetPrivacyCurtainMessage = {
       type: 'set_privacy_curtain',
       enabled
+    };
+    this.sendJson(msg);
+  }
+
+  public sendApplyDisplayProfile(profile: string): void {
+    const msg: ApplyDisplayProfileMessage = {
+      type: 'apply_display_profile',
+      profile
     };
     this.sendJson(msg);
   }

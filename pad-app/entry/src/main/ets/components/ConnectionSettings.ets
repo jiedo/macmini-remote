@@ -31,6 +31,7 @@ export struct ConnectionSettings {
   @Prop hasPermissionWarn: boolean;
   @Prop totalTrafficBytes: number;
   @Prop autoPrivacyCurtainOnConnect: boolean;
+  @Prop autoDisplayProfileOnConnect: boolean;
   @Prop downloadRate: string;
   @Prop uploadRate: string;
   @Prop bandwidthSamples: BandwidthSample[] = [];
@@ -42,6 +43,7 @@ export struct ConnectionSettings {
   @Require persistSshProfile: () => void = () => {};
   @Require resetTrafficStats: () => void = () => {};
   @Require toggleAutoPrivacyCurtainOnConnect: () => void = () => {};
+  @Require toggleAutoDisplayProfileOnConnect: () => void = () => {};
 
   private formatBytes(bytes: number): string {
     if (bytes < 1024) {
@@ -346,6 +348,15 @@ export struct ConnectionSettings {
         .fontColor('#F8FAFC')
         .borderRadius(8)
         .onClick(() => this.toggleAutoPrivacyCurtainOnConnect())
+
+      Button(this.autoDisplayProfileOnConnect ? '连接自动切 1280×720 镜像: 开' : '连接自动切 1280×720 镜像: 关')
+        .width('100%')
+        .height(34)
+        .fontSize(12)
+        .backgroundColor(this.autoDisplayProfileOnConnect ? '#0284C7' : '#1E293B')
+        .fontColor('#F8FAFC')
+        .borderRadius(8)
+        .onClick(() => this.toggleAutoDisplayProfileOnConnect())
 
       Divider().color('#1E293B')
 

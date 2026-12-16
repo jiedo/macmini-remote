@@ -50,6 +50,8 @@ export interface ServerHelloMessage {
   screenRecordingGranted?: boolean;
   privacyCurtain?: boolean;
   enabled?: boolean;
+  ok?: boolean;
+  profile?: string;
   message?: string;
 }
 
@@ -143,6 +145,11 @@ export interface SetRoiMessage {
 export interface SetPrivacyCurtainMessage {
   type: string;
   enabled: boolean;
+}
+
+export interface ApplyDisplayProfileMessage {
+  type: string;
+  profile: string;
 }
 
 export interface LockScreenMessage {

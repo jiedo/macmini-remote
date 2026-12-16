@@ -24,17 +24,17 @@ export const SSH_STREAM_PRESET: StreamQualityPreset = {
 
 export const HD_STREAM_PRESET: StreamQualityPreset = {
   id: 'hd',
-  label: '高清流畅',
-  width: 1600,
-  fps: 15,
+  label: '2560超清',
+  width: 2560,
+  fps: 4,
   quality: 0.60
 };
 
 export const ULTRA_STREAM_PRESET: StreamQualityPreset = {
   id: 'ultra',
-  label: '超清',
-  width: 1600,
-  fps: 30,
+  label: '极清',
+  width: 2560,
+  fps: 4,
   quality: 0.90
 };
 
@@ -48,7 +48,7 @@ export const STREAM_PRESETS: StreamQualityPreset[] = [
 
 const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920, 2560, 2940];
 const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15, 30];
-const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75, 0.90];
+const STREAM_QUALITY_OPTIONS: number[] = [0.25, 0.45, 0.60, 0.75, 0.90];
 
 @Component
 export struct StreamSettings {
@@ -146,7 +146,7 @@ export struct StreamSettings {
             .backgroundColor(Math.abs(this.streamQuality - q) < 0.03 ? '#334155' : '#0B1120')
             .fontColor(Math.abs(this.streamQuality - q) < 0.03 ? '#FBBF24' : '#CBD5E1')
             .borderRadius(6)
-            .padding({ left: 10, right: 10 })
+            .padding({ left: 8, right: 8 })
             .onClick(() => this.applyCustomStreamSettings(this.streamWidth, this.streamFps, q))
         }, (q: number) => `q_${q}`)
       }
