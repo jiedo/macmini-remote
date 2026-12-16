@@ -1,22 +1,18 @@
 import SwiftUI
 
-/// Draggable floating HUD button mirroring pad-app's FloatingHud:
-/// - Collapsed: compact 46x46 translucent pill/orb showing live status & bandwidth, draggable anywhere.
-/// - Expanded: compact 3x3 floating control grid with KVM, audio, stream settings, privacy curtain, fullscreen & disconnect.
+/// Always-visible draggable 3x3 floating control panel for macOS KVM sessions.
+/// No collapse/expand backdrop is used so clicks outside the panel pass directly to the remote viewport.
 struct FloatingHudView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var transformState: ViewportTransformState
 
-    @State private var isExpanded: Bool = false
     @State private var showStreamPopover: Bool = false
     @State private var anchorX: CGFloat = -1
     @State private var anchorY: CGFloat = 14
     @State private var dragStartAnchor: CGPoint?
-    @State private var isDragging: Bool = false
 
-    private let compactSize: CGFloat = 46
-    private let expandedWidth: CGFloat = 176
-    private let expandedHeight: CGFloat = 204
+    private let panelWidth: CGFloat = 176
+    private let panelHeight: CGFloat = 204
     private let posXKey = "com.macminiclient.hud.x"
     private let posYKey = "com.macminiclient.hud.y"
     private let hudCoordinateSpace = "FloatingHudContainer"
@@ -25,36 +21,14 @@ struct FloatingHudView: View {
         GeometryReader { geo in
             let containerW = max(geo.size.width, 1)
             let containerH = max(geo.size.height, 1)
-            let safeAnchorX = anchorX < 0 ? (containerW - compactSize - 16) : min(max(anchorX, 8), max(8, containerW - compactSize - 8))
-            let safeAnchorY = min(max(anchorY, 8), max(8, containerH - compactSize - 8))
-
-            let currentW = isExpanded ? expandedWidth : compactSize
-            let currentH = isExpanded ? expandedHeight : compactSize
-            let centerOffsetX = isExpanded ? (expandedWidth - compactSize) * 0.5 : 0
-            let centerOffsetY = isExpanded ? (expandedHeight - compactSize) * 0.5 : 0
-            let posX = min(max(safeAnchorX - centerOffsetX, 8), max(8, containerW - currentW - 8))
-            let posY = min(max(safeAnchorY - centerOffsetY, 8), max(8, containerH - currentH - 8))
+            let maxX = max(8, containerW - panelWidth - 8)
+            let maxY = max(8, containerH - panelHeight - 8)
+            let posX = anchorX < 0 ? max(8, containerW - panelWidth - 16) : min(max(anchorX, 8), maxX)
+            let posY = min(max(anchorY, 8), maxY)
 
             ZStack(alignment: .topLeading) {
-                if isExpanded {
-                    // Tap outside to collapse
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                isExpanded = false
-                            }
-                        }
-                }
-
-                Group {
-                    if isExpanded {
-                        expandedGrid(containerW: containerW, containerH: containerH, safeAnchorX: safeAnchorX, safeAnchorY: safeAnchorY)
-                    } else {
-                        collapsedButton(containerW: containerW, containerH: containerH, safeAnchorX: safeAnchorX, safeAnchorY: safeAnchorY)
-                    }
-                }
-                .offset(x: posX, y: posY)
+                controlGrid(posX: posX, posY: posY, maxX: maxX, maxY: maxY)
+                    .offset(x: posX, y: posY)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .coordinateSpace(name: hudCoordinateSpace)
@@ -64,102 +38,41 @@ struct FloatingHudView: View {
         }
     }
 
-    // MARK: - Collapsed Floating Orb
+    // MARK: - Always-Visible 3x3 Floating Control Grid
 
-    private func collapsedButton(containerW: CGFloat, containerH: CGFloat, safeAnchorX: CGFloat, safeAnchorY: CGFloat) -> some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 3) {
-                Circle()
-                    .fill(viewModel.micSpeaking ? Color.green : (viewModel.isMicActive ? Color.red : (viewModel.kvmCaptureEnabled ? Color.green : Color.orange)))
-                    .frame(width: 6, height: 6)
-                if transformState.roiActive {
-                    Text("HD")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(.green)
-                }
-            }
-            Text(compactRateText)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.92))
-                .lineLimit(1)
-        }
-        .frame(width: compactSize, height: compactSize)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .named(hudCoordinateSpace))
-                .onChanged { value in
-                    if dragStartAnchor == nil {
-                        dragStartAnchor = CGPoint(x: safeAnchorX, y: safeAnchorY)
-                    }
-                    let dist = hypot(value.translation.width, value.translation.height)
-                    if dist > 4 {
-                        isDragging = true
-                    }
-                    if isDragging, let start = dragStartAnchor {
-                        anchorX = min(max(start.x + value.translation.width, 8), max(8, containerW - compactSize - 8))
-                        anchorY = min(max(start.y + value.translation.height, 8), max(8, containerH - compactSize - 8))
-                    }
-                }
-                .onEnded { _ in
-                    if isDragging {
-                        savePosition()
-                    } else {
-                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                            isExpanded = true
-                        }
-                    }
-                    dragStartAnchor = nil
-                    isDragging = false
-                }
-        )
-        .help("点击展开悬浮控制盘，拖动可调整位置（⌃⌥Esc 释放 KVM）")
-    }
-
-    // MARK: - Expanded 3x3 Floating Control Grid
-
-    private func expandedGrid(containerW: CGFloat, containerH: CGFloat, safeAnchorX: CGFloat, safeAnchorY: CGFloat) -> some View {
+    private func controlGrid(posX: CGFloat, posY: CGFloat, maxX: CGFloat, maxY: CGFloat) -> some View {
         VStack(spacing: 8) {
-            // Draggable header bar with live stats + collapse button
+            // Draggable header bar with live stats
             HStack(spacing: 6) {
                 Circle()
-                    .fill(Color.green)
+                    .fill(viewModel.micSpeaking ? Color.green : (viewModel.isMicActive ? Color.red : (viewModel.kvmCaptureEnabled ? Color.green : Color.orange)))
                     .frame(width: 6, height: 6)
                 Text(headerMetricsText)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(.white.opacity(0.85))
                     .lineLimit(1)
-                Spacer(minLength: 2)
-                Button {
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                        isExpanded = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(.white.opacity(0.75))
-                        .frame(width: 18, height: 18)
-                        .background(Color.white.opacity(0.12), in: Circle())
+                if transformState.roiActive {
+                    Text("HD")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(.green)
                 }
-                .buttonStyle(.plain)
+                Spacer(minLength: 2)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.45))
             }
             .padding(.horizontal, 4)
+            .frame(height: 18)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 3, coordinateSpace: .named(hudCoordinateSpace))
                     .onChanged { value in
                         if dragStartAnchor == nil {
-                            dragStartAnchor = CGPoint(x: safeAnchorX, y: safeAnchorY)
+                            dragStartAnchor = CGPoint(x: posX, y: posY)
                         }
                         if let start = dragStartAnchor {
-                            anchorX = min(max(start.x + value.translation.width, 8), max(8, containerW - compactSize - 8))
-                            anchorY = min(max(start.y + value.translation.height, 8), max(8, containerH - compactSize - 8))
+                            anchorX = min(max(start.x + value.translation.width, 8), maxX)
+                            anchorY = min(max(start.y + value.translation.height, 8), maxY)
                         }
                     }
                     .onEnded { _ in
@@ -167,6 +80,7 @@ struct FloatingHudView: View {
                         dragStartAnchor = nil
                     }
             )
+            .help("拖动调整悬浮控制盘位置（⌃⌥Esc 释放 KVM）")
 
             // 3x3 action grid
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(48), spacing: 6), count: 3), spacing: 6) {
@@ -293,7 +207,7 @@ struct FloatingHudView: View {
             }
         }
         .padding(10)
-        .frame(width: expandedWidth, height: expandedHeight)
+        .frame(width: panelWidth, height: panelHeight)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -434,7 +348,7 @@ struct FloatingHudView: View {
             anchorX = CGFloat(UserDefaults.standard.double(forKey: posXKey))
             anchorY = CGFloat(UserDefaults.standard.double(forKey: posYKey))
         } else {
-            anchorX = max(8, containerW - compactSize - 16)
+            anchorX = max(8, containerW - panelWidth - 16)
             anchorY = 14
         }
     }
