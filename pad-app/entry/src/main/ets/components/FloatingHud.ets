@@ -4,9 +4,11 @@ import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { FloatingKeys } from './FloatingKeys';
 
-const HUD_SIZE: number = 144;
+const HUD_EXPANDED_WIDTH: number = 282;
+const HUD_EXPANDED_HEIGHT: number = 98;
 const HUD_COMPACT_SIZE: number = 48;
-const HUD_INSET: number = (HUD_SIZE - HUD_COMPACT_SIZE) / 2;
+const HUD_INSET_X: number = (HUD_EXPANDED_WIDTH - HUD_COMPACT_SIZE) / 2;
+const HUD_INSET_Y: number = (HUD_EXPANDED_HEIGHT - HUD_COMPACT_SIZE) / 2;
 const KEY_PANEL_WIDTH: number = 600;
 const KEY_PANEL_HEIGHT: number = 38 + 8 + 38 + 8 + 42 + 2 * (8 + 1);
 
@@ -105,9 +107,13 @@ export struct FloatingHud {
   }
 
   // Keep the compact anchor when expansion near an edge shifts the grid inward.
-  private hudPosition(anchor: number, extent: number): number {
-    const size = this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE;
-    return Math.max(0, Math.min(anchor - (this.hudExpanded ? HUD_INSET : 0), extent - size));
+  private hudPosition(anchor: number, extent: number, expandedSize: number, inset: number): number {
+    const size = this.hudExpanded ? expandedSize : HUD_COMPACT_SIZE;
+    return Math.max(0, Math.min(anchor - (this.hudExpanded ? inset : 0), extent - size));
+  }
+
+  private hudLeft(width: number): number {
+    return this.hudPosition(this.hudX, width, HUD_EXPANDED_WIDTH, HUD_INSET_X);
   }
 
   private hudTop(height: number): number {
@@ -115,7 +121,18 @@ export struct FloatingHud {
       // Reserve the floating key panel below the HUD, its gap and bottom margin.
       height -= 8 + KEY_PANEL_HEIGHT + 8;
     }
-    return this.hudPosition(this.hudY, height);
+    return this.hudPosition(this.hudY, height, HUD_EXPANDED_HEIGHT, HUD_INSET_Y);
+  }
+
+  @Builder
+  HudFunctionKeyButton(label: string, code: string) {
+    Button(label, { type: ButtonType.Normal })
+      .hudButtonStyle()
+      .fontSize(13)
+      .fontWeight(FontWeight.Medium)
+      .fontColor('#F8FAFC')
+      .backgroundColor('#1E293B')
+      .onClick(() => this.sendKey(code, []))
   }
 
   @Builder
@@ -144,20 +161,24 @@ export struct FloatingHud {
           .textAlign(TextAlign.Center)
           .fontSize(12)
           .fontColor('#E2E8F0')
-        Button('⚙', { type: ButtonType.Normal })
-          .hudButtonStyle()
-          .fontSize(17)
-          .fontColor('#F8FAFC')
-          .backgroundColor(this.activePopover === 'settings' || this.activePopover === 'input' ? '#2563EB' : '#1E293B')
-          .onClick(() => this.togglePopover('settings'))
-      }
-      Row({ space: 4 }) {
         Button('🎤', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
           .fontColor('#F8FAFC')
           .backgroundColor(this.micLockedOn || this.pttPressed ? '#15803D' : '#1E293B')
           .onClick(() => this.togglePopover('audio'))
+        Button(this.downlinkAudioOn ? '🔊' : '🔇', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontColor('#F8FAFC')
+          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
+          .onClick(() => this.toggleDownlinkAudio())
+        Button('⚙', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontColor('#F8FAFC')
+          .backgroundColor(this.activePopover === 'settings' || this.activePopover === 'input' ? '#2563EB' : '#1E293B')
+          .onClick(() => this.togglePopover('settings'))
         Text('−')
           .width(42)
           .height(42)
@@ -166,12 +187,6 @@ export struct FloatingHud {
           .fontColor('#94A3B8')
           .accessibilityText('收起浮窗')
           .onClick(() => { this.hudExpanded = false; })
-        Button(this.downlinkAudioOn ? '🔊' : '🔇', { type: ButtonType.Normal })
-          .hudButtonStyle()
-          .fontSize(17)
-          .fontColor('#F8FAFC')
-          .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
-          .onClick(() => this.toggleDownlinkAudio())
       }
       Row({ space: 4 }) {
         Button('🕶', { type: ButtonType.Normal })
@@ -192,10 +207,13 @@ export struct FloatingHud {
           .fontColor('#F8FAFC')
           .backgroundColor('#1E293B')
           .onClick(() => this.lockRemoteScreen())
+        this.HudFunctionKeyButton('F13', 'f13')
+        this.HudFunctionKeyButton('F14', 'f14')
+        this.HudFunctionKeyButton('F15', 'f15')
       }
     }
-    .width(HUD_SIZE)
-    .height(HUD_SIZE)
+    .width(HUD_EXPANDED_WIDTH)
+    .height(HUD_EXPANDED_HEIGHT)
     .justifyContent(FlexAlign.Center)
     .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
@@ -222,10 +240,10 @@ export struct FloatingHud {
           .onClick(() => { this.hudExpanded = true; })
       }
     }
-    .width(this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE)
-    .height(this.hudExpanded ? HUD_SIZE : HUD_COMPACT_SIZE)
+    .width(this.hudExpanded ? HUD_EXPANDED_WIDTH : HUD_COMPACT_SIZE)
+    .height(this.hudExpanded ? HUD_EXPANDED_HEIGHT : HUD_COMPACT_SIZE)
     .position({
-      x: this.hudPosition(this.hudX, this.screenViewWidth),
+      x: this.hudLeft(this.screenViewWidth),
       y: this.hudTop(this.screenViewHeight)
     })
     .hitTestBehavior(HitTestMode.Default)
@@ -234,9 +252,10 @@ export struct FloatingHud {
     .priorityGesture(
       PanGesture({ fingers: 1, direction: PanDirection.All, distance: 5 })
         .onActionStart(() => {
-          const inset = this.hudExpanded ? HUD_INSET : 0;
-          this.hudStartX = this.hudPosition(this.hudX, this.windowWidth) + inset;
-          this.hudStartY = this.hudTop(this.windowHeight) + inset;
+          const insetX = this.hudExpanded ? HUD_INSET_X : 0;
+          const insetY = this.hudExpanded ? HUD_INSET_Y : 0;
+          this.hudStartX = this.hudLeft(this.windowWidth) + insetX;
+          this.hudStartY = this.hudTop(this.windowHeight) + insetY;
         })
         .onActionUpdate((event: GestureEvent) => {
           this.moveHud(this.hudStartX + event.offsetX, this.hudStartY + event.offsetY);
@@ -258,9 +277,9 @@ export struct FloatingHud {
           rightClick: () => this.rightClick()
         })
         .position({
-          x: Math.max(0, Math.min(this.hudPosition(this.hudX, this.screenViewWidth) + (HUD_SIZE - KEY_PANEL_WIDTH) / 2,
+          x: Math.max(0, Math.min(this.hudLeft(this.screenViewWidth) + (HUD_EXPANDED_WIDTH - KEY_PANEL_WIDTH) / 2,
             this.screenViewWidth - KEY_PANEL_WIDTH)),
-          y: this.hudTop(this.screenViewHeight) + HUD_SIZE + 8
+          y: this.hudTop(this.screenViewHeight) + HUD_EXPANDED_HEIGHT + 8
         })
       }
     }
