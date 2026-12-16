@@ -25,8 +25,7 @@ const ZOOM_SHORTCUTS: ShortcutItem[] = [
 const FUNCTION_KEYS: ShortcutItem[] = [
   { label: 'F13', code: 'f13', modifiers: [] },
   { label: 'F14', code: 'f14', modifiers: [] },
-  { label: 'F15', code: 'f15', modifiers: [] },
-  { label: 'Fn', code: 'fn', modifiers: [] }
+  { label: 'F15', code: 'f15', modifiers: [] }
 ];
 
 @Component
@@ -91,16 +90,6 @@ export struct FloatingKeys {
       // Row 3: Touch-Emergency Keys + Nav Arrows
       Scroll() {
         Row({ space: 5 }) {
-          Button('Esc')
-            .height(42)
-            .fontSize(14)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => this.sendKey('escape', []))
-
           Button('Tab')
             .height(42)
             .fontSize(14)
@@ -171,27 +160,6 @@ export struct FloatingKeys {
             .vertical(true)
             .height(24)
             .color('#334155')
-
-          Button('⌫')
-            .height(42)
-            .fontSize(16)
-            .backgroundColor('#1E293B')
-            .fontColor('#F8FAFC')
-            .border({ width: 1, color: '#334155' })
-            .borderRadius(10)
-            .padding({ left: 11, right: 11 })
-            .onClick(() => this.sendKey('backspace', []))
-
-          Button('Enter ↵')
-            .height(42)
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .backgroundColor('#1D4ED8')
-            .fontColor('#FFFFFF')
-            .border({ width: 1, color: '#3B82F6' })
-            .borderRadius(10)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.sendKey('enter', []))
 
           Button('右键')
             .height(42)

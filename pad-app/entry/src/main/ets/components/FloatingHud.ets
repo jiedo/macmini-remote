@@ -4,7 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { FloatingKeys } from './FloatingKeys';
 
-const HUD_EXPANDED_WIDTH: number = 282;
+const HUD_EXPANDED_WIDTH: number = 374;
 const HUD_EXPANDED_HEIGHT: number = 98;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET_X: number = (HUD_EXPANDED_WIDTH - HUD_COMPACT_SIZE) / 2;
@@ -174,6 +174,18 @@ export struct FloatingHud {
           .fontColor('#F8FAFC')
           .backgroundColor(this.downlinkAudioOn ? '#0284C7' : '#1E293B')
           .onClick(() => this.toggleDownlinkAudio())
+        Button('🕶', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontColor('#F8FAFC')
+          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
+          .onClick(() => this.togglePrivacyCurtain())
+        Button('🔒', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontColor('#F8FAFC')
+          .backgroundColor('#1E293B')
+          .onClick(() => this.lockRemoteScreen())
         Button('⚙', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
@@ -190,27 +202,32 @@ export struct FloatingHud {
           .onClick(() => { this.hudExpanded = false; })
       }
       Row({ space: 4 }) {
-        Button('🕶', { type: ButtonType.Normal })
-          .hudButtonStyle()
-          .fontSize(17)
-          .fontColor('#F8FAFC')
-          .backgroundColor(this.privacyCurtainOn ? '#7C3AED' : '#1E293B')
-          .onClick(() => this.togglePrivacyCurtain())
         Button('⌨', { type: ButtonType.Normal })
           .hudButtonStyle()
           .fontSize(17)
           .fontColor('#F8FAFC')
           .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
           .onClick(() => this.toggleCommandDock())
-        Button('🔒', { type: ButtonType.Normal })
-          .hudButtonStyle()
-          .fontSize(17)
-          .fontColor('#F8FAFC')
-          .backgroundColor('#1E293B')
-          .onClick(() => this.lockRemoteScreen())
+        this.HudFunctionKeyButton('Esc', 'escape')
+        this.HudFunctionKeyButton('Fn', 'fn')
         this.HudFunctionKeyButton('F13', 'f13')
         this.HudFunctionKeyButton('F14', 'f14')
         this.HudFunctionKeyButton('F15', 'f15')
+        Button('⌫', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(16)
+          .fontColor('#F8FAFC')
+          .backgroundColor('#1E293B')
+          .accessibilityText('删除')
+          .onClick(() => this.sendKey('backspace', []))
+        Button('↵', { type: ButtonType.Normal })
+          .hudButtonStyle()
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor('#1D4ED8')
+          .accessibilityText('回车')
+          .onClick(() => this.sendKey('enter', []))
       }
     }
     .width(HUD_EXPANDED_WIDTH)
