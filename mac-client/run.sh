@@ -42,6 +42,8 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>MacMiniClient</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
@@ -52,6 +54,10 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
@@ -60,7 +66,20 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_DIR"
+ENTITLEMENTS_FILE="$SCRIPT_DIR/build/${APP_NAME}.entitlements"
+cat > "$ENTITLEMENTS_FILE" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_FILE" "$APP_DIR"
+rm -f "$ENTITLEMENTS_FILE"
 
 RELEASE_DIR="$SCRIPT_DIR/../release"
 RELEASE_APP_DIR="${RELEASE_DIR}/${APP_NAME}.app"

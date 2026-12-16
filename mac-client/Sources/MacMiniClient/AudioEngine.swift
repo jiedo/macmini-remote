@@ -1,5 +1,14 @@
 import Foundation
+import AppKit
 import AVFoundation
+
+enum MicCaptureStartResult {
+    case started
+    case missingUsageDescription
+    case permissionDenied(status: String)
+    case noInputDevice
+    case engineError(String)
+}
 
 /// Bidirectional 16kHz Mono IMA-ADPCM audio engine:
 /// - Uplink: MacBook Air Microphone -> VAD silence gate -> IMA-ADPCM -> Mac mini BlackHole 2ch
@@ -102,35 +111,94 @@ final class AudioEngine {
 
     // MARK: - Uplink Microphone Capture
 
-    func requestMicrophonePermission(completion: @escaping (Bool) -> Void) {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            completion(true)
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                DispatchQueue.main.async {
-                    completion(granted)
-                }
-            }
-        default:
-            completion(false)
+    private func authStatusDescription(_ status: AVAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: return "authorized"
+        case .notDetermined: return "notDetermined"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        @unknown default: return "unknown(\(status.rawValue))"
         }
     }
 
-    func startUplinkCapture(completion: ((Bool) -> Void)? = nil) {
-        requestMicrophonePermission { [weak self] granted in
+    func requestMicrophonePermission(completion: @escaping (MicCaptureStartResult?) -> Void) {
+        let usageDesc = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String
+        if usageDesc == nil || usageDesc?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            print("[AudioEngine] Missing NSMicrophoneUsageDescription in Bundle.main (\(Bundle.main.bundlePath))")
+            DispatchQueue.main.async {
+                completion(.missingUsageDescription)
+            }
+            return
+        }
+
+        let recordPerm = AVAudioApplication.shared.recordPermission
+        let avStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        print("[AudioEngine] Mic permission check: AVAudioApplication=\(recordPerm.rawValue), AVCaptureDevice=\(authStatusDescription(avStatus)), bundleID=\(Bundle.main.bundleIdentifier ?? "nil")")
+
+        if recordPerm == .granted || avStatus == .authorized {
+            DispatchQueue.main.async {
+                completion(nil)
+            }
+            return
+        }
+
+        if recordPerm == .denied || avStatus == .denied || avStatus == .restricted {
+            let statusText = authStatusDescription(avStatus)
+            DispatchQueue.main.async {
+                completion(.permissionDenied(status: statusText))
+            }
+            return
+        }
+
+        // .undetermined / .notDetermined: ensure app is active so macOS TCC can present the authorization dialog
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            AVAudioApplication.requestRecordPermission { [weak self] granted in
+                if granted {
+                    DispatchQueue.main.async {
+                        completion(nil)
+                    }
+                    return
+                }
+                // Fallback to AVCaptureDevice.requestAccess if status is still notDetermined
+                let currentStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                if currentStatus == .notDetermined {
+                    AVCaptureDevice.requestAccess(for: .audio) { avGranted in
+                        DispatchQueue.main.async {
+                            if avGranted {
+                                completion(nil)
+                            } else {
+                                let after = self?.authStatusDescription(AVCaptureDevice.authorizationStatus(for: .audio)) ?? "denied"
+                                print("[AudioEngine] AVCaptureDevice.requestAccess denied (after=\(after))")
+                                completion(.permissionDenied(status: after))
+                            }
+                        }
+                    }
+                } else {
+                    let after = self?.authStatusDescription(currentStatus) ?? "denied"
+                    print("[AudioEngine] AVAudioApplication.requestRecordPermission denied (after=\(after))")
+                    DispatchQueue.main.async {
+                        completion(.permissionDenied(status: after))
+                    }
+                }
+            }
+        }
+    }
+
+    func startUplinkCapture(completion: ((MicCaptureStartResult) -> Void)? = nil) {
+        requestMicrophonePermission { [weak self] failure in
             guard let self else {
-                completion?(false)
+                completion?(.engineError("AudioEngine 已释放"))
                 return
             }
-            guard granted else {
-                completion?(false)
+            if let failure {
+                completion?(failure)
                 return
             }
             self.captureQueue.async {
-                let ok = self.startCaptureLocked()
+                let result = self.startCaptureLocked()
                 DispatchQueue.main.async {
-                    completion?(ok)
+                    completion?(result)
                 }
             }
         }
@@ -147,18 +215,21 @@ final class AudioEngine {
         stopUplinkCapture()
     }
 
-    private func startCaptureLocked() -> Bool {
-        if isCapturing { return true }
+    private func startCaptureLocked() -> MicCaptureStartResult {
+        if isCapturing { return .started }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            return false
+            print("[AudioEngine] No valid audio input device (rate=\(inputFormat.sampleRate), ch=\(inputFormat.channelCount))")
+            return .noInputDevice
         }
 
         guard let conv = AVAudioConverter(from: inputFormat, to: targetCaptureFormat) else {
-            return false
+            let msg = "不支持的输入格式 \(Int(inputFormat.sampleRate))Hz/\(inputFormat.channelCount)ch"
+            print("[AudioEngine] Failed to create AVAudioConverter: \(msg)")
+            return .engineError(msg)
         }
 
         converter = conv
@@ -176,12 +247,12 @@ final class AudioEngine {
             try engine.start()
             captureEngine = engine
             isCapturing = true
-            return true
+            return .started
         } catch {
             inputNode.removeTap(onBus: 0)
             converter = nil
             print("[AudioEngine] Failed to start mic capture: \(error)")
-            return false
+            return .engineError(error.localizedDescription)
         }
     }
 

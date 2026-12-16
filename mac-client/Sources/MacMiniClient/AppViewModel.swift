@@ -387,6 +387,25 @@ final class AppViewModel: ObservableObject {
         applyStreamConfig()
     }
 
+    private func handleMicStartFailure(_ result: MicCaptureStartResult) {
+        switch result {
+        case .started:
+            break
+        case .missingUsageDescription:
+            showBanner("请通过 MacMiniClient.app 启动以请求麦克风权限")
+        case .permissionDenied(let status):
+            showBanner("麦克风权限未授予（\(status)），请在系统设置 → 隐私与安全性 → 麦克风 中开启")
+            if status == "denied",
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                NSWorkspace.shared.open(url)
+            }
+        case .noInputDevice:
+            showBanner("未检测到可用的麦克风输入设备")
+        case .engineError(let message):
+            showBanner("麦克风启动失败：\(message)")
+        }
+    }
+
     func toggleMicAlwaysOn() {
         if micAlwaysOn {
             micAlwaysOn = false
@@ -394,12 +413,12 @@ final class AppViewModel: ObservableObject {
                 audioEngine.stopUplinkCapture()
             }
         } else {
-            audioEngine.startUplinkCapture { [weak self] ok in
+            audioEngine.startUplinkCapture { [weak self] result in
                 guard let self else { return }
-                if ok {
+                if case .started = result {
                     self.micAlwaysOn = true
                 } else {
-                    self.showBanner("请在系统设置 → 隐私与安全性 → 麦克风 中授予权限")
+                    self.handleMicStartFailure(result)
                 }
             }
         }
@@ -410,11 +429,13 @@ final class AppViewModel: ObservableObject {
         micPttPressed = pressed
         if pressed {
             if !micAlwaysOn {
-                audioEngine.startUplinkCapture { [weak self] ok in
-                    if !ok {
-                        self?.micPttPressed = false
-                        self?.showBanner("未获得麦克风权限")
+                audioEngine.startUplinkCapture { [weak self] result in
+                    guard let self else { return }
+                    if case .started = result {
+                        return
                     }
+                    self.micPttPressed = false
+                    self.handleMicStartFailure(result)
                 }
             }
         } else {
