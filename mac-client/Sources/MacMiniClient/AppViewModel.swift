@@ -204,6 +204,14 @@ final class AppViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.connectionState.isConnected else { return }
+                self.client.sendReleaseAll()
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in

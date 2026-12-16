@@ -152,9 +152,7 @@ final class InputController {
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             }
-            if !activeModifiers.isEmpty {
-                ev.flags = activeModifiers
-            }
+            ev.flags = activeModifiers
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -199,9 +197,7 @@ final class InputController {
                 ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
             }
-            if !activeModifiers.isEmpty {
-                ev.flags = activeModifiers
-            }
+            ev.flags = activeModifiers
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -243,9 +239,7 @@ final class InputController {
             ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
             ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
             ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
-            if !activeModifiers.isEmpty {
-                ev.flags = activeModifiers
-            }
+            ev.flags = activeModifiers
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -275,9 +269,7 @@ final class InputController {
             ev.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
             ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
             ev.setIntegerValueField(.mouseEventClickState, value: clickStateCount)
-            if !activeModifiers.isEmpty {
-                ev.flags = activeModifiers
-            }
+            ev.flags = activeModifiers
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -311,18 +303,14 @@ final class InputController {
                 down.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
                 down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-                if !activeModifiers.isEmpty {
-                    down.flags = activeModifiers
-                }
+                down.flags = activeModifiers
                 down.post(tap: .cghidEventTap)
             }
             if let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgButton) {
                 up.setIntegerValueField(.mouseEventNumber, value: currentMouseEventNumber)
                 up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-                if !activeModifiers.isEmpty {
-                    up.flags = activeModifiers
-                }
+                up.flags = activeModifiers
                 up.post(tap: .cghidEventTap)
             }
         }
@@ -472,9 +460,7 @@ final class InputController {
             ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(pixelY))
             ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pixelX))
-            if !activeModifiers.isEmpty {
-                ev.flags = activeModifiers
-            }
+            ev.flags = activeModifiers
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -621,11 +607,22 @@ final class InputController {
             }
         }
         if !activeModifiers.isEmpty {
+            var remainingFlags = activeModifiers
             activeModifiers = []
-            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: 55, keyDown: false) {
-                ev.type = .flagsChanged
-                ev.flags = []
-                ev.post(tap: .cghidEventTap)
+            let canonicalModifiers: [(keyCode: CGKeyCode, flag: CGEventFlags)] = [
+                (59, .maskControl),
+                (58, .maskAlternate),
+                (56, .maskShift),
+                (55, .maskCommand),
+                (63, .maskSecondaryFn)
+            ]
+            for mod in canonicalModifiers where remainingFlags.contains(mod.flag) {
+                remainingFlags.remove(mod.flag)
+                if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: mod.keyCode, keyDown: false) {
+                    ev.type = .flagsChanged
+                    ev.flags = remainingFlags
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         }
     }

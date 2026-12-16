@@ -95,7 +95,13 @@ final class KVMViewportNSView: NSView {
         RemoteDisplayInfo(index: 0, name: "主屏", x: 0, y: 0, width: 1920, height: 1080)
     ]
     var desktopBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)
-    var kvmCaptureEnabled: Bool = true
+    var kvmCaptureEnabled: Bool = true {
+        didSet {
+            if oldValue && !kvmCaptureEnabled {
+                releaseLocalTrackedInputs()
+            }
+        }
+    }
     var onEscapeHatch: (() -> Void)?
 
     private var attachedLayers: [(display: RemoteDisplayInfo, controller: DisplayVideoLayerController)] = []
@@ -115,9 +121,12 @@ final class KVMViewportNSView: NSView {
     private var edgeScrollTimer: Timer?
     private var lastEdgeScrollTickAt: CFAbsoluteTime = 0
 
-    // Mouse move throttling (~120Hz) & active pressed remote buttons
+    // Mouse move throttling (~120Hz) & active pressed remote buttons/modifiers
     private var lastMouseMoveSentAt: CFAbsoluteTime = 0
     private var activeRemoteButtons: Set<String> = []
+    private var activeRemoteModifiers: Set<String> = []
+    private var windowResignKeyObserver: NSObjectProtocol?
+    private var appResignActiveObserver: NSObjectProtocol?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -137,6 +146,12 @@ final class KVMViewportNSView: NSView {
         stopEdgeScroll()
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        if let observer = windowResignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = appResignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
         roiDebounceWorkItem?.cancel()
     }
@@ -165,6 +180,15 @@ final class KVMViewportNSView: NSView {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
             stopEdgeScroll()
+            releaseLocalTrackedInputs()
+        }
+        if let observer = windowResignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowResignKeyObserver = nil
+        }
+        if let observer = appResignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appResignActiveObserver = nil
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -174,6 +198,57 @@ final class KVMViewportNSView: NSView {
         updateBackingScale()
         window?.acceptsMouseMovedEvents = true
         window?.makeFirstResponder(self)
+        installFocusObservers()
+    }
+
+    private func installFocusObservers() {
+        if let win = window {
+            windowResignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                self?.releaseLocalTrackedInputs()
+            }
+        }
+        appResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.releaseLocalTrackedInputs()
+        }
+    }
+
+    func releaseLocalTrackedInputs() {
+        let hadTrackedInputs = !activeRemoteModifiers.isEmpty || !activeRemoteButtons.isEmpty
+        activeRemoteModifiers.removeAll()
+        activeRemoteButtons.removeAll()
+        if hadTrackedInputs {
+            client?.sendReleaseAll()
+        }
+    }
+
+    /// Reconciles remote modifier state against the authoritative local `NSEvent.modifierFlags`.
+    /// When `pressMissing` is false (e.g. before mouse events), only releases stale modifiers that
+    /// are no longer physically held locally so a missed key-up (like Control after a system shortcut)
+    /// can never turn subsequent left-clicks into Control+Click (right-click).
+    private func syncRemoteModifiers(with flags: NSEvent.ModifierFlags, pressMissing: Bool) {
+        let currentMods = Set(KeyMapper.modifiers(from: flags))
+        if !activeRemoteModifiers.isEmpty {
+            let staleMods = activeRemoteModifiers.subtracting(currentMods)
+            for mod in staleMods {
+                activeRemoteModifiers.remove(mod)
+                client?.sendKeyEvent(code: mod, down: false)
+            }
+        }
+        if pressMissing {
+            let newMods = currentMods.subtracting(activeRemoteModifiers)
+            for mod in newMods {
+                activeRemoteModifiers.insert(mod)
+                client?.sendKeyEvent(code: mod, down: true)
+            }
+        }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -614,6 +689,7 @@ final class KVMViewportNSView: NSView {
         }
 
         guard let client else { return }
+        syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
         let precise = event.hasPreciseScrollingDeltas
         let dx: Double
         let dy: Double
@@ -671,6 +747,9 @@ final class KVMViewportNSView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         isMouseInsideViewport = true
+        if !activeRemoteModifiers.isEmpty {
+            syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
+        }
         updateEdgeScrollState(windowPoint: event.locationInWindow)
         sendAbsoluteCursor(for: event, force: false)
     }
@@ -678,6 +757,7 @@ final class KVMViewportNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         isMouseInsideViewport = true
         window?.makeFirstResponder(self)
+        syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("left")
         client?.sendMouseDown(button: "left")
@@ -699,6 +779,7 @@ final class KVMViewportNSView: NSView {
     override func rightMouseDown(with event: NSEvent) {
         isMouseInsideViewport = true
         window?.makeFirstResponder(self)
+        syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("right")
         client?.sendMouseDown(button: "right")
@@ -720,6 +801,7 @@ final class KVMViewportNSView: NSView {
     override func otherMouseDown(with event: NSEvent) {
         isMouseInsideViewport = true
         window?.makeFirstResponder(self)
+        syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("middle")
         client?.sendMouseDown(button: "middle")
@@ -761,6 +843,7 @@ final class KVMViewportNSView: NSView {
             // Local escape hatch: Control + Option + Escape
             if keyCode == 53 && flags.contains(.control) && flags.contains(.option) {
                 if event.type == .keyDown {
+                    self.releaseLocalTrackedInputs()
                     self.onEscapeHatch?()
                 }
                 return nil
@@ -797,19 +880,20 @@ final class KVMViewportNSView: NSView {
 
             switch event.type {
             case .flagsChanged:
-                if let modName = KeyMapper.modifierName(for: keyCode) {
-                    let isDown = KeyMapper.isModifierDown(keyCode: keyCode, flags: flags)
-                    self.client?.sendKeyEvent(code: modName, down: isDown)
+                if KeyMapper.modifierName(for: keyCode) != nil {
+                    self.syncRemoteModifiers(with: flags, pressMissing: true)
                     return nil
                 }
             case .keyDown:
                 if let keyName = KeyMapper.keyName(for: keyCode) {
+                    self.syncRemoteModifiers(with: flags, pressMissing: false)
                     let mods = KeyMapper.modifiers(from: flags)
                     self.client?.sendKeyEvent(code: keyName, down: true, modifiers: mods)
                     return nil
                 }
             case .keyUp:
                 if let keyName = KeyMapper.keyName(for: keyCode) {
+                    self.syncRemoteModifiers(with: flags, pressMissing: false)
                     let mods = KeyMapper.modifiers(from: flags)
                     self.client?.sendKeyEvent(code: keyName, down: false, modifiers: mods)
                     return nil
