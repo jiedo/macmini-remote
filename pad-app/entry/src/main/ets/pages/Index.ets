@@ -1422,7 +1422,7 @@ struct Index {
       .backgroundColor('#000000')
 
       FloatingHud({
-        activePopover: $activePopover,
+        activePopover: this.activePopover,
         downloadRate: this.formatBandwidth(this.rxBandwidthBps),
         isConnected: this.isConnected,
         statusText: this.statusText,
@@ -1439,9 +1439,7 @@ struct Index {
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
         lockRemoteScreen: () => this.lockRemoteScreen(),
-        focusScreenCanvas: () => this.focusScreenCanvas(),
-        sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers),
-        rightClick: () => this.client?.sendClick('right', 1)
+        sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
 
       // Active Popover (non-blocking: no full-screen backdrop)

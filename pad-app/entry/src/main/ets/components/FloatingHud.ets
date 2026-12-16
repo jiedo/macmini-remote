@@ -2,19 +2,16 @@ import { window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { FloatingKeys } from './FloatingKeys';
 
 const HUD_EXPANDED_WIDTH: number = 374;
 const HUD_EXPANDED_HEIGHT: number = 98;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_INSET_X: number = (HUD_EXPANDED_WIDTH - HUD_COMPACT_SIZE) / 2;
 const HUD_INSET_Y: number = (HUD_EXPANDED_HEIGHT - HUD_COMPACT_SIZE) / 2;
-const KEY_PANEL_WIDTH: number = 600;
-const KEY_PANEL_HEIGHT: number = 38 + 8 + 38 + 8 + 42 + 2 * (8 + 1);
 
 @Component
 export struct FloatingHud {
-  @Link activePopover: string;
+  @Prop activePopover: string;
   @Prop downloadRate: string;
   @Prop isConnected: boolean;
   @Prop statusText: string;
@@ -31,9 +28,7 @@ export struct FloatingHud {
   @Require toggleDownlinkAudio: () => void = () => {};
   @Require togglePrivacyCurtain: () => void = () => {};
   @Require lockRemoteScreen: () => void = () => {};
-  @Require focusScreenCanvas: () => void = () => {};
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
-  @Require rightClick: () => void = () => {};
 
   @State hudExpanded: boolean = false;
   @State hudX: number = -1;
@@ -42,20 +37,8 @@ export struct FloatingHud {
   private hudStartY: number = 0;
   private hudStore: preferences.Preferences | null = null;
   private hudPositionKey: string = '';
-  @State showCommandDock: boolean = false;
   private windowWidth: number = 0;
   private windowHeight: number = 0;
-
-  private toggleCommandDock(): void {
-    this.showCommandDock = !this.showCommandDock;
-    if (this.showCommandDock) {
-      this.activePopover = '';
-    } else {
-      setTimeout(() => {
-        this.focusScreenCanvas();
-      }, 50);
-    }
-  }
 
   @Styles
   hudButtonStyle() {
@@ -118,22 +101,18 @@ export struct FloatingHud {
   }
 
   private hudTop(height: number): number {
-    if (this.showCommandDock && this.hudExpanded) {
-      // Reserve the floating key panel below the HUD, its gap and bottom margin.
-      height -= 8 + KEY_PANEL_HEIGHT + 8;
-    }
     return this.hudPosition(this.hudY, height, HUD_EXPANDED_HEIGHT, HUD_INSET_Y);
   }
 
   @Builder
-  HudFunctionKeyButton(label: string, code: string) {
+  HudFunctionKeyButton(label: string, code: string, modifiers: string[] = []) {
     Button(label, { type: ButtonType.Normal })
       .hudButtonStyle()
       .fontSize(13)
       .fontWeight(FontWeight.Medium)
       .fontColor('#F8FAFC')
       .backgroundColor('#1E293B')
-      .onClick(() => this.sendKey(code, []))
+      .onClick(() => this.sendKey(code, modifiers))
   }
 
   @Builder
@@ -202,12 +181,14 @@ export struct FloatingHud {
           .onClick(() => { this.hudExpanded = false; })
       }
       Row({ space: 4 }) {
-        Button('⌨', { type: ButtonType.Normal })
+        Button('⌃D', { type: ButtonType.Normal })
           .hudButtonStyle()
-          .fontSize(17)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
           .fontColor('#F8FAFC')
-          .backgroundColor(this.showCommandDock ? '#2563EB' : '#1E293B')
-          .onClick(() => this.toggleCommandDock())
+          .backgroundColor('#1E293B')
+          .accessibilityText('Ctrl+D')
+          .onClick(() => this.sendKey('d', ['ctrl']))
         this.HudFunctionKeyButton('Esc', 'escape')
         this.HudFunctionKeyButton('Fn', 'fn')
         this.HudFunctionKeyButton('F13', 'f13')
@@ -287,19 +268,6 @@ export struct FloatingHud {
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       this.ImmersiveFloatingHud()
-
-      if (this.showCommandDock && this.hudExpanded) {
-        FloatingKeys({
-          panelWidth: Math.min(KEY_PANEL_WIDTH, this.screenViewWidth),
-          sendKey: (code: string, modifiers: string[]) => this.sendKey(code, modifiers),
-          rightClick: () => this.rightClick()
-        })
-        .position({
-          x: Math.max(0, Math.min(this.hudLeft(this.screenViewWidth) + (HUD_EXPANDED_WIDTH - KEY_PANEL_WIDTH) / 2,
-            this.screenViewWidth - KEY_PANEL_WIDTH)),
-          y: this.hudTop(this.screenViewHeight) + HUD_EXPANDED_HEIGHT + 8
-        })
-      }
     }
     .width('100%')
     .height('100%')
