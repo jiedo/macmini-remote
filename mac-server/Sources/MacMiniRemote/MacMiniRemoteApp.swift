@@ -130,6 +130,14 @@ final class AppModel: ObservableObject {
         server.setPrivacyCurtain(enabled: enabled)
     }
 
+    func restoreLocalDisplayLayout() {
+        server.displayProfile.restoreLocalDualPortraitProfile { [weak self] _, msg in
+            Task { @MainActor in
+                self?.statusText = msg
+            }
+        }
+    }
+
     func applyStreamPreset(width: Int, fps: Int, quality: Double) {
         streamWidth = width
         streamFPS = fps
@@ -321,6 +329,17 @@ struct MacMiniRemoteApp: App {
                 .controlSize(.small)
                 .font(.caption)
                 .disabled(!model.isClientConnected && !model.privacyCurtainEnabled)
+
+                HStack {
+                    Text("显示器布局")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("恢复双竖屏 (Dell左/小米右)") {
+                        model.restoreLocalDisplayLayout()
+                    }
+                    .controlSize(.mini)
+                }
 
                 Divider()
 

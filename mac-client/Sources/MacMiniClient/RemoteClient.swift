@@ -27,6 +27,7 @@ final class RemoteClient {
     var onStateChange: ((ConnectionState) -> Void)?
     var onHello: ((ServerHelloInfo) -> Void)?
     var onPrivacyCurtainState: ((Bool) -> Void)?
+    var onDisplayProfileState: ((Bool, String) -> Void)?
     var onVersionMismatch: ((String) -> Void)?
     var onVideoPacket: ((H264VideoPacket) -> Void)?
     var onDownlinkAudio: ((Data) -> Void)?
@@ -224,6 +225,13 @@ final class RemoteClient {
         ])
     }
 
+    func sendApplyDisplayProfile(_ profile: String) {
+        sendJSON([
+            "type": "apply_display_profile",
+            "profile": profile
+        ])
+    }
+
     func sendLockScreen() {
         sendJSON(["type": "lock_screen"])
     }
@@ -336,6 +344,11 @@ final class RemoteClient {
         case "privacy_curtain_state":
             let enabled = json["enabled"] as? Bool ?? false
             onPrivacyCurtainState?(enabled)
+
+        case "display_profile_state":
+            let ok = json["ok"] as? Bool ?? false
+            let message = json["message"] as? String ?? ""
+            onDisplayProfileState?(ok, message)
 
         case "version_mismatch":
             let message = json["message"] as? String ?? "客户端与服务端协议大版本不兼容"

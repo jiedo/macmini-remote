@@ -71,9 +71,9 @@ struct HostProfile: Identifiable, Codable, Hashable {
 }
 
 struct StreamSettings: Equatable, Codable {
-    var width: Int = 1920
-    var fps: Int = 30
-    var quality: Double = 0.72
+    var width: Int = 2560
+    var fps: Int = 5
+    var quality: Double = 0.25
     var showsCursor: Bool = true
 }
 

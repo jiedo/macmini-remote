@@ -181,6 +181,10 @@ struct FloatingHudView: View {
                         get: { viewModel.autoPrivacyCurtainOnConnect },
                         set: { viewModel.setAutoPrivacyCurtainOnConnect($0) }
                     ))
+                    Toggle("连接自动切 1280×720 镜像 (断开恢复双竖屏)", isOn: Binding(
+                        get: { viewModel.autoDisplayProfileOnConnect },
+                        set: { viewModel.setAutoDisplayProfileOnConnect($0) }
+                    ))
                     Divider()
                     Button("锁屏 Mac mini") {
                         viewModel.lockRemoteScreen()
@@ -356,6 +360,11 @@ struct FloatingHudView: View {
             }
 
             HStack {
+                Button("推荐 2560·5f·25%") {
+                    viewModel.applyRecommendedStreamPreset()
+                    showStreamPopover = false
+                }
+                .controlSize(.small)
                 Spacer()
                 Button("应用设置") {
                     viewModel.applyStreamConfig()
