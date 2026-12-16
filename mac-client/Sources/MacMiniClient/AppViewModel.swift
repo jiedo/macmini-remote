@@ -24,6 +24,7 @@ final class AppViewModel: ObservableObject {
     @Published var privacyCurtainEnabled: Bool = false
     @Published var autoPrivacyCurtainOnConnect: Bool = true
     @Published var autoDisplayProfileOnConnect: Bool = true
+    @Published var activeDisplayProfile: String = "remote_mirrored_720p"
 
     // Audio
     @Published var downlinkAudioEnabled: Bool = false
@@ -122,6 +123,7 @@ final class AppViewModel: ObservableObject {
                     prevInfo?.desktopBounds != hello.desktopBounds
                 )
                 self.serverInfo = hello
+                self.activeDisplayProfile = Self.inferDisplayProfile(from: hello)
 
                 if self.autoPrivacyCurtainOnConnect && !self.hasAppliedAutoPrivacyCurtainForSession {
                     self.hasAppliedAutoPrivacyCurtainForSession = true
@@ -582,18 +584,28 @@ final class AppViewModel: ObservableObject {
         autoDisplayProfileOnConnect = enabled
         UserDefaults.standard.set(enabled, forKey: autoDisplayProfileKey)
         if enabled && connectionState.isConnected {
-            applyRemoteMirroredProfile()
+            applyDisplayProfile("remote_mirrored_720p")
         }
     }
 
-    func applyRemoteMirroredProfile() {
+    func applyDisplayProfile(_ profile: String) {
         guard connectionState.isConnected else { return }
         hasAppliedAutoDisplayProfileForSession = true
-        streamSettings.width = 2560
-        streamSettings.fps = 5
-        streamSettings.quality = 0.25
-        client.sendApplyDisplayProfile("remote_mirrored_720p")
-        applyStreamConfig()
+        activeDisplayProfile = profile
+        if profile == "remote_mirrored_720p" || profile == "remote_mirrored_720p_portrait" {
+            streamSettings.width = 2560
+            streamSettings.fps = 5
+            streamSettings.quality = 0.25
+            applyStreamConfig()
+        }
+        client.sendApplyDisplayProfile(profile)
+    }
+
+    private static func inferDisplayProfile(from hello: ServerHelloInfo) -> String {
+        if hello.displays.count <= 1 {
+            return hello.desktopWidth >= hello.desktopHeight ? "remote_mirrored_720p" : "remote_mirrored_720p_portrait"
+        }
+        return "local_dual_portrait"
     }
 
     func applyRecommendedStreamPreset() {

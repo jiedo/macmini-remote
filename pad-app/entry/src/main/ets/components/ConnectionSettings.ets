@@ -32,6 +32,7 @@ export struct ConnectionSettings {
   @Prop totalTrafficBytes: number;
   @Prop autoPrivacyCurtainOnConnect: boolean;
   @Prop autoDisplayProfileOnConnect: boolean;
+  @Prop activeDisplayProfile: string;
   @Prop downloadRate: string;
   @Prop uploadRate: string;
   @Prop bandwidthSamples: BandwidthSample[] = [];
@@ -44,6 +45,7 @@ export struct ConnectionSettings {
   @Require resetTrafficStats: () => void = () => {};
   @Require toggleAutoPrivacyCurtainOnConnect: () => void = () => {};
   @Require toggleAutoDisplayProfileOnConnect: () => void = () => {};
+  @Require applyDisplayProfile: (profile: string) => void = () => {};
 
   private formatBytes(bytes: number): string {
     if (bytes < 1024) {
@@ -357,6 +359,38 @@ export struct ConnectionSettings {
         .fontColor('#F8FAFC')
         .borderRadius(8)
         .onClick(() => this.toggleAutoDisplayProfileOnConnect())
+
+      if (this.isConnected) {
+        Row({ space: 6 }) {
+          Button('横屏 720p')
+            .layoutWeight(1)
+            .height(30)
+            .fontSize(11)
+            .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_720p' ? '#0284C7' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(7)
+            .onClick(() => this.applyDisplayProfile('remote_mirrored_720p'))
+
+          Button('竖屏 720p')
+            .layoutWeight(1)
+            .height(30)
+            .fontSize(11)
+            .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_720p_portrait' ? '#0284C7' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(7)
+            .onClick(() => this.applyDisplayProfile('remote_mirrored_720p_portrait'))
+
+          Button('双竖屏')
+            .layoutWeight(1)
+            .height(30)
+            .fontSize(11)
+            .backgroundColor(this.activeDisplayProfile === 'local_dual_portrait' ? '#0284C7' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(7)
+            .onClick(() => this.applyDisplayProfile('local_dual_portrait'))
+        }
+        .width('100%')
+      }
 
       Divider().color('#1E293B')
 

@@ -185,8 +185,11 @@ struct FloatingHudView: View {
                         get: { viewModel.autoDisplayProfileOnConnect },
                         set: { viewModel.setAutoDisplayProfileOnConnect($0) }
                     ))
-                    Button("立即切 1280×720 镜像") {
-                        viewModel.applyRemoteMirroredProfile()
+                    Button("切换 横屏 1280×720 镜像") {
+                        viewModel.applyDisplayProfile("remote_mirrored_720p")
+                    }
+                    Button("恢复 本地双竖屏") {
+                        viewModel.applyDisplayProfile("local_dual_portrait")
                     }
                     Divider()
                     Button("锁屏 Mac mini") {
@@ -293,6 +296,17 @@ struct FloatingHudView: View {
 
     private var streamSettingsPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("远端屏幕模式")
+                    .font(.headline)
+                HStack(spacing: 6) {
+                    displayProfileButton("横屏 720p", profile: "remote_mirrored_720p")
+                    displayProfileButton("双竖屏", profile: "local_dual_portrait")
+                }
+            }
+
+            Divider()
+
             Text("视频流设置")
                 .font(.headline)
 
@@ -378,6 +392,18 @@ struct FloatingHudView: View {
         }
         .padding(16)
         .frame(width: 280)
+    }
+
+    private func displayProfileButton(_ title: String, profile: String) -> some View {
+        let isActive = viewModel.activeDisplayProfile == profile
+        return Button(title) {
+            viewModel.applyDisplayProfile(profile)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .frame(maxWidth: .infinity)
+        .buttonStyle(.borderedProminent)
+        .tint(isActive ? .accentColor : Color.secondary.opacity(0.35))
+        .controlSize(.small)
     }
 
     // MARK: - Persistence

@@ -53,16 +53,77 @@ const STREAM_QUALITY_OPTIONS: number[] = [0.25, 0.45, 0.60, 0.75, 0.90];
 @Component
 export struct StreamSettings {
   @Link autoHdEnabled: boolean;
+  @Prop isConnected: boolean;
+  @Prop activeDisplayProfile: string;
   @Prop streamMode: string;
   @Prop streamWidth: number;
   @Prop streamFps: number;
   @Prop streamQuality: number;
+  @Require applyDisplayProfile: (profile: string) => void = () => {};
   @Require selectStreamPreset: (preset: StreamQualityPreset) => void = () => {};
   @Require applyCustomStreamSettings: (width: number, fps: number, quality: number) => void = () => {};
   @Require scheduleRoiUpdate: (delayMs: number) => void = () => {};
 
   build() {
     Column({ space: 10 }) {
+      Row() {
+        Text('远端屏幕模式')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F8FAFC')
+        Blank()
+        Text(
+          this.activeDisplayProfile === 'remote_mirrored_720p_portrait'
+            ? '720×1280 竖屏'
+            : (this.activeDisplayProfile === 'local_dual_portrait' ? '双竖屏' : '1280×720 横屏')
+        )
+          .fontSize(11)
+          .fontColor('#38BDF8')
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row({ space: 6 }) {
+        Button('横屏 720p')
+          .layoutWeight(1)
+          .height(32)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_720p' ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(7)
+          .opacity(this.isConnected ? 1 : 0.5)
+          .enabled(this.isConnected)
+          .onClick(() => this.applyDisplayProfile('remote_mirrored_720p'))
+
+        Button('竖屏 720p')
+          .layoutWeight(1)
+          .height(32)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_720p_portrait' ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(7)
+          .opacity(this.isConnected ? 1 : 0.5)
+          .enabled(this.isConnected)
+          .onClick(() => this.applyDisplayProfile('remote_mirrored_720p_portrait'))
+
+        Button('双竖屏')
+          .layoutWeight(1)
+          .height(32)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(this.activeDisplayProfile === 'local_dual_portrait' ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(7)
+          .opacity(this.isConnected ? 1 : 0.5)
+          .enabled(this.isConnected)
+          .onClick(() => this.applyDisplayProfile('local_dual_portrait'))
+      }
+      .width('100%')
+
+      Divider().color('#1E293B')
+
       Row() {
         Text('分辨率与画质')
           .fontSize(13)

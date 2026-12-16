@@ -88,6 +88,7 @@ struct Index {
   @State privacyCurtainOn: boolean = false;
   @State autoPrivacyCurtainOnConnect: boolean = true;
   @State autoDisplayProfileOnConnect: boolean = true;
+  @State activeDisplayProfile: string = 'remote_mirrored_720p';
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
@@ -343,6 +344,9 @@ struct Index {
             height: this.desktopHeight
           }];
         }
+        this.activeDisplayProfile = this.displays.length <= 1
+          ? (this.desktopWidth >= this.desktopHeight ? 'remote_mirrored_720p' : 'remote_mirrored_720p_portrait')
+          : 'local_dual_portrait';
         if (this.initialDesktopPending || prevDisplayCount !== this.displays.length
           || prevDesktopW !== this.desktopWidth
           || prevDesktopH !== this.desktopHeight) {
@@ -921,6 +925,22 @@ struct Index {
     } catch (_e) {
       hilog.warn(0x0001, 'Index', 'Failed to save app preferences');
     }
+    if (next && this.isConnected) {
+      this.applyDisplayProfile('remote_mirrored_720p');
+    }
+  }
+
+  private applyDisplayProfile(profile: string): void {
+    if (!this.isConnected) {
+      return;
+    }
+    this.hasAppliedAutoDisplayProfileForSession = true;
+    this.activeDisplayProfile = profile;
+    if (profile === 'remote_mirrored_720p' || profile === 'remote_mirrored_720p_portrait') {
+      this.applyStreamPresetState(HD_STREAM_PRESET);
+      this.syncStreamConfig();
+    }
+    this.client?.sendApplyDisplayProfile(profile);
   }
 
   private toggleAutoPrivacyCurtainOnConnect(): void {
@@ -1494,6 +1514,7 @@ struct Index {
             totalTrafficBytes: this.totalTrafficBytes,
             autoPrivacyCurtainOnConnect: this.autoPrivacyCurtainOnConnect,
             autoDisplayProfileOnConnect: this.autoDisplayProfileOnConnect,
+            activeDisplayProfile: this.activeDisplayProfile,
             bandwidthSamples: this.bandwidthHistory,
             bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectQuickHost: (address: string) => this.selectQuickHost(address),
@@ -1503,7 +1524,8 @@ struct Index {
             persistSshProfile: () => this.persistSshProfile(),
             resetTrafficStats: () => this.resetTrafficStats(),
             toggleAutoPrivacyCurtainOnConnect: () => this.toggleAutoPrivacyCurtainOnConnect(),
-            toggleAutoDisplayProfileOnConnect: () => this.toggleAutoDisplayProfileOnConnect()
+            toggleAutoDisplayProfileOnConnect: () => this.toggleAutoDisplayProfileOnConnect(),
+            applyDisplayProfile: (profile: string) => this.applyDisplayProfile(profile)
           })
         } else if (this.activePopover === 'audio') {
           AudioSettings({
@@ -1529,10 +1551,13 @@ struct Index {
         } else {
           StreamSettings({
             autoHdEnabled: $autoHdEnabled,
+            isConnected: this.isConnected,
+            activeDisplayProfile: this.activeDisplayProfile,
             streamMode: this.streamMode,
             streamWidth: this.streamWidth,
             streamFps: this.streamFps,
             streamQuality: this.streamQuality,
+            applyDisplayProfile: (profile: string) => this.applyDisplayProfile(profile),
             selectStreamPreset: (preset: StreamQualityPreset) => this.selectStreamPreset(preset),
             applyCustomStreamSettings: (width: number, fps: number, quality: number) =>
               this.applyCustomStreamSettings(width, fps, quality),

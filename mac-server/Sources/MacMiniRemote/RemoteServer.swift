@@ -413,26 +413,30 @@ final class RemoteServer {
 
         case "apply_display_profile":
             let profile = json["profile"] as? String ?? "remote_mirrored_720p"
-            if profile == "remote_mirrored_720p" {
-                hasAppliedRemoteDisplayProfile = true
-                displayProfile.applyRemoteMirroredProfile { [weak self] ok, msg in
-                    guard let self else { return }
-                    self.queue.async {
-                        guard let activeConn = self.activeConnection, self.isClientConnected else { return }
-                        self.sendJSON([
-                            "type": "display_profile_state",
-                            "profile": profile,
-                            "ok": ok,
-                            "message": msg
-                        ], to: activeConn)
-                        if ok {
-                            self.scheduleDisplayWakeRecovery(forceRecoverStream: true)
-                        }
+            let onProfileDone: (Bool, String) -> Void = { [weak self] ok, msg in
+                guard let self else { return }
+                self.queue.async {
+                    guard let activeConn = self.activeConnection, self.isClientConnected else { return }
+                    self.sendJSON([
+                        "type": "display_profile_state",
+                        "profile": profile,
+                        "ok": ok,
+                        "message": msg
+                    ], to: activeConn)
+                    if ok {
+                        self.scheduleDisplayWakeRecovery(forceRecoverStream: true)
                     }
                 }
+            }
+            if profile == "remote_mirrored_720p" {
+                hasAppliedRemoteDisplayProfile = true
+                displayProfile.applyRemoteMirroredProfile(completion: onProfileDone)
+            } else if profile == "remote_mirrored_720p_portrait" {
+                hasAppliedRemoteDisplayProfile = true
+                displayProfile.applyRemoteMirroredPortraitProfile(completion: onProfileDone)
             } else if profile == "local_dual_portrait" {
                 hasAppliedRemoteDisplayProfile = false
-                displayProfile.restoreLocalDualPortraitProfile()
+                displayProfile.restoreLocalDualPortraitProfile(completion: onProfileDone)
             }
 
         case "lock_screen":

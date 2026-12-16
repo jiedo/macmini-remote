@@ -124,8 +124,10 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
             let aspect = displayH / displayW
             let rawW = Double(targetWidth)
             let rawH = rawW * aspect
-            // Keep H.264 dimensions within hardware-safe 4K long-edge bounds (protects portrait displays at high targetWidth).
-            let clampScale = min(1.0, 3840.0 / max(rawW, rawH))
+            // Keep H.264 dimensions within hardware-safe 4K long-edge bounds and never upscale past native Retina pixels
+            // (so portrait 720×1280 HiDPI streams at exact 1:1 1440×2560 rather than upscaling to 2160×3840).
+            let nativeLimitScale = min(nativePixelW / max(rawW, 1.0), nativePixelH / max(rawH, 1.0))
+            let clampScale = min(1.0, 3840.0 / max(rawW, rawH), nativeLimitScale)
             scaledW = max(2, (Int(round(rawW * clampScale)) / 2) * 2)
             scaledH = max(2, (Int(round(rawH * clampScale)) / 2) * 2)
             nextAppliedRoiActive = false
