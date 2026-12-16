@@ -214,10 +214,10 @@ struct FloatingHudView: View {
                 .menuIndicator(.hidden)
                 .frame(width: 48, height: 46)
 
-                // 10-12. Function Keys missing on MacBook keyboards
-                hudKeyTile(label: "F13", code: "f13")
+                // 10-12. Quick Remote Keys (F14 + Numpad 1/2)
                 hudKeyTile(label: "F14", code: "f14")
-                hudKeyTile(label: "F15", code: "f15")
+                hudKeyTile(label: "KP1", code: "numpad1")
+                hudKeyTile(label: "KP2", code: "numpad2")
             }
         }
         .padding(10)
