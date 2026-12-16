@@ -278,10 +278,10 @@ struct FloatingHudView: View {
                 Slider(
                     value: Binding(
                         get: { Double(viewModel.streamSettings.width) },
-                        set: { viewModel.streamSettings.width = Int(($0 / 64).rounded()) * 64 }
+                        set: { viewModel.streamSettings.width = min(max(Int(($0 / 20).rounded()) * 20, 760), 2940) }
                     ),
-                    in: 768...1920,
-                    step: 64
+                    in: 760...2940,
+                    step: 20
                 )
             }
 

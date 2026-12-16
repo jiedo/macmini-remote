@@ -77,7 +77,7 @@ final class H264HardwareEncoder {
         let roiMultiplier = isRoi ? 1.85 : 1.0
         let rawBps = 900_000.0 * (dimFactor * dimFactor * 0.7 + dimFactor * 0.3) * qFactor * fpsFactor * roiMultiplier
         let minBps = isRoi ? 1_400_000 : 280_000
-        return min(max(Int(rawBps), minBps), 6_000_000)
+        return min(max(Int(rawBps), minBps), 12_000_000)
     }
 
     /// Encode a CVPixelBuffer (NV12 or BGRA) synchronously or asynchronously via VideoToolbox.

@@ -20,7 +20,7 @@ final class AppModel: ObservableObject {
     @Published var streamQuality: Double = 0.45
     @Published var privacyCurtainEnabled: Bool = false
 
-    static let widthOptions: [Int] = [480, 640, 800, 960, 1280]
+    static let widthOptions: [Int] = [640, 960, 1280, 1600, 1920, 2560, 2940]
     static let fpsOptions: [Int] = [1, 2, 3, 4, 6, 10, 15]
     static let qualityOptions: [(label: String, value: Double)] = [
         ("极省 (25%)", 0.25),

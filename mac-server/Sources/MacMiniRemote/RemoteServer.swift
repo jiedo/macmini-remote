@@ -337,9 +337,9 @@ final class RemoteServer {
             let screen = json["screen"] as? Bool ?? false
             let downlinkAudio = json["downlinkAudio"] as? Bool ?? false
             if let reqWidth = json["width"] as? Int {
-                streamWidth = min(max(reqWidth, 320), 1920)
+                streamWidth = min(max(reqWidth, 320), ScreenAudioStreamer.maxStreamWidth)
             } else if let reqWidthD = json["width"] as? Double {
-                streamWidth = min(max(Int(reqWidthD), 320), 1920)
+                streamWidth = min(max(Int(reqWidthD), 320), ScreenAudioStreamer.maxStreamWidth)
             }
             if let reqFPS = json["fps"] as? Int {
                 streamFPS = min(max(reqFPS, 1), 30)
@@ -451,7 +451,7 @@ final class RemoteServer {
     func updateStreamSettings(width: Int, fps: Int, quality: Double) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.streamWidth = min(max(width, 320), 1920)
+            self.streamWidth = min(max(width, 320), ScreenAudioStreamer.maxStreamWidth)
             self.streamFPS = min(max(fps, 1), 30)
             self.streamQuality = min(max(quality, 0.15), 0.9)
             if self.isClientConnected && (self.clientWantsScreen || self.clientWantsDownlinkAudio) {

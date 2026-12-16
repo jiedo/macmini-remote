@@ -46,7 +46,7 @@ export const STREAM_PRESETS: StreamQualityPreset[] = [
   ULTRA_STREAM_PRESET
 ];
 
-const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920];
+const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920, 2560, 2940];
 const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15, 30];
 const STREAM_QUALITY_OPTIONS: number[] = [0.45, 0.60, 0.75, 0.90];
 
@@ -96,19 +96,24 @@ export struct StreamSettings {
           .fontSize(11)
           .fontColor('#94A3B8')
           .width(30)
-        ForEach(STREAM_WIDTH_OPTIONS, (w: number) => {
-          Button(`${w}`)
-            .height(26)
-            .fontSize(11)
-            .backgroundColor(this.streamWidth === w ? '#334155' : '#0B1120')
-            .fontColor(this.streamWidth === w ? '#38BDF8' : '#CBD5E1')
-            .borderRadius(6)
-            .padding({ left: 8, right: 8 })
-            .onClick(() => this.applyCustomStreamSettings(w, this.streamFps, this.streamQuality))
-        }, (w: number) => `w_${w}`)
+          .margin({ top: 5 })
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          ForEach(STREAM_WIDTH_OPTIONS, (w: number) => {
+            Button(`${w}`)
+              .height(26)
+              .fontSize(11)
+              .backgroundColor(this.streamWidth === w ? '#334155' : '#0B1120')
+              .fontColor(this.streamWidth === w ? '#38BDF8' : '#CBD5E1')
+              .borderRadius(6)
+              .padding({ left: 8, right: 8 })
+              .margin({ right: 6, bottom: 4 })
+              .onClick(() => this.applyCustomStreamSettings(w, this.streamFps, this.streamQuality))
+          }, (w: number) => `w_${w}`)
+        }
+        .layoutWeight(1)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
+      .alignItems(VerticalAlign.Top)
 
       Row({ space: 6 }) {
         Text('FPS')

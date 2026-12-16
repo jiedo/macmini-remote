@@ -168,7 +168,8 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                         Spacer()
-                        presetButton("高清晰 1920@30", width: 1920, fps: 30, quality: 0.78)
+                        presetButton("超清 2940@30", width: 2940, fps: 30, quality: 0.85)
+                        presetButton("高清 1920@30", width: 1920, fps: 30, quality: 0.78)
                         presetButton("均衡 1600@30", width: 1600, fps: 30, quality: 0.65)
                         presetButton("省电 1280@15", width: 1280, fps: 15, quality: 0.55)
                     }

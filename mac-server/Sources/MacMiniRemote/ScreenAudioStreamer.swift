@@ -106,8 +106,8 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
             let roiNativeW = srcW * backingScaleX
             let roiNativeH = srcH * backingScaleY
             // Orientation-agnostic ROI pixel cap: match full-screen's display aspect so portrait 4K
-            // monitors aren't crushed by a landscape-only height cap (always keep 1:1 Retina pixels up to 2560px).
-            let maxDim = Double(min(2560, max(targetWidth, 1920)))
+            // monitors aren't crushed by a landscape-only height cap (always keep 1:1 Retina pixels up to maxStreamWidth).
+            let maxDim = Double(min(ScreenAudioStreamer.maxStreamWidth, max(targetWidth, 1920)))
             let scaleFactor = min(maxDim / max(roiNativeW, 1.0), maxDim / max(roiNativeH, 1.0), 1.0)
             scaledW = max(64, (Int(round(roiNativeW * scaleFactor)) / 2) * 2)
             scaledH = max(64, (Int(round(roiNativeH * scaleFactor)) / 2) * 2)
@@ -122,8 +122,12 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         } else {
             config.sourceRect = .zero
             let aspect = displayH / displayW
-            scaledW = (targetWidth / 2) * 2
-            scaledH = max(2, (Int(Double(scaledW) * aspect) / 2) * 2)
+            let rawW = Double(targetWidth)
+            let rawH = rawW * aspect
+            // Keep H.264 dimensions within hardware-safe 4K long-edge bounds (protects portrait displays at high targetWidth).
+            let clampScale = min(1.0, 3840.0 / max(rawW, rawH))
+            scaledW = max(2, (Int(round(rawW * clampScale)) / 2) * 2)
+            scaledH = max(2, (Int(round(rawH * clampScale)) / 2) * 2)
             nextAppliedRoiActive = false
             nextAppliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         }
@@ -291,6 +295,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
 /// to prevent feedback loops with BlackHole 2ch.
 final class ScreenAudioStreamer {
     static let maxDisplays = 4
+    static let maxStreamWidth = 2940
 
     private let audioQueue = DispatchQueue(label: "com.macminiremote.audio", qos: .userInteractive)
     private var sessions: [Int: DisplayCaptureSession] = [:]
@@ -389,7 +394,7 @@ final class ScreenAudioStreamer {
         sendAudio = downlinkAudio
         streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
         lastFPS = min(max(fps, 1), 30)
-        lastWidth = min(max(width, 320), 1920)
+        lastWidth = min(max(width, 320), Self.maxStreamWidth)
         if let showsCursor {
             self.showsCursor = showsCursor
         }

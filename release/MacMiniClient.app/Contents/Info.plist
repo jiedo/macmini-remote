@@ -6,6 +6,8 @@
     <string>MacMiniClient</string>
     <key>CFBundleIdentifier</key>
     <string>com.example.macminiremote.client</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleName</key>
     <string>MacMiniClient</string>
     <key>CFBundleDisplayName</key>
@@ -16,6 +18,10 @@
     <string>2.0.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
