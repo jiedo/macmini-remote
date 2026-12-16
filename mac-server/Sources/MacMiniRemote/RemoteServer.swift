@@ -429,6 +429,9 @@ final class RemoteServer {
             }
 
         case "ping":
+            if clientWantsScreen {
+                displayWakeController.keepDisplayAwakeIfIdle()
+            }
             sendJSON(["type": "pong"], to: conn)
 
         default:

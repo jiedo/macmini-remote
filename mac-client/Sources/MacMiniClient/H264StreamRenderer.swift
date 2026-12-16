@@ -264,6 +264,10 @@ final class DisplayVideoLayerController {
     private func configure(layer: AVSampleBufferDisplayLayer) {
         layer.videoGravity = .resize
         layer.backgroundColor = CGColor.clear
+        // Keep remote desktop video strictly SDR so macOS XDR/EDR headroom adjustments
+        // never dim and slowly fade-back the remote viewport brightness.
+        layer.wantsExtendedDynamicRangeContent = false
+        layer.preventsDisplaySleepDuringVideoPlayback = false
         layer.actions = [
             "bounds": NSNull(),
             "position": NSNull(),

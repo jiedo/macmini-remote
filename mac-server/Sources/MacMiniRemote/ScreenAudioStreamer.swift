@@ -141,6 +141,11 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.queueDepth = 3
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        if #available(macOS 15.0, *) {
+            config.captureDynamicRange = .SDR
+        }
         config.showsCursor = captureCursor
         config.capturesAudio = captureAudio
         config.excludesCurrentProcessAudio = true

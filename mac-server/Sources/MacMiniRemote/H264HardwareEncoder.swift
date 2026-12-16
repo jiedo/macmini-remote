@@ -190,6 +190,11 @@ final class H264HardwareEncoder {
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 600))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 60.0))
+        // Lock H.264 VUI color tags (SDR sRGB + BT.709) so AVSampleBufferDisplayLayer never shifts gamma/brightness
+        // when WindowServer switches between hardware overlay and GPU compositing or across ROI resolutions.
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         applyDynamicRateProperties(to: created, bitrate: bitrate, fps: fps)
 
         VTCompressionSessionPrepareToEncodeFrames(created)

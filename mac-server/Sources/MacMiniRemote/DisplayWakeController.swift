@@ -123,6 +123,16 @@ final class DisplayWakeController {
         }
     }
 
+    /// Periodically refreshes local user activity while a remote viewer is watching without keyboard/mouse input,
+    /// preventing macOS software display dimming (gamma LUT dimming) and screen savers on external monitors.
+    func keepDisplayAwakeIfIdle(minInterval: CFAbsoluteTime = 25.0) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldRefresh = lock.withLock { (now - lastDeclareTime) >= minInterval }
+        if shouldRefresh {
+            declareUserActivity(force: false)
+        }
+    }
+
     /// Declares local user activity to wake all sleeping displays and reset the display idle timer.
     func declareUserActivity(force: Bool = false) {
         let now = CFAbsoluteTimeGetCurrent()
