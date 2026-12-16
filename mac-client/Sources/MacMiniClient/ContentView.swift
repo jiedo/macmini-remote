@@ -215,7 +215,7 @@ struct ContentView: View {
                 )
 
                 VStack(spacing: 4) {
-                    Text("快捷键提示：双指捏合放大自动启用局部高清 ROI · Option + 双指滑动平移放大画面 · ⌃⌥0 重置缩放 · ⌃⌥Esc 释放 KVM")
+                    Text("快捷键提示：双指捏合放大自动启用局部高清 ROI · 放大后鼠标移至窗口边缘自动滚屏 · Option + 双指滑动平移 · ⌃⌥0 重置缩放 · ⌃⌥Esc 释放 KVM")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }

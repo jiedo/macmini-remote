@@ -110,6 +110,11 @@ final class KVMViewportNSView: NSView {
     private var lastRoiDisplayIndex: Int?
     private var lastRoiRect: CGRect = .zero
 
+    // Game-style edge-scrolling state when zoomed in
+    private var isMouseInsideViewport: Bool = false
+    private var edgeScrollTimer: Timer?
+    private var lastEdgeScrollTickAt: CFAbsoluteTime = 0
+
     // Mouse move throttling (~120Hz) & active pressed remote buttons
     private var lastMouseMoveSentAt: CFAbsoluteTime = 0
     private var activeRemoteButtons: Set<String> = []
@@ -129,6 +134,7 @@ final class KVMViewportNSView: NSView {
     }
 
     deinit {
+        stopEdgeScroll()
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -154,6 +160,13 @@ final class KVMViewportNSView: NSView {
         }
         updateBackingScale()
         layoutVideoLayers()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            stopEdgeScroll()
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func viewDidMoveToWindow() {
@@ -278,6 +291,7 @@ final class KVMViewportNSView: NSView {
     }
 
     func resetZoom(sendRoiOff: Bool = true) {
+        stopEdgeScroll()
         zoomScale = 1.0
         panOffset = .zero
         layoutVideoLayers()
@@ -403,9 +417,158 @@ final class KVMViewportNSView: NSView {
         client?.sendSetRoi(active: true, displayIndex: targetDisp.index, rect: newRect)
     }
 
+    // MARK: - Game-Style Edge Scrolling (Zoomed Viewport Panning)
+
+    private func maxPanBounds() -> (x: CGFloat, y: CGFloat) {
+        let base = baseDesktopRect()
+        let scaledW = base.width * zoomScale
+        let scaledH = base.height * zoomScale
+        return (
+            x: max(0, (scaledW - bounds.width) * 0.5),
+            y: max(0, (scaledH - bounds.height) * 0.5)
+        )
+    }
+
+    private func edgeScrollSpeed(for penetrationRatio: CGFloat) -> CGFloat {
+        guard penetrationRatio > 0 else { return 0 }
+        let minSpeed: CGFloat = 220.0
+        let maxSpeed: CGFloat = 780.0
+        return minSpeed + (maxSpeed - minSpeed) * penetrationRatio
+    }
+
+    private func edgeScrollVelocity(at pt: CGPoint) -> CGPoint {
+        guard zoomScale > 1.01, bounds.width > 1, bounds.height > 1 else {
+            return .zero
+        }
+        guard bounds.insetBy(dx: -2, dy: -2).contains(pt) else {
+            return .zero
+        }
+
+        let maxPan = maxPanBounds()
+        guard maxPan.x > 0.5 || maxPan.y > 0.5 else {
+            return .zero
+        }
+
+        let edgeMargin = min(max(min(bounds.width, bounds.height) * 0.045, 28), 48)
+        var vx: CGFloat = 0
+        var vy: CGFloat = 0
+
+        if maxPan.x > 0.5 {
+            if pt.x < edgeMargin && panOffset.x < maxPan.x - 0.5 {
+                let ratio = min(max((edgeMargin - pt.x) / edgeMargin, 0), 1)
+                vx = edgeScrollSpeed(for: ratio)
+            } else if pt.x > bounds.width - edgeMargin && panOffset.x > -maxPan.x + 0.5 {
+                let ratio = min(max((pt.x - (bounds.width - edgeMargin)) / edgeMargin, 0), 1)
+                vx = -edgeScrollSpeed(for: ratio)
+            }
+        }
+
+        if maxPan.y > 0.5 {
+            if pt.y < edgeMargin && panOffset.y < maxPan.y - 0.5 {
+                let ratio = min(max((edgeMargin - pt.y) / edgeMargin, 0), 1)
+                vy = edgeScrollSpeed(for: ratio)
+            } else if pt.y > bounds.height - edgeMargin && panOffset.y > -maxPan.y + 0.5 {
+                let ratio = min(max((pt.y - (bounds.height - edgeMargin)) / edgeMargin, 0), 1)
+                vy = -edgeScrollSpeed(for: ratio)
+            }
+        }
+
+        return CGPoint(x: vx, y: vy)
+    }
+
+    private func isCursorOverViewport(windowPoint winPt: CGPoint) -> Bool {
+        guard let window, window.isKeyWindow, NSApp.isActive else { return false }
+        let localPt = convert(winPt, from: nil)
+        guard bounds.insetBy(dx: -2, dy: -2).contains(localPt) else { return false }
+
+        if let contentView = window.contentView {
+            let clampedLocal = CGPoint(
+                x: min(max(localPt.x, 1), max(bounds.width - 1, 1)),
+                y: min(max(localPt.y, 1), max(bounds.height - 1, 1))
+            )
+            let clampedWinPt = convert(clampedLocal, to: nil)
+            if let hitView = contentView.hitTest(clampedWinPt),
+               hitView !== self && !hitView.isDescendant(of: self) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func updateEdgeScrollState(windowPoint winPt: CGPoint) {
+        guard isMouseInsideViewport, isCursorOverViewport(windowPoint: winPt) else {
+            stopEdgeScroll()
+            return
+        }
+        let localPt = convert(winPt, from: nil)
+        let vel = edgeScrollVelocity(at: localPt)
+        if vel.x != 0 || vel.y != 0 {
+            startEdgeScrollIfNeeded()
+        } else {
+            stopEdgeScroll()
+        }
+    }
+
+    private func startEdgeScrollIfNeeded() {
+        guard edgeScrollTimer == nil else { return }
+        lastEdgeScrollTickAt = CFAbsoluteTimeGetCurrent()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.edgeScrollTick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        edgeScrollTimer = timer
+    }
+
+    private func stopEdgeScroll() {
+        edgeScrollTimer?.invalidate()
+        edgeScrollTimer = nil
+    }
+
+    private func edgeScrollTick() {
+        guard isMouseInsideViewport, let window else {
+            stopEdgeScroll()
+            return
+        }
+        let winPt = window.mouseLocationOutsideOfEventStream
+        guard isCursorOverViewport(windowPoint: winPt) else {
+            stopEdgeScroll()
+            return
+        }
+
+        let localPt = convert(winPt, from: nil)
+        let vel = edgeScrollVelocity(at: localPt)
+        guard vel.x != 0 || vel.y != 0 else {
+            stopEdgeScroll()
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = CGFloat(min(max(now - lastEdgeScrollTickAt, 0.001), 0.05))
+        lastEdgeScrollTickAt = now
+
+        let prevPan = panOffset
+        panOffset.x += vel.x * dt
+        panOffset.y += vel.y * dt
+        clampPanOffset()
+
+        if abs(panOffset.x - prevPan.x) > 0.01 || abs(panOffset.y - prevPan.y) > 0.01 {
+            layoutVideoLayers()
+            scheduleRoiUpdate()
+
+            let clampedPt = CGPoint(
+                x: min(max(localPt.x, 0), max(bounds.width - 0.5, 0)),
+                y: min(max(localPt.y, 0), max(bounds.height - 0.5, 0))
+            )
+            sendAbsoluteCursor(at: clampedPt, force: false)
+        } else {
+            stopEdgeScroll()
+        }
+    }
+
     // MARK: - Trackpad Pinch-to-Zoom & Smooth Scroll
 
     override func magnify(with event: NSEvent) {
+        stopEdgeScroll()
         let anchor = convert(event.locationInWindow, from: nil)
         let oldScale = zoomScale
         let newScale = min(max(oldScale * (1.0 + event.magnification), 1.0), 4.0)
@@ -470,6 +633,11 @@ final class KVMViewportNSView: NSView {
     @discardableResult
     private func sendAbsoluteCursor(for event: NSEvent, force: Bool) -> Bool {
         let pt = convert(event.locationInWindow, from: nil)
+        return sendAbsoluteCursor(at: pt, force: force)
+    }
+
+    @discardableResult
+    private func sendAbsoluteCursor(at pt: CGPoint, force: Bool) -> Bool {
         let deskRect = currentDesktopRect()
         guard deskRect.width > 1, deskRect.height > 1 else { return false }
         guard isPointInRemoteDisplay(pt, deskRect: deskRect) else { return false }
@@ -487,11 +655,24 @@ final class KVMViewportNSView: NSView {
         return true
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        isMouseInsideViewport = true
+        updateEdgeScrollState(windowPoint: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isMouseInsideViewport = false
+        stopEdgeScroll()
+    }
+
     override func mouseMoved(with event: NSEvent) {
+        isMouseInsideViewport = true
+        updateEdgeScrollState(windowPoint: event.locationInWindow)
         sendAbsoluteCursor(for: event, force: false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        isMouseInsideViewport = true
         window?.makeFirstResponder(self)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("left")
@@ -505,11 +686,14 @@ final class KVMViewportNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        isMouseInsideViewport = true
+        updateEdgeScrollState(windowPoint: event.locationInWindow)
         guard activeRemoteButtons.contains("left") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        isMouseInsideViewport = true
         window?.makeFirstResponder(self)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("right")
@@ -523,11 +707,14 @@ final class KVMViewportNSView: NSView {
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        isMouseInsideViewport = true
+        updateEdgeScrollState(windowPoint: event.locationInWindow)
         guard activeRemoteButtons.contains("right") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        isMouseInsideViewport = true
         window?.makeFirstResponder(self)
         guard sendAbsoluteCursor(for: event, force: true) else { return }
         activeRemoteButtons.insert("middle")
@@ -541,6 +728,8 @@ final class KVMViewportNSView: NSView {
     }
 
     override func otherMouseDragged(with event: NSEvent) {
+        isMouseInsideViewport = true
+        updateEdgeScrollState(windowPoint: event.locationInWindow)
         guard activeRemoteButtons.contains("middle") else { return }
         sendAbsoluteCursor(for: event, force: false)
     }
