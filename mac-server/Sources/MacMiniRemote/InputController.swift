@@ -40,6 +40,8 @@ final class InputController {
     private var pendingScrollY: Double = 0
     private var scrollFracX: Double = 0
     private var scrollFracY: Double = 0
+    private var directScrollFracX: Double = 0
+    private var directScrollFracY: Double = 0
     private var scrollPhaseActive: Bool = false
 
     static func isAccessibilityGranted(prompt: Bool = false) -> Bool {
@@ -326,9 +328,43 @@ final class InputController {
         }
     }
 
-    func scroll(dx: Double, dy: Double) {
+    func scroll(dx: Double, dy: Double, precise: Bool = false) {
         guard dx != 0 || dy != 0 else { return }
+        if precise {
+            scrollLock.lock()
+            let timer = scrollTimer
+            scrollTimer = nil
+            pendingScrollX = 0
+            pendingScrollY = 0
+            scrollFracX = 0
+            scrollFracY = 0
+            scrollPhaseActive = false
+
+            // Reset sub-pixel accumulator immediately on direction reversal
+            if (dx > 0 && directScrollFracX < 0) || (dx < 0 && directScrollFracX > 0) {
+                directScrollFracX = 0
+            }
+            if (dy > 0 && directScrollFracY < 0) || (dy < 0 && directScrollFracY > 0) {
+                directScrollFracY = 0
+            }
+            directScrollFracX += dx
+            directScrollFracY += dy
+            let emitX = Int32(directScrollFracX.rounded(.towardZero))
+            let emitY = Int32(directScrollFracY.rounded(.towardZero))
+            directScrollFracX -= Double(emitX)
+            directScrollFracY -= Double(emitY)
+            scrollLock.unlock()
+
+            timer?.cancel()
+            if emitX != 0 || emitY != 0 {
+                postScrollEvent(pixelX: emitX, pixelY: emitY)
+            }
+            return
+        }
+
         scrollLock.lock()
+        directScrollFracX = 0
+        directScrollFracY = 0
         // If user reverses direction, cancel residual glide in opposite direction immediately
         if (dx > 0 && pendingScrollX < 0) || (dx < 0 && pendingScrollX > 0) {
             pendingScrollX = 0
@@ -340,9 +376,9 @@ final class InputController {
         }
         pendingScrollX += dx
         pendingScrollY += dy
-        // Cap backlog so fast free-spins never lag behind stopping
-        pendingScrollX = min(max(pendingScrollX, -1200), 1200)
-        pendingScrollY = min(max(pendingScrollY, -1200), 1200)
+        // Cap backlog so fast free-spins never lag behind stopping while preserving high-speed flicks
+        pendingScrollX = min(max(pendingScrollX, -3600), 3600)
+        pendingScrollY = min(max(pendingScrollY, -3600), 3600)
         let needsStart = (scrollTimer == nil)
         scrollLock.unlock()
 
@@ -375,15 +411,23 @@ final class InputController {
         let remX = pendingScrollX
         let remY = pendingScrollY
         if abs(remX) < 0.35 && abs(remY) < 0.35 {
+            // Fold tiny remaining pending delta into fractional accumulator instead of dropping it
+            scrollFracX += pendingScrollX
+            scrollFracY += pendingScrollY
             pendingScrollX = 0
             pendingScrollY = 0
-            scrollFracX = 0
-            scrollFracY = 0
+            let emitX = Int32(scrollFracX.rounded(.towardZero))
+            let emitY = Int32(scrollFracY.rounded(.towardZero))
+            scrollFracX -= Double(emitX)
+            scrollFracY -= Double(emitY)
             scrollPhaseActive = false
             let timer = scrollTimer
             scrollTimer = nil
             scrollLock.unlock()
             timer?.cancel()
+            if emitX != 0 || emitY != 0 {
+                postScrollEvent(pixelX: emitX, pixelY: emitY)
+            }
             return
         }
 
@@ -551,6 +595,8 @@ final class InputController {
         pendingScrollY = 0
         scrollFracX = 0
         scrollFracY = 0
+        directScrollFracX = 0
+        directScrollFracY = 0
         scrollPhaseActive = false
         let timer = scrollTimer
         scrollTimer = nil

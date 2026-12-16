@@ -306,7 +306,8 @@ final class RemoteServer {
             displayWakeController.declareUserActivity()
             let dx = json["dx"] as? Double ?? 0
             let dy = json["dy"] as? Double ?? 0
-            inputController.scroll(dx: dx, dy: dy)
+            let precise = json["precise"] as? Bool ?? false
+            inputController.scroll(dx: dx, dy: dy, precise: precise)
 
         case "text":
             displayWakeController.declareUserActivity()

@@ -176,11 +176,12 @@ final class RemoteClient {
         ])
     }
 
-    func sendScroll(dx: Double, dy: Double) {
+    func sendScroll(dx: Double, dy: Double, precise: Bool = false) {
         sendJSON([
             "type": "scroll",
             "dx": dx,
-            "dy": dy
+            "dy": dy,
+            "precise": precise
         ])
     }
 

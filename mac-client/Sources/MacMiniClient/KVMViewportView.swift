@@ -614,17 +614,21 @@ final class KVMViewportNSView: NSView {
         }
 
         guard let client else { return }
+        let precise = event.hasPreciseScrollingDeltas
         let dx: Double
         let dy: Double
-        if event.hasPreciseScrollingDeltas {
-            dx = Double(event.scrollingDeltaX) * 0.35
-            dy = Double(event.scrollingDeltaY) * 0.35
+        if precise {
+            // Precise deltas (Trackpad, Magic Mouse, Logitech smooth/high-res scroll) are already in 1:1 points
+            dx = Double(event.scrollingDeltaX)
+            dy = Double(event.scrollingDeltaY)
         } else {
-            dx = Double(event.scrollingDeltaX) * 6.0
-            dy = Double(event.scrollingDeltaY) * 6.0
+            // Non-precise mouse wheels report macOS-accelerated line deltas (starting at 0.1 lines/tick);
+            // scale to pixels to match native macOS / pad-app scroll distance without losing fine ticks.
+            dx = Double(event.scrollingDeltaX) * 32.0
+            dy = Double(event.scrollingDeltaY) * 32.0
         }
-        if abs(dx) > 0.01 || abs(dy) > 0.01 {
-            client.sendScroll(dx: dx, dy: dy)
+        if abs(dx) > 0.001 || abs(dy) > 0.001 {
+            client.sendScroll(dx: dx, dy: dy, precise: precise)
         }
     }
 
