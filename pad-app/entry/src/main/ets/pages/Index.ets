@@ -1034,7 +1034,7 @@ struct Index {
     return this.desktopWidth * this.desktopBaseScale();
   }
 
-  private getDrawHeight(): number {
+  getDrawHeight(): number {
     return this.desktopHeight * this.desktopBaseScale();
   }
 

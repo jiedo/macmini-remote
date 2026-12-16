@@ -23,6 +23,7 @@ export interface ScreenInputHost {
   clearRoiDebounce(): void;
   scheduleRoiUpdate(delayMs: number): void;
   getDrawWidth(): number;
+  getDrawHeight(): number;
   clampScreenOffset(ox: number, oy: number, scale: number): void;
   isPointInsideVideoRect(px: number, py: number): boolean;
   mapScreenPoint(px: number, py: number): number[];
@@ -35,6 +36,7 @@ export class ScreenInputController {
   private touchDownX: number = 0;
   private touchDownY: number = 0;
   private touchMoved: boolean = false;
+  private singleFingerMode: string = 'none'; // 'none' | 'pan' | 'vscroll'
   private horizontalDrag: boolean = false;
   private panInertia: AnimatorResult | null = null;
   private touchDownTime: number = 0;
@@ -89,6 +91,7 @@ export class ScreenInputController {
     this.heldMacModifiers.clear();
     this.activeMouseButton = null;
     this.touchMouseDragging = false;
+    this.singleFingerMode = 'none';
     this.handleMouseWheelPanEnd();
   }
 
@@ -236,6 +239,10 @@ export class ScreenInputController {
     motion.play();
   }
 
+  private canPanVertically(): boolean {
+    return this.host.getDrawHeight() * this.host.screenScale > this.host.screenViewHeight + 0.5;
+  }
+
   private routeWheel(dx: number, dy: number): void {
     this.stopPanInertia();
     const dir = this.host.invertScroll ? 1 : -1;
@@ -347,6 +354,7 @@ export class ScreenInputController {
       if (!this.isTwoFinger) {
         this.isTwoFinger = true;
         this.twoFingerMode = 'undecided';
+        this.singleFingerMode = 'none';
         this.touchMoved = true;
         this.lastTouchX = -1;
         this.lastTouchY = -1;
@@ -424,7 +432,7 @@ export class ScreenInputController {
     // Unified single-finger touch:
     // - Tap / Double-tap -> Mac left click / double-click
     // - Long press (450ms) -> Mac right click
-    // - Drag -> Pan the overflow, including at minimum fullscreen zoom
+    // - Drag -> Pan the overflow; when vertical pan is unavailable, vertical drag scrolls remote content
     if (event.type === TouchType.Down) {
       this.clearLongPressTimer();
       this.host.clearRoiDebounce();
@@ -434,6 +442,7 @@ export class ScreenInputController {
       this.touchDownY = t.y;
       // A touch that brakes a fling must not click the remote desktop.
       this.touchMoved = stoppedInertia;
+      this.singleFingerMode = 'none';
       this.longPressTriggered = false;
       this.touchDownTime = Date.now();
       const pressX = t.x;
@@ -460,16 +469,35 @@ export class ScreenInputController {
       const dy = t.y - this.lastTouchY;
       this.lastTouchX = t.x;
       this.lastTouchY = t.y;
-      if (!this.touchMoved && Math.hypot(t.x - this.touchDownX, t.y - this.touchDownY) > 6) {
+      const totalDx = t.x - this.touchDownX;
+      const totalDy = t.y - this.touchDownY;
+      const movedPastSlop = Math.hypot(totalDx, totalDy) > 6;
+      if (!this.touchMoved && movedPastSlop) {
         this.touchMoved = true;
         this.clearLongPressTimer();
       }
       // A synthetic wheel move can arrive before PanGesture identifies the wheel.
       // Leave the first vertical delta to the same recognizer used by the pan callbacks.
-      if (!this.wheelPanActive && this.isWheelPan(t.x - this.touchDownX, t.y - this.touchDownY)) {
+      if (this.singleFingerMode === 'none' && !this.wheelPanActive && this.isWheelPan(totalDx, totalDy)) {
         return;
       }
-      if (this.touchMoved) {
+      if (this.singleFingerMode === 'none' && movedPastSlop) {
+        if (!this.canPanVertically() && Math.abs(totalDy) > Math.abs(totalDx)) {
+          this.singleFingerMode = 'vscroll';
+          if (this.host.isPointInsideVideoRect(this.touchDownX, this.touchDownY)) {
+            const scrollTarget = this.host.mapScreenPoint(this.touchDownX, this.touchDownY);
+            this.host.client?.sendMouseAbs(scrollTarget[0], scrollTarget[1]);
+          }
+        } else {
+          this.singleFingerMode = 'pan';
+        }
+      }
+      if (this.singleFingerMode === 'vscroll') {
+        if (dy !== 0) {
+          const dir = this.host.invertScroll ? -1 : 1;
+          this.host.client?.sendScroll(0, dy * 2.2 * dir);
+        }
+      } else if (this.singleFingerMode === 'pan') {
         if (dx !== 0) {
           this.horizontalDrag = true;
         }
@@ -477,6 +505,7 @@ export class ScreenInputController {
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       this.clearLongPressTimer();
+      this.singleFingerMode = 'none';
       if (this.longPressTriggered || event.type === TouchType.Cancel) {
         this.longPressTriggered = false;
         return;
@@ -609,7 +638,7 @@ export class ScreenInputController {
     this.wheelPanActive = true;
     // Even if mouse moved slightly right before scrolling (missing TouchDown cursor check),
     // a HarmonyOS wheel pan always has exact 0 horizontal offset with non-zero vertical offset.
-    if (!this.touchWheelActive && this.isWheelPan(event.offsetX, event.offsetY)) {
+    if (!this.touchWheelActive && this.singleFingerMode === 'none' && this.isWheelPan(event.offsetX, event.offsetY)) {
       this.touchWheelActive = true;
       this.clearLongPressTimer();
       this.touchMoved = true;
@@ -630,7 +659,7 @@ export class ScreenInputController {
       this.lastWheelPanY = event.offsetY;
       return;
     }
-    if (!this.touchWheelActive && this.isWheelPan(event.offsetX, event.offsetY)) {
+    if (!this.touchWheelActive && this.singleFingerMode === 'none' && this.isWheelPan(event.offsetX, event.offsetY)) {
       this.touchWheelActive = true;
       this.clearLongPressTimer();
       this.touchMoved = true;
