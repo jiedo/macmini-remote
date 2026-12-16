@@ -19,6 +19,7 @@ struct FloatingHudView: View {
     private let expandedHeight: CGFloat = 204
     private let posXKey = "com.macminiclient.hud.x"
     private let posYKey = "com.macminiclient.hud.y"
+    private let hudCoordinateSpace = "FloatingHudContainer"
 
     var body: some View {
         GeometryReader { geo in
@@ -48,13 +49,15 @@ struct FloatingHudView: View {
 
                 Group {
                     if isExpanded {
-                        expandedGrid(containerW: containerW, containerH: containerH)
+                        expandedGrid(containerW: containerW, containerH: containerH, safeAnchorX: safeAnchorX, safeAnchorY: safeAnchorY)
                     } else {
-                        collapsedButton(containerW: containerW, containerH: containerH)
+                        collapsedButton(containerW: containerW, containerH: containerH, safeAnchorX: safeAnchorX, safeAnchorY: safeAnchorY)
                     }
                 }
                 .offset(x: posX, y: posY)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .coordinateSpace(name: hudCoordinateSpace)
             .onAppear {
                 restorePosition(containerW: containerW)
             }
@@ -63,7 +66,7 @@ struct FloatingHudView: View {
 
     // MARK: - Collapsed Floating Orb
 
-    private func collapsedButton(containerW: CGFloat, containerH: CGFloat) -> some View {
+    private func collapsedButton(containerW: CGFloat, containerH: CGFloat, safeAnchorX: CGFloat, safeAnchorY: CGFloat) -> some View {
         VStack(spacing: 2) {
             HStack(spacing: 3) {
                 Circle()
@@ -90,11 +93,10 @@ struct FloatingHudView: View {
         .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0, coordinateSpace: .named(hudCoordinateSpace))
                 .onChanged { value in
                     if dragStartAnchor == nil {
-                        let startX = anchorX < 0 ? (containerW - compactSize - 16) : anchorX
-                        dragStartAnchor = CGPoint(x: startX, y: anchorY)
+                        dragStartAnchor = CGPoint(x: safeAnchorX, y: safeAnchorY)
                     }
                     let dist = hypot(value.translation.width, value.translation.height)
                     if dist > 4 {
@@ -122,7 +124,7 @@ struct FloatingHudView: View {
 
     // MARK: - Expanded 3x3 Floating Control Grid
 
-    private func expandedGrid(containerW: CGFloat, containerH: CGFloat) -> some View {
+    private func expandedGrid(containerW: CGFloat, containerH: CGFloat, safeAnchorX: CGFloat, safeAnchorY: CGFloat) -> some View {
         VStack(spacing: 8) {
             // Draggable header bar with live stats + collapse button
             HStack(spacing: 6) {
@@ -150,11 +152,10 @@ struct FloatingHudView: View {
             .padding(.horizontal, 4)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 3)
+                DragGesture(minimumDistance: 3, coordinateSpace: .named(hudCoordinateSpace))
                     .onChanged { value in
                         if dragStartAnchor == nil {
-                            let startX = anchorX < 0 ? (containerW - compactSize - 16) : anchorX
-                            dragStartAnchor = CGPoint(x: startX, y: anchorY)
+                            dragStartAnchor = CGPoint(x: safeAnchorX, y: safeAnchorY)
                         }
                         if let start = dragStartAnchor {
                             anchorX = min(max(start.x + value.translation.width, 8), max(8, containerW - compactSize - 8))
