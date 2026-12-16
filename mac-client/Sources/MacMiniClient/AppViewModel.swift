@@ -506,6 +506,10 @@ final class AppViewModel: ObservableObject {
         client.sendLockScreen()
     }
 
+    func sendRemoteKey(_ code: String, modifiers: [String] = []) {
+        client.sendKey(code: code, modifiers: modifiers)
+    }
+
     func releaseAllInputs() {
         client.sendReleaseAll()
         showBanner("已重置远端所有按键状态")

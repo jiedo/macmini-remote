@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Always-visible draggable 3x3 floating control panel for macOS KVM sessions.
+/// Always-visible draggable 2x6 floating control panel for macOS KVM sessions.
 /// No collapse/expand backdrop is used so clicks outside the panel pass directly to the remote viewport.
 struct FloatingHudView: View {
     @ObservedObject var viewModel: AppViewModel
@@ -11,8 +11,8 @@ struct FloatingHudView: View {
     @State private var anchorY: CGFloat = 14
     @State private var dragStartAnchor: CGPoint?
 
-    private let panelWidth: CGFloat = 176
-    private let panelHeight: CGFloat = 204
+    private let panelWidth: CGFloat = 338
+    private let panelHeight: CGFloat = 144
     private let posXKey = "com.macminiclient.hud.x"
     private let posYKey = "com.macminiclient.hud.y"
     private let hudCoordinateSpace = "FloatingHudContainer"
@@ -38,7 +38,7 @@ struct FloatingHudView: View {
         }
     }
 
-    // MARK: - Always-Visible 3x3 Floating Control Grid
+    // MARK: - Always-Visible 2x6 Floating Control Grid
 
     private func controlGrid(posX: CGFloat, posY: CGFloat, maxX: CGFloat, maxY: CGFloat) -> some View {
         VStack(spacing: 8) {
@@ -82,8 +82,8 @@ struct FloatingHudView: View {
             )
             .help("拖动调整悬浮控制盘位置（⌃⌥Esc 释放 KVM）")
 
-            // 3x3 action grid
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(48), spacing: 6), count: 3), spacing: 6) {
+            // 2x6 action grid
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(48), spacing: 6), count: 6), spacing: 6) {
                 // 1. KVM Capture
                 hudTile(
                     icon: "keyboard",
@@ -209,6 +209,11 @@ struct FloatingHudView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 48, height: 46)
+
+                // 10-12. Function Keys missing on MacBook keyboards
+                hudKeyTile(label: "F13", code: "f13")
+                hudKeyTile(label: "F14", code: "f14")
+                hudKeyTile(label: "F15", code: "f15")
             }
         }
         .padding(10)
@@ -245,6 +250,23 @@ struct FloatingHudView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private func hudKeyTile(label: String, code: String) -> some View {
+        Button {
+            viewModel.sendRemoteKey(code)
+        } label: {
+            Text(label)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.9))
+                .frame(width: 48, height: 46)
+                .background(
+                    Color.white.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .help("发送远端快捷键 \(label)")
     }
 
     private var compactRateText: String {
