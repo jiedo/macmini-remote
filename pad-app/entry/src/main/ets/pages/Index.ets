@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -52,6 +53,8 @@ const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
+const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
+const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 
 @Entry
 @Component
@@ -83,6 +86,7 @@ struct Index {
   @State pttPressed: boolean = false;
   @State downlinkAudioOn: boolean = false;
   @State privacyCurtainOn: boolean = false;
+  @State autoPrivacyCurtainOnConnect: boolean = true;
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
@@ -141,6 +145,8 @@ struct Index {
   client: RemoteClient | null = null;
   private sshTunnel: SshTunnelService | null = null;
   private sshProfileStore: SshProfileStore | null = null;
+  private appPrefsStore: preferences.Preferences | null = null;
+  private hasAppliedAutoPrivacyCurtainForSession: boolean = false;
   private activeViaSsh: boolean = false;
   private audioBridge: AudioBridge = new AudioBridge();
   private displayControllers: XComponentController[] = [
@@ -186,6 +192,7 @@ struct Index {
         }
       }
     });
+    this.loadAppPreferences();
     this.sshProfileStore = new SshProfileStore(this.getAbilityContext());
     this.sshProfileStore.load().then((profile: SshProfile) => {
       this.sshHost = profile.host;
@@ -232,6 +239,7 @@ struct Index {
     this.client = new RemoteClient({
       onConnected: () => {
         this.initialDesktopPending = true;
+        this.hasAppliedAutoPrivacyCurtainForSession = false;
         this.isConnected = true;
         this.sshConnecting = false;
         this.sshErrorText = '';
@@ -267,6 +275,7 @@ struct Index {
         this.roiBH = 1;
         this.roiActive = false;
         this.privacyCurtainOn = false;
+        this.hasAppliedAutoPrivacyCurtainForSession = false;
         this.lastRequestedRoi = null;
         this.input.clearLongPressTimer();
         this.input.clearHeldInputState();
@@ -285,7 +294,15 @@ struct Index {
           return;
         }
         this.hostName = info.host ?? 'Mac mini';
-        this.privacyCurtainOn = info.privacyCurtain === true;
+        if (this.autoPrivacyCurtainOnConnect && !this.hasAppliedAutoPrivacyCurtainForSession) {
+          this.hasAppliedAutoPrivacyCurtainForSession = true;
+          this.privacyCurtainOn = true;
+          if (info.privacyCurtain !== true) {
+            this.client?.sendSetPrivacyCurtain(true);
+          }
+        } else {
+          this.privacyCurtainOn = info.privacyCurtain === true;
+        }
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         const prevDisplayCount = this.displays.length;
         const prevDesktopW = this.desktopWidth;
@@ -547,6 +564,8 @@ struct Index {
     this.client?.disconnect();
     this.sshTunnel?.stop();
     this.isConnected = false;
+    this.privacyCurtainOn = false;
+    this.hasAppliedAutoPrivacyCurtainForSession = false;
     this.hostSummary = '';
     this.statusText = statusLabel;
   }
@@ -758,6 +777,37 @@ struct Index {
       await this.audioBridge.stopRenderer();
     }
     this.syncStreamConfig();
+  }
+
+  private loadAppPreferences(): void {
+    try {
+      this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+        name: APP_PREFERENCES_NAME
+      });
+      const saved = this.appPrefsStore.getSync(AUTO_PRIVACY_CURTAIN_KEY, true);
+      this.autoPrivacyCurtainOnConnect = typeof saved === 'boolean' ? saved : true;
+    } catch (_e) {
+      this.autoPrivacyCurtainOnConnect = true;
+      hilog.warn(0x0001, 'Index', 'Failed to load app preferences');
+    }
+  }
+
+  private toggleAutoPrivacyCurtainOnConnect(): void {
+    const next = !this.autoPrivacyCurtainOnConnect;
+    this.autoPrivacyCurtainOnConnect = next;
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(AUTO_PRIVACY_CURTAIN_KEY, next);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush app preferences');
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save app preferences');
+    }
   }
 
   private togglePrivacyCurtain(): void {
@@ -1271,6 +1321,7 @@ struct Index {
             hostSummary: this.hostSummary,
             hasPermissionWarn: this.hasPermissionWarn,
             totalTrafficBytes: this.totalTrafficBytes,
+            autoPrivacyCurtainOnConnect: this.autoPrivacyCurtainOnConnect,
             bandwidthSamples: this.bandwidthHistory,
             bandwidthHistoryVersion: this.bandwidthHistoryVersion,
             selectQuickHost: (address: string) => this.selectQuickHost(address),
@@ -1278,7 +1329,8 @@ struct Index {
             dismissKeyboard: () => this.dismissKeyboard(),
             toggleConnect: () => this.toggleConnect(),
             persistSshProfile: () => this.persistSshProfile(),
-            resetTrafficStats: () => this.resetTrafficStats()
+            resetTrafficStats: () => this.resetTrafficStats(),
+            toggleAutoPrivacyCurtainOnConnect: () => this.toggleAutoPrivacyCurtainOnConnect()
           })
         } else if (this.activePopover === 'audio') {
           AudioSettings({
