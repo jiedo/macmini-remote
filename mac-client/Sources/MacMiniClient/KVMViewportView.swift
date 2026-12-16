@@ -33,10 +33,37 @@ final class VideoRendererHub {
 
     func attach(hostView: KVMViewportNSView, displays: [RemoteDisplayInfo]) {
         self.hostView = hostView
+        let activeIndices = Set(displays.map(\.index))
+        for (idx, ctrl) in controllers where !activeIndices.contains(idx) {
+            ctrl.reset()
+        }
+        controllers = controllers.filter { activeIndices.contains($0.key) }
+        displayResolutions = displayResolutions.filter { activeIndices.contains($0.key) }
+        publishResolutionSummary()
+
         let pairs: [(RemoteDisplayInfo, DisplayVideoLayerController)] = displays.map { disp in
             (disp, controller(for: disp.index))
         }
         hostView.attachDisplayLayers(pairs)
+    }
+
+    func flushActiveLayers() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.displayResolutions.removeAll()
+            self.publishResolutionSummary()
+            for ctrl in self.controllers.values {
+                ctrl.reset()
+            }
+        }
+    }
+
+    private func publishResolutionSummary() {
+        let summary = displayResolutions
+            .sorted { $0.key < $1.key }
+            .map { "\($0.value.w)×\($0.value.h)" }
+            .joined(separator: " + ")
+        onResolutionSummaryChange?(summary)
     }
 
     func enqueue(_ packet: H264VideoPacket) {
@@ -48,11 +75,7 @@ final class VideoRendererHub {
                 self.onResolutionSummaryChange?("\(packet.width)×\(packet.height) ROI")
             } else {
                 self.displayResolutions[packet.displayIndex] = (packet.width, packet.height)
-                let summary = self.displayResolutions
-                    .sorted { $0.key < $1.key }
-                    .map { "\($0.value.w)×\($0.value.h)" }
-                    .joined(separator: " + ")
-                self.onResolutionSummaryChange?(summary)
+                self.publishResolutionSummary()
             }
         }
     }
@@ -954,8 +977,12 @@ struct KVMViewportRepresentable: NSViewRepresentable {
         nsView.onEscapeHatch = onEscapeHatch
 
         if context.coordinator.lastDisplays != displays || context.coordinator.lastDesktopBounds != desktopBounds {
+            let hadPrevious = !context.coordinator.lastDisplays.isEmpty
             context.coordinator.lastDisplays = displays
             context.coordinator.lastDesktopBounds = desktopBounds
+            if hadPrevious {
+                nsView.resetZoom(sendRoiOff: true)
+            }
             rendererHub.attach(hostView: nsView, displays: displays)
         }
         if context.coordinator.lastResetTrigger != resetZoomTrigger {

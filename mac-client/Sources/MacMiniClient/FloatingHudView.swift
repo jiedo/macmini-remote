@@ -185,6 +185,9 @@ struct FloatingHudView: View {
                         get: { viewModel.autoDisplayProfileOnConnect },
                         set: { viewModel.setAutoDisplayProfileOnConnect($0) }
                     ))
+                    Button("立即切 1280×720 镜像") {
+                        viewModel.applyRemoteMirroredProfile()
+                    }
                     Divider()
                     Button("锁屏 Mac mini") {
                         viewModel.lockRemoteScreen()

@@ -50,6 +50,8 @@ final class AppViewModel: ObservableObject {
     private let autoDisplayProfileKey = "com.macminiclient.autoDisplayProfileOnConnect.v1"
     private var hasAppliedAutoPrivacyCurtainForSession: Bool = false
     private var hasAppliedAutoDisplayProfileForSession: Bool = false
+    private var waitingForInitialDisplayProfile: Bool = false
+    private var displayProfileFallbackWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
     private var bannerClearWorkItem: DispatchWorkItem?
 
@@ -102,6 +104,9 @@ final class AppViewModel: ObservableObject {
                     self.statusBanner = nil
                     self.hasAppliedAutoPrivacyCurtainForSession = false
                     self.hasAppliedAutoDisplayProfileForSession = false
+                    self.waitingForInitialDisplayProfile = false
+                    self.displayProfileFallbackWorkItem?.cancel()
+                    self.displayProfileFallbackWorkItem = nil
                 case .connected:
                     break
                 }
@@ -111,7 +116,13 @@ final class AppViewModel: ObservableObject {
         client.onHello = { [weak self] hello in
             DispatchQueue.main.async {
                 guard let self else { return }
+                let prevInfo = self.serverInfo
+                let topologyChanged = prevInfo != nil && (
+                    prevInfo?.displays != hello.displays ||
+                    prevInfo?.desktopBounds != hello.desktopBounds
+                )
                 self.serverInfo = hello
+
                 if self.autoPrivacyCurtainOnConnect && !self.hasAppliedAutoPrivacyCurtainForSession {
                     self.hasAppliedAutoPrivacyCurtainForSession = true
                     self.privacyCurtainEnabled = true
@@ -121,6 +132,7 @@ final class AppViewModel: ObservableObject {
                 } else {
                     self.privacyCurtainEnabled = hello.privacyCurtain
                 }
+
                 if self.autoDisplayProfileOnConnect && !self.hasAppliedAutoDisplayProfileForSession {
                     self.hasAppliedAutoDisplayProfileForSession = true
                     if self.streamSettings.width != 2560 || self.streamSettings.fps != 5 || abs(self.streamSettings.quality - 0.25) > 0.001 {
@@ -128,9 +140,33 @@ final class AppViewModel: ObservableObject {
                         self.streamSettings.fps = 5
                         self.streamSettings.quality = 0.25
                     }
+                    let alreadyMirrored720p = (hello.displays.count == 1 && hello.desktopWidth == 1280 && hello.desktopHeight == 720)
                     self.client.sendApplyDisplayProfile("remote_mirrored_720p")
+                    if !alreadyMirrored720p {
+                        self.waitingForInitialDisplayProfile = true
+                        self.displayProfileFallbackWorkItem?.cancel()
+                        let fallback = DispatchWorkItem { [weak self] in
+                            guard let self, self.waitingForInitialDisplayProfile else { return }
+                            self.waitingForInitialDisplayProfile = false
+                            self.displayProfileFallbackWorkItem = nil
+                            self.applyStreamConfig()
+                        }
+                        self.displayProfileFallbackWorkItem = fallback
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: fallback)
+                        return
+                    }
                 }
-                self.applyStreamConfig()
+
+                if topologyChanged {
+                    self.waitingForInitialDisplayProfile = false
+                    self.displayProfileFallbackWorkItem?.cancel()
+                    self.displayProfileFallbackWorkItem = nil
+                    self.rendererHub.flushActiveLayers()
+                    self.applyStreamConfig()
+                    self.client.sendRequestKeyFrame(displayIndex: nil)
+                } else if !self.waitingForInitialDisplayProfile {
+                    self.applyStreamConfig()
+                }
             }
         }
 
@@ -142,9 +178,17 @@ final class AppViewModel: ObservableObject {
 
         client.onDisplayProfileState = { [weak self] ok, message in
             DispatchQueue.main.async {
-                guard let self, !message.isEmpty else { return }
-                if !ok {
+                guard let self else { return }
+                let wasWaiting = self.waitingForInitialDisplayProfile
+                self.waitingForInitialDisplayProfile = false
+                self.displayProfileFallbackWorkItem?.cancel()
+                self.displayProfileFallbackWorkItem = nil
+                if !ok && !message.isEmpty {
                     self.showBanner(message)
+                }
+                if wasWaiting && self.connectionState.isConnected {
+                    self.applyStreamConfig()
+                    self.client.sendRequestKeyFrame(displayIndex: nil)
                 }
             }
         }
@@ -261,6 +305,9 @@ final class AppViewModel: ObservableObject {
         privacyCurtainEnabled = false
         hasAppliedAutoPrivacyCurtainForSession = false
         hasAppliedAutoDisplayProfileForSession = false
+        waitingForInitialDisplayProfile = false
+        displayProfileFallbackWorkItem?.cancel()
+        displayProfileFallbackWorkItem = nil
         transformState.zoomScale = 1.0
         transformState.roiActive = false
         transformState.activeResolutionText = ""
@@ -534,6 +581,19 @@ final class AppViewModel: ObservableObject {
     func setAutoDisplayProfileOnConnect(_ enabled: Bool) {
         autoDisplayProfileOnConnect = enabled
         UserDefaults.standard.set(enabled, forKey: autoDisplayProfileKey)
+        if enabled && connectionState.isConnected {
+            applyRemoteMirroredProfile()
+        }
+    }
+
+    func applyRemoteMirroredProfile() {
+        guard connectionState.isConnected else { return }
+        hasAppliedAutoDisplayProfileForSession = true
+        streamSettings.width = 2560
+        streamSettings.fps = 5
+        streamSettings.quality = 0.25
+        client.sendApplyDisplayProfile("remote_mirrored_720p")
+        applyStreamConfig()
     }
 
     func applyRecommendedStreamPreset() {

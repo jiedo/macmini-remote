@@ -50,6 +50,17 @@ final class DisplayProfileController {
     // MARK: - Remote Mode: Dell Primary 0° 1280×720 HiDPI + Xiaomi Mirrored
 
     private func performApplyRemoteMirrored(generation: UInt64) -> (Bool, String) {
+        // If displays were just woken on client connect, wait briefly for link training before reconfiguring.
+        for _ in 0..<7 {
+            let online = listOnlineDisplays()
+            let anyAsleep = online.contains { CGDisplayIsAsleep($0.id) != 0 }
+            if !online.isEmpty && !anyAsleep {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.20)
+            guard generation == activeGeneration else { return (false, "已取消") }
+        }
+
         let displays = listOnlineDisplays()
         guard !displays.isEmpty else {
             return (false, "未检测到在线显示器")
@@ -89,6 +100,25 @@ final class DisplayProfileController {
             guard generation == activeGeneration else { return (false, "已取消") }
         }
 
+        var targetMode = findBestMode(
+            displayID: dell.id,
+            logicalWidth: 1280,
+            logicalHeight: 720,
+            preferredPixelWidth: 2560,
+            preferredPixelHeight: 1440
+        )
+        if targetMode == nil {
+            Thread.sleep(forTimeInterval: 0.35)
+            guard generation == activeGeneration else { return (false, "已取消") }
+            targetMode = findBestMode(
+                displayID: dell.id,
+                logicalWidth: 1280,
+                logicalHeight: 720,
+                preferredPixelWidth: 2560,
+                preferredPixelHeight: 1440
+            )
+        }
+
         // Step 3: Set Dell as primary (0,0), mirror others onto Dell, and switch Dell to 1280×720 HiDPI (2560×1440).
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
@@ -101,13 +131,7 @@ final class DisplayProfileController {
             CGConfigureDisplayMirrorOfDisplay(config, other.id, dell.id)
         }
 
-        if let mode = findBestMode(
-            displayID: dell.id,
-            logicalWidth: 1280,
-            logicalHeight: 720,
-            preferredPixelWidth: 2560,
-            preferredPixelHeight: 1440
-        ) {
+        if let mode = targetMode {
             CGConfigureDisplayWithDisplayMode(config, dell.id, mode, nil)
         } else {
             print("[DisplayProfile] Warning: 1280x720 HiDPI mode not found for display \(dell.id)")
