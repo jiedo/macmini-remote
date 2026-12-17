@@ -36,7 +36,7 @@ export class ScreenInputController {
   private touchDownX: number = 0;
   private touchDownY: number = 0;
   private touchMoved: boolean = false;
-  private singleFingerMode: string = 'none'; // 'none' | 'pan' | 'vscroll'
+  private singleFingerMode: string = 'none'; // 'none' | 'pan' | 'scroll' | 'vscroll' | 'hscroll'
   private horizontalDrag: boolean = false;
   private panInertia: AnimatorResult | null = null;
   private touchDownTime: number = 0;
@@ -239,6 +239,10 @@ export class ScreenInputController {
     motion.play();
   }
 
+  private canPanHorizontally(): boolean {
+    return this.host.getDrawWidth() * this.host.screenScale > this.host.screenViewWidth + 0.5;
+  }
+
   private canPanVertically(): boolean {
     return this.host.getDrawHeight() * this.host.screenScale > this.host.screenViewHeight + 0.5;
   }
@@ -432,7 +436,7 @@ export class ScreenInputController {
     // Unified single-finger touch:
     // - Tap / Double-tap -> Mac left click / double-click
     // - Long press (450ms) -> Mac right click
-    // - Drag -> Pan the overflow; when vertical pan is unavailable, vertical drag scrolls remote content
+    // - Drag -> Pan the overflow; axes without viewport overflow scroll remote content
     if (event.type === TouchType.Down) {
       this.clearLongPressTimer();
       this.host.clearRoiDebounce();
@@ -482,20 +486,36 @@ export class ScreenInputController {
         return;
       }
       if (this.singleFingerMode === 'none' && movedPastSlop) {
-        if (!this.canPanVertically() && Math.abs(totalDy) > Math.abs(totalDx)) {
+        const canPanH = this.canPanHorizontally();
+        const canPanV = this.canPanVertically();
+        if (!canPanH && !canPanV) {
+          this.singleFingerMode = 'scroll';
+        } else if (!canPanV && Math.abs(totalDy) > Math.abs(totalDx)) {
           this.singleFingerMode = 'vscroll';
-          if (this.host.isPointInsideVideoRect(this.touchDownX, this.touchDownY)) {
-            const scrollTarget = this.host.mapScreenPoint(this.touchDownX, this.touchDownY);
-            this.host.client?.sendMouseAbs(scrollTarget[0], scrollTarget[1]);
-          }
+        } else if (!canPanH && Math.abs(totalDx) > Math.abs(totalDy)) {
+          this.singleFingerMode = 'hscroll';
         } else {
           this.singleFingerMode = 'pan';
         }
+        if (this.singleFingerMode !== 'pan' && this.host.isPointInsideVideoRect(this.touchDownX, this.touchDownY)) {
+          const scrollTarget = this.host.mapScreenPoint(this.touchDownX, this.touchDownY);
+          this.host.client?.sendMouseAbs(scrollTarget[0], scrollTarget[1]);
+        }
       }
-      if (this.singleFingerMode === 'vscroll') {
+      if (this.singleFingerMode === 'scroll') {
+        if (dx !== 0 || dy !== 0) {
+          const dir = this.host.invertScroll ? -1 : 1;
+          this.host.client?.sendScroll(dx * 2.2 * dir, dy * 2.2 * dir);
+        }
+      } else if (this.singleFingerMode === 'vscroll') {
         if (dy !== 0) {
           const dir = this.host.invertScroll ? -1 : 1;
           this.host.client?.sendScroll(0, dy * 2.2 * dir);
+        }
+      } else if (this.singleFingerMode === 'hscroll') {
+        if (dx !== 0) {
+          const dir = this.host.invertScroll ? -1 : 1;
+          this.host.client?.sendScroll(dx * 2.2 * dir, 0);
         }
       } else if (this.singleFingerMode === 'pan') {
         if (dx !== 0) {
