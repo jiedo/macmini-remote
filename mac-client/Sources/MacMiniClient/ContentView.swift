@@ -29,7 +29,7 @@ struct ContentView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
                         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-                        .padding(.bottom, 22)
+                        .padding(.bottom, viewModel.connectionState.isConnected ? 74 : 22)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .animation(.easeInOut(duration: 0.2), value: viewModel.statusBanner)

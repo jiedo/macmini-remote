@@ -7,6 +7,7 @@ final class ViewportTransformState: ObservableObject {
     @Published var zoomScale: CGFloat = 1.0
     @Published var roiActive: Bool = false
     @Published var activeResolutionText: String = ""
+    @Published var bottomBlackBarHeight: CGFloat = 0
 }
 
 /// Manages per-display video layer controllers and routes incoming H.264 packets on the main thread.
@@ -149,6 +150,7 @@ final class KVMViewportNSView: NSView {
     private var activeRemoteButtons: Set<String> = []
     private var activeRemoteModifiers: Set<String> = []
     private var windowResignKeyObserver: NSObjectProtocol?
+    private var windowExitFullScreenObserver: NSObjectProtocol?
     private var appResignActiveObserver: NSObjectProtocol?
 
     override var isFlipped: Bool { true }
@@ -171,6 +173,9 @@ final class KVMViewportNSView: NSView {
             NSEvent.removeMonitor(monitor)
         }
         if let observer = windowResignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = windowExitFullScreenObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let observer = appResignActiveObserver {
@@ -204,10 +209,15 @@ final class KVMViewportNSView: NSView {
         if newWindow == nil {
             stopEdgeScroll()
             releaseLocalTrackedInputs()
+            setWindowChromeHidden(false, on: window)
         }
         if let observer = windowResignKeyObserver {
             NotificationCenter.default.removeObserver(observer)
             windowResignKeyObserver = nil
+        }
+        if let observer = windowExitFullScreenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowExitFullScreenObserver = nil
         }
         if let observer = appResignActiveObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -219,9 +229,22 @@ final class KVMViewportNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateBackingScale()
+        setWindowChromeHidden(true, on: window)
         window?.acceptsMouseMovedEvents = true
         window?.makeFirstResponder(self)
         installFocusObservers()
+    }
+
+    private func setWindowChromeHidden(_ hidden: Bool, on win: NSWindow?) {
+        guard let win else { return }
+        if hidden {
+            win.styleMask.insert(.fullSizeContentView)
+            win.titlebarAppearsTransparent = true
+            win.titleVisibility = .hidden
+        }
+        win.standardWindowButton(.closeButton)?.isHidden = hidden
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = hidden
+        win.standardWindowButton(.zoomButton)?.isHidden = hidden
     }
 
     private func installFocusObservers() {
@@ -232,6 +255,13 @@ final class KVMViewportNSView: NSView {
                 queue: .main
             ) { [weak self] _ in
                 self?.releaseLocalTrackedInputs()
+            }
+            windowExitFullScreenObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification,
+                object: win,
+                queue: .main
+            ) { [weak self, weak win] _ in
+                self?.setWindowChromeHidden(true, on: win)
             }
         }
         appResignActiveObserver = NotificationCenter.default.addObserver(
@@ -334,6 +364,14 @@ final class KVMViewportNSView: NSView {
         return CGRect(x: x, y: y, width: scaledW, height: scaledH)
     }
 
+    private func defaultPanOffsetY(for scaledH: CGFloat) -> CGFloat {
+        let spareY = max(0, bounds.height - scaledH)
+        guard spareY > 0 else { return 0 }
+        // Flush remote desktop to the very top (y = 0) so 100% of vertical letterbox
+        // black bar stays at the bottom for the single-row floating HUD.
+        return -spareY * 0.5
+    }
+
     private func clampPanOffset() {
         let base = baseDesktopRect()
         let scaledW = base.width * zoomScale
@@ -341,7 +379,11 @@ final class KVMViewportNSView: NSView {
         let maxPanX = max(0, (scaledW - bounds.width) * 0.5)
         let maxPanY = max(0, (scaledH - bounds.height) * 0.5)
         panOffset.x = min(max(panOffset.x, -maxPanX), maxPanX)
-        panOffset.y = min(max(panOffset.y, -maxPanY), maxPanY)
+        if maxPanY > 0 {
+            panOffset.y = min(max(panOffset.y, -maxPanY), maxPanY)
+        } else {
+            panOffset.y = defaultPanOffsetY(for: scaledH)
+        }
     }
 
     private func displayRectInView(for display: RemoteDisplayInfo, in deskRect: CGRect) -> CGRect {
@@ -386,6 +428,13 @@ final class KVMViewportNSView: NSView {
             item.controller.layout(videoRect: dispRectInView)
         }
         CATransaction.commit()
+
+        let bottomBar = max(0, bounds.height - deskRect.maxY)
+        if let state = transformState, abs(state.bottomBlackBarHeight - bottomBar) > 0.5 {
+            DispatchQueue.main.async {
+                state.bottomBlackBarHeight = bottomBar
+            }
+        }
     }
 
     func resetZoom(sendRoiOff: Bool = true) {
@@ -781,7 +830,13 @@ final class KVMViewportNSView: NSView {
         isMouseInsideViewport = true
         window?.makeFirstResponder(self)
         syncRemoteModifiers(with: event.modifierFlags, pressMissing: false)
-        guard sendAbsoluteCursor(for: event, force: true) else { return }
+        guard sendAbsoluteCursor(for: event, force: true) else {
+            // Allow dragging the borderless KVM window by clicking the black bar outside the remote desktop
+            if let win = window, !win.styleMask.contains(.fullScreen) {
+                win.performDrag(with: event)
+            }
+            return
+        }
         activeRemoteButtons.insert("left")
         client?.sendMouseDown(button: "left")
     }

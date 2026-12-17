@@ -1,20 +1,22 @@
 import SwiftUI
 
-/// Always-visible draggable 2x6 floating control panel for macOS KVM sessions.
-/// No collapse/expand backdrop is used so clicks outside the panel pass directly to the remote viewport.
+/// Always-visible draggable single-row floating control bar for macOS KVM sessions.
+/// Automatically docks in the bottom-center letterbox black bar at minimum zoom,
+/// while remaining freely draggable anywhere inside the window.
 struct FloatingHudView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var transformState: ViewportTransformState
 
     @State private var showStreamPopover: Bool = false
+    @State private var hasManualPosition: Bool = false
     @State private var anchorX: CGFloat = -1
-    @State private var anchorY: CGFloat = 14
+    @State private var anchorY: CGFloat = -1
     @State private var dragStartAnchor: CGPoint?
 
-    private let panelWidth: CGFloat = 338
-    private let panelHeight: CGFloat = 144
-    private let posXKey = "com.macminiclient.hud.x"
-    private let posYKey = "com.macminiclient.hud.y"
+    private let panelWidth: CGFloat = 724
+    private let panelHeight: CGFloat = 54
+    private let tileWidth: CGFloat = 46
+    private let tileHeight: CGFloat = 42
     private let hudCoordinateSpace = "FloatingHudContainer"
 
     var body: some View {
@@ -23,218 +25,273 @@ struct FloatingHudView: View {
             let containerH = max(geo.size.height, 1)
             let maxX = max(8, containerW - panelWidth - 8)
             let maxY = max(8, containerH - panelHeight - 8)
-            let posX = anchorX < 0 ? max(8, containerW - panelWidth - 16) : min(max(anchorX, 8), maxX)
-            let posY = min(max(anchorY, 8), maxY)
+            let docked = dockedPosition(containerW: containerW, containerH: containerH)
+            let posX = hasManualPosition && anchorX >= 0 ? min(max(anchorX, 8), maxX) : docked.x
+            let posY = hasManualPosition && anchorY >= 0 ? min(max(anchorY, 8), maxY) : docked.y
 
             ZStack(alignment: .topLeading) {
-                controlGrid(posX: posX, posY: posY, maxX: maxX, maxY: maxY)
+                controlBar(posX: posX, posY: posY, maxX: maxX, maxY: maxY)
                     .offset(x: posX, y: posY)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .coordinateSpace(name: hudCoordinateSpace)
-            .onAppear {
-                restorePosition(containerW: containerW)
+            .onChange(of: transformState.zoomScale) { oldScale, newScale in
+                if oldScale > 1.01 && newScale <= 1.01 {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        hasManualPosition = false
+                    }
+                }
+            }
+            .onChange(of: viewModel.resetZoomTrigger) { _, _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    hasManualPosition = false
+                }
             }
         }
     }
 
-    // MARK: - Always-Visible 2x6 Floating Control Grid
+    // MARK: - Single-Row Floating Control Bar
 
-    private func controlGrid(posX: CGFloat, posY: CGFloat, maxX: CGFloat, maxY: CGFloat) -> some View {
-        VStack(spacing: 8) {
-            // Draggable header bar with live stats
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(viewModel.micSpeaking ? Color.green : (viewModel.isMicActive ? Color.red : (viewModel.kvmCaptureEnabled ? Color.green : Color.orange)))
-                    .frame(width: 6, height: 6)
-                Text(headerMetricsText)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.85))
-                    .lineLimit(1)
-                if transformState.roiActive {
-                    Text("HD")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(.green)
-                }
-                Spacer(minLength: 2)
+    private func controlBar(posX: CGFloat, posY: CGFloat, maxX: CGFloat, maxY: CGFloat) -> some View {
+        HStack(spacing: 5) {
+            // Draggable status & live metrics handle
+            HStack(spacing: 5) {
                 Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.white.opacity(0.45))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 6, height: 6)
+                        Text("\(viewModel.currentFPS)f·\(compactRateText)")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    HStack(spacing: 4) {
+                        Text(viewModel.rttMs.map { "\($0)ms" } ?? "--ms")
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(viewModel.rttMs != nil ? 0.65 : 0.42))
+                            .lineLimit(1)
+                        if transformState.roiActive {
+                            Text("HD")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundColor(.green)
+                        }
+                    }
+                }
             }
-            .padding(.horizontal, 4)
-            .frame(height: 18)
+            .frame(width: 84, height: tileHeight, alignment: .leading)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .named(hudCoordinateSpace))
-                    .onChanged { value in
-                        if dragStartAnchor == nil {
-                            dragStartAnchor = CGPoint(x: posX, y: posY)
-                        }
-                        if let start = dragStartAnchor {
-                            anchorX = min(max(start.x + value.translation.width, 8), maxX)
-                            anchorY = min(max(start.y + value.translation.height, 8), maxY)
-                        }
-                    }
-                    .onEnded { _ in
-                        savePosition()
-                        dragStartAnchor = nil
-                    }
-            )
-            .help("拖动调整悬浮控制盘位置（⌃⌥Esc 释放 KVM）")
+            .gesture(hudDragGesture(posX: posX, posY: posY, maxX: maxX, maxY: maxY))
+            .help("拖动调整悬浮控制条位置（⌃⌥Esc 释放 KVM）")
 
-            // 2x6 action grid
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(48), spacing: 6), count: 6), spacing: 6) {
-                // 1. KVM Capture
-                hudTile(
-                    icon: "keyboard",
-                    label: viewModel.kvmCaptureEnabled ? "KVM开" : "KVM停",
-                    tint: viewModel.kvmCaptureEnabled ? .accentColor : .orange,
-                    active: viewModel.kvmCaptureEnabled
-                ) {
-                    viewModel.toggleKvmCapture()
-                }
-                .help("键鼠直通开关（⌃⌥Esc 随时释放）")
+            barDivider
 
-                // 2. System Shortcuts (⌘Tab / ⌘Space)
-                hudTile(
-                    icon: "command.square",
-                    label: "系统键",
-                    tint: .accentColor,
-                    active: viewModel.systemShortcutInterceptEnabled
-                ) {
-                    viewModel.toggleSystemShortcutIntercept()
-                }
-                .help("拦截 ⌘Tab / ⌘Space 直通远端")
-
-                // 3. Mic Always-On
-                hudTile(
-                    icon: viewModel.isMicActive ? "mic.fill" : "mic.slash",
-                    label: viewModel.micAlwaysOn ? "麦常开" : "麦克风",
-                    tint: viewModel.micSpeaking ? .green : .red,
-                    active: viewModel.isMicActive
-                ) {
-                    viewModel.toggleMicAlwaysOn()
-                }
-                .help("麦克风转发至远端 BlackHole 2ch")
-
-                // 4. Downlink Mac Audio
-                hudTile(
-                    icon: viewModel.downlinkAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash",
-                    label: "Mac声音",
-                    tint: .accentColor,
-                    active: viewModel.downlinkAudioEnabled
-                ) {
-                    viewModel.toggleDownlinkAudio()
-                }
-                .help("监听远端 Mac 系统声音")
-
-                // 5. Stream Settings Popover
-                hudTile(
-                    icon: "slider.horizontal.3",
-                    label: "画质",
-                    tint: .accentColor,
-                    active: showStreamPopover
-                ) {
-                    showStreamPopover.toggle()
-                }
-                .popover(isPresented: $showStreamPopover, arrowEdge: .bottom) {
-                    streamSettingsPopover
-                }
-                .help("视频流分辨率、帧率与画质设置")
-
-                // 6. Zoom / ROI Reset
-                hudTile(
-                    icon: transformState.roiActive ? "viewfinder.circle.fill" : "arrow.uturn.backward",
-                    label: transformState.zoomScale > 1.03 ? String(format: "%.1fx", transformState.zoomScale) : "1.0x",
-                    tint: transformState.roiActive ? .green : .secondary,
-                    active: transformState.zoomScale > 1.03
-                ) {
-                    viewModel.resetZoom()
-                }
-                .help("重置缩放与 ROI（⌃⌥0）")
-
-                // 7. Privacy Curtain
-                hudTile(
-                    icon: viewModel.privacyCurtainEnabled ? "eye.slash.fill" : "eye",
-                    label: "黑屏",
-                    tint: .purple,
-                    active: viewModel.privacyCurtainEnabled
-                ) {
-                    viewModel.togglePrivacyCurtain()
-                }
-                .help("隐私黑屏（隐藏 Mac mini 显示器画面）")
-
-                // 8. Fullscreen KVM
-                hudTile(
-                    icon: viewModel.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    label: viewModel.isFullScreen ? "退全屏" : "全屏",
-                    tint: .accentColor,
-                    active: viewModel.isFullScreen
-                ) {
-                    viewModel.toggleFullScreen()
-                }
-                .help("切换全屏沉浸式 KVM")
-
-                // 9. More / Disconnect Menu
-                Menu {
-                    Toggle("连接时自动黑屏遮罩", isOn: Binding(
-                        get: { viewModel.autoPrivacyCurtainOnConnect },
-                        set: { viewModel.setAutoPrivacyCurtainOnConnect($0) }
-                    ))
-                    Toggle("连接自动切 1280×720 镜像 (断开恢复双竖屏)", isOn: Binding(
-                        get: { viewModel.autoDisplayProfileOnConnect },
-                        set: { viewModel.setAutoDisplayProfileOnConnect($0) }
-                    ))
-                    Button("切换 横屏 1280×720 镜像") {
-                        viewModel.applyDisplayProfile("remote_mirrored_720p")
-                    }
-                    Button("恢复 本地双竖屏") {
-                        viewModel.applyDisplayProfile("local_dual_portrait")
-                    }
-                    Divider()
-                    Button("锁屏 Mac mini") {
-                        viewModel.lockRemoteScreen()
-                    }
-                    Button("刷新关键帧 (IDR)") {
-                        viewModel.requestKeyFrame()
-                    }
-                    Button("释放所有按键 (防卡键)") {
-                        viewModel.releaseAllInputs()
-                    }
-                    Divider()
-                    Button("断开连接", role: .destructive) {
-                        viewModel.disconnect()
-                    }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 14, weight: .medium))
-                        Text("更多")
-                            .font(.system(size: 9.5, weight: .medium))
-                    }
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 48, height: 46)
-                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(width: 48, height: 46)
-
-                // 10-12. Quick Remote Keys (F14 + Numpad 1/2)
-                hudKeyTile(label: "F14", code: "f14")
-                hudKeyTile(label: "KP1", code: "numpad1")
-                hudKeyTile(label: "KP2", code: "numpad2")
+            // 1. KVM Capture
+            hudTile(
+                icon: "keyboard",
+                label: viewModel.kvmCaptureEnabled ? "KVM开" : "KVM停",
+                tint: viewModel.kvmCaptureEnabled ? .accentColor : .orange,
+                active: viewModel.kvmCaptureEnabled
+            ) {
+                viewModel.toggleKvmCapture()
             }
+            .help("键鼠直通开关（⌃⌥Esc 随时释放）")
+
+            // 2. System Shortcuts (⌘Tab / ⌘Space)
+            hudTile(
+                icon: "command.square",
+                label: "系统键",
+                tint: .accentColor,
+                active: viewModel.systemShortcutInterceptEnabled
+            ) {
+                viewModel.toggleSystemShortcutIntercept()
+            }
+            .help("拦截 ⌘Tab / ⌘Space 直通远端")
+
+            // 3. Mic Always-On
+            hudTile(
+                icon: viewModel.isMicActive ? "mic.fill" : "mic.slash",
+                label: viewModel.micAlwaysOn ? "麦常开" : "麦克风",
+                tint: viewModel.micSpeaking ? .green : .red,
+                active: viewModel.isMicActive
+            ) {
+                viewModel.toggleMicAlwaysOn()
+            }
+            .help("麦克风转发至远端 BlackHole 2ch")
+
+            // 4. Downlink Mac Audio
+            hudTile(
+                icon: viewModel.downlinkAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash",
+                label: "Mac声音",
+                tint: .accentColor,
+                active: viewModel.downlinkAudioEnabled
+            ) {
+                viewModel.toggleDownlinkAudio()
+            }
+            .help("监听远端 Mac 系统声音")
+
+            // 5. Stream Settings Popover
+            hudTile(
+                icon: "slider.horizontal.3",
+                label: "画质",
+                tint: .accentColor,
+                active: showStreamPopover
+            ) {
+                showStreamPopover.toggle()
+            }
+            .popover(isPresented: $showStreamPopover, arrowEdge: .top) {
+                streamSettingsPopover
+            }
+            .help("视频流分辨率、帧率与画质设置")
+
+            // 6. Zoom / ROI Reset
+            hudTile(
+                icon: transformState.roiActive ? "viewfinder.circle.fill" : "arrow.uturn.backward",
+                label: transformState.zoomScale > 1.03 ? String(format: "%.1fx", transformState.zoomScale) : "1.0x",
+                tint: transformState.roiActive ? .green : .secondary,
+                active: transformState.zoomScale > 1.03
+            ) {
+                viewModel.resetZoom()
+            }
+            .help("重置缩放与 ROI（⌃⌥0）")
+
+            // 7. Privacy Curtain
+            hudTile(
+                icon: viewModel.privacyCurtainEnabled ? "eye.slash.fill" : "eye",
+                label: "黑屏",
+                tint: .purple,
+                active: viewModel.privacyCurtainEnabled
+            ) {
+                viewModel.togglePrivacyCurtain()
+            }
+            .help("隐私黑屏（隐藏 Mac mini 显示器画面）")
+
+            // 8. Fullscreen KVM
+            hudTile(
+                icon: viewModel.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                label: viewModel.isFullScreen ? "退全屏" : "全屏",
+                tint: .accentColor,
+                active: viewModel.isFullScreen
+            ) {
+                viewModel.toggleFullScreen()
+            }
+            .help("切换全屏沉浸式 KVM")
+
+            // 9. More / Disconnect Menu
+            Menu {
+                Toggle("连接时自动黑屏遮罩", isOn: Binding(
+                    get: { viewModel.autoPrivacyCurtainOnConnect },
+                    set: { viewModel.setAutoPrivacyCurtainOnConnect($0) }
+                ))
+                Toggle("连接自动切 1280×720 镜像 (断开恢复双竖屏)", isOn: Binding(
+                    get: { viewModel.autoDisplayProfileOnConnect },
+                    set: { viewModel.setAutoDisplayProfileOnConnect($0) }
+                ))
+                Button("切换 横屏 1280×720 镜像") {
+                    viewModel.applyDisplayProfile("remote_mirrored_720p")
+                }
+                Button("恢复 本地双竖屏") {
+                    viewModel.applyDisplayProfile("local_dual_portrait")
+                }
+                Divider()
+                Button("锁屏 Mac mini") {
+                    viewModel.lockRemoteScreen()
+                }
+                Button("刷新关键帧 (IDR)") {
+                    viewModel.requestKeyFrame()
+                }
+                Button("释放所有按键 (防卡键)") {
+                    viewModel.releaseAllInputs()
+                }
+                Divider()
+                Button("断开连接", role: .destructive) {
+                    viewModel.disconnect()
+                }
+            } label: {
+                VStack(spacing: 2.5) {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13.5, weight: .medium))
+                    Text("更多")
+                        .font(.system(size: 9, weight: .medium))
+                }
+                .foregroundColor(.white.opacity(0.9))
+                .frame(width: tileWidth, height: tileHeight)
+                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: tileWidth, height: tileHeight)
+
+            barDivider
+
+            // 10-12. Quick Remote Keys (F14 + Numpad 1/2)
+            hudKeyTile(label: "F14", code: "f14")
+            hudKeyTile(label: "KP1", code: "numpad1")
+            hudKeyTile(label: "KP2", code: "numpad2")
         }
-        .padding(10)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(width: panelWidth, height: panelHeight)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.white.opacity(0.20), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.5), radius: 16, y: 6)
+        .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
+        .gesture(hudDragGesture(posX: posX, posY: posY, maxX: maxX, maxY: maxY))
+    }
+
+    private var barDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.16))
+            .frame(width: 1, height: 24)
+    }
+
+    private var statusDotColor: Color {
+        if viewModel.micSpeaking {
+            return .green
+        }
+        if viewModel.isMicActive {
+            return .red
+        }
+        return viewModel.kvmCaptureEnabled ? .green : .orange
+    }
+
+    private func hudDragGesture(posX: CGFloat, posY: CGFloat, maxX: CGFloat, maxY: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .named(hudCoordinateSpace))
+            .onChanged { value in
+                if dragStartAnchor == nil {
+                    dragStartAnchor = CGPoint(x: posX, y: posY)
+                }
+                if let start = dragStartAnchor {
+                    hasManualPosition = true
+                    anchorX = min(max(start.x + value.translation.width, 8), maxX)
+                    anchorY = min(max(start.y + value.translation.height, 8), maxY)
+                }
+            }
+            .onEnded { _ in
+                dragStartAnchor = nil
+            }
+    }
+
+    private func dockedPosition(containerW: CGFloat, containerH: CGFloat) -> CGPoint {
+        let maxX = max(8, containerW - panelWidth - 8)
+        let maxY = max(8, containerH - panelHeight - 8)
+        let x = min(max((containerW - panelWidth) * 0.5, 8), maxX)
+        let bottomBar = transformState.bottomBlackBarHeight
+        let y: CGFloat
+        if bottomBar >= panelHeight + 8 {
+            y = containerH - bottomBar + (bottomBar - panelHeight) * 0.5
+        } else {
+            y = maxY
+        }
+        return CGPoint(x: x, y: min(max(y, 8), maxY))
     }
 
     private func hudTile(
@@ -245,18 +302,18 @@ struct FloatingHudView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 2.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                 Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                     .lineLimit(1)
             }
             .foregroundColor(active ? .white : .white.opacity(0.82))
-            .frame(width: 48, height: 46)
+            .frame(width: tileWidth, height: tileHeight)
             .background(
                 active ? tint.opacity(0.75) : Color.white.opacity(0.10),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -267,12 +324,12 @@ struct FloatingHudView: View {
             viewModel.sendRemoteKey(code)
         } label: {
             Text(label)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 .foregroundColor(.white.opacity(0.9))
-                .frame(width: 48, height: 46)
+                .frame(width: tileWidth, height: tileHeight)
                 .background(
                     Color.white.opacity(0.10),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                 )
         }
         .buttonStyle(.plain)
@@ -284,14 +341,6 @@ struct FloatingHudView: View {
             return String(format: "%.1fM", viewModel.bandwidthKBps / 1024.0)
         }
         return String(format: "%.0fK", viewModel.bandwidthKBps)
-    }
-
-    private var headerMetricsText: String {
-        var parts: [String] = ["\(viewModel.currentFPS)f", compactRateText]
-        if let rtt = viewModel.rttMs {
-            parts.append("\(rtt)ms")
-        }
-        return parts.joined(separator: "·")
     }
 
     private var streamSettingsPopover: some View {
@@ -404,22 +453,5 @@ struct FloatingHudView: View {
         .buttonStyle(.borderedProminent)
         .tint(isActive ? .accentColor : Color.secondary.opacity(0.35))
         .controlSize(.small)
-    }
-
-    // MARK: - Persistence
-
-    private func restorePosition(containerW: CGFloat) {
-        if UserDefaults.standard.object(forKey: posXKey) != nil {
-            anchorX = CGFloat(UserDefaults.standard.double(forKey: posXKey))
-            anchorY = CGFloat(UserDefaults.standard.double(forKey: posYKey))
-        } else {
-            anchorX = max(8, containerW - panelWidth - 16)
-            anchorY = 14
-        }
-    }
-
-    private func savePosition() {
-        UserDefaults.standard.set(Double(anchorX), forKey: posXKey)
-        UserDefaults.standard.set(Double(anchorY), forKey: posYKey)
     }
 }
