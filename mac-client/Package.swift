@@ -24,6 +24,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("Metal"),
                 .linkedFramework("Network"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("SwiftUI"),
