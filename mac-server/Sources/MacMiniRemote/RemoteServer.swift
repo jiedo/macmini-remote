@@ -423,8 +423,6 @@ final class RemoteServer {
                 displayProfile.applyRemoteMirroredProfile(completion: onProfileDone)
             } else if profile == "remote_mirrored_720p_portrait" {
                 displayProfile.applyRemoteMirroredPortraitProfile(completion: onProfileDone)
-            } else if profile == "local_dual_portrait" {
-                displayProfile.restoreLocalDualPortraitProfile(completion: onProfileDone)
             }
 
         case "lock_screen":

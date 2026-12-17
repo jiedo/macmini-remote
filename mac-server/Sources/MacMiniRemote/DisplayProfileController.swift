@@ -3,16 +3,14 @@ import CoreGraphics
 import AppKit
 import ObjectiveC
 
-/// Manages automatic display topology switching on Mac mini:
-/// - Remote landscape mode: Dell primary @ 0° landscape 1280×720 HiDPI (2560×1440 pixels), Xiaomi mirrored to Dell.
-/// - Remote portrait mode: Dell primary @ 90° portrait 720×1280 HiDPI (1440×2560 pixels), Xiaomi mirrored to Dell.
-/// - Local mode (client disconnected): Un-mirrored dual portrait — Dell left @ 90° 1080×1920 HiDPI (2160×3840), Xiaomi right @ 270° 1080×1920 HiDPI (2160×3840).
+/// Manages automatic display switching on Mac mini:
+/// - Remote landscape mode: Primary display @ 0° landscape 1280×720 HiDPI (2560×1440 pixels), any secondary displays mirrored.
+/// - Remote portrait mode: Primary display @ 90° portrait 720×1280 HiDPI (1440×2560 pixels), any secondary displays mirrored.
 final class DisplayProfileController {
     enum Mode: String {
         case unknown
         case remoteMirrored720p
         case remoteMirrored720pPortrait
-        case localDualPortrait1080p
     }
 
     private let queue = DispatchQueue(label: "com.macminiremote.displayprofile", qos: .userInitiated)
@@ -49,21 +47,7 @@ final class DisplayProfileController {
         }
     }
 
-    /// Restore local dual-portrait layout: Dell left (90°, 1080×1920 HiDPI), Xiaomi right (270°, 1080×1920 HiDPI).
-    func restoreLocalDualPortraitProfile(completion: ((Bool, String) -> Void)? = nil) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.activeGeneration &+= 1
-            let gen = self.activeGeneration
-            let result = self.performRestoreLocalDualPortrait(generation: gen)
-            if result.0 {
-                self.currentMode = .localDualPortrait1080p
-            }
-            completion?(result.0, result.1)
-        }
-    }
-
-    // MARK: - Remote Mode: Dell Primary 0° 1280×720 HiDPI + Xiaomi Mirrored
+    // MARK: - Remote Mode: Primary 0° 1280×720 HiDPI (+ Secondary Mirrored if present)
 
     private func performApplyRemoteMirrored(generation: UInt64) -> (Bool, String) {
         // If displays were just woken on client connect, wait briefly for link training before reconfiguring.
@@ -192,7 +176,7 @@ final class DisplayProfileController {
         return (true, "已切换为远程 1280×720 横屏镜像")
     }
 
-    // MARK: - Remote Portrait Mode: Dell Primary 90° 720×1280 HiDPI + Xiaomi Mirrored
+    // MARK: - Remote Portrait Mode: Primary 90° 720×1280 HiDPI (+ Secondary Mirrored if present)
 
     private func performApplyRemoteMirroredPortrait(generation: UInt64) -> (Bool, String) {
         for _ in 0..<7 {
@@ -299,82 +283,6 @@ final class DisplayProfileController {
         return (true, "已切换为远程 720×1280 竖屏镜像")
     }
 
-    // MARK: - Local Mode: Dell Left 90° + Xiaomi Right 270° @ 1080×1920 HiDPI (2160×3840)
-
-    private func performRestoreLocalDualPortrait(generation: UInt64) -> (Bool, String) {
-        let initialDisplays = listOnlineDisplays()
-        guard !initialDisplays.isEmpty else {
-            return (false, "未检测到在线显示器")
-        }
-
-        // Step 1: Stop all mirroring so both displays are independent.
-        let hasMirrored = initialDisplays.contains { CGDisplayIsInMirrorSet($0.id) != 0 }
-        if hasMirrored {
-            stopAllMirroring(displayIDs: initialDisplays.map(\.id))
-            Thread.sleep(forTimeInterval: 0.40)
-            guard generation == activeGeneration else { return (false, "已取消") }
-        }
-
-        // Re-query online displays after un-mirroring to get accurate names & IDs.
-        let displays = listOnlineDisplays()
-        let (dell, others) = resolveDellAndOthers(from: displays)
-        guard let dell else {
-            return (false, "未找到 Dell 主显示器")
-        }
-        let xiaomi = resolveXiaomi(from: others)
-
-        // Step 2: Rotate Dell to 90° and Xiaomi to 270°.
-        var rotatedAny = false
-        if setOrientationIfNeeded(displayID: dell.id, degrees: 90) {
-            rotatedAny = true
-        }
-        if let xiaomi {
-            if setOrientationIfNeeded(displayID: xiaomi.id, degrees: 270) {
-                rotatedAny = true
-            }
-        }
-        if rotatedAny {
-            Thread.sleep(forTimeInterval: 0.50)
-            guard generation == activeGeneration else { return (false, "已取消") }
-        }
-
-        // Step 3: Set 1080×1920 HiDPI (2160×3840 physical — default 1920×1080 rotated) and position Dell left, Xiaomi right.
-        var configRef: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            return (false, "无法开启显示器恢复事务")
-        }
-
-        var dellLogicalWidth: Int32 = 1080
-        if let dellMode = findBestPortrait1080pMode(displayID: dell.id) {
-            CGConfigureDisplayWithDisplayMode(config, dell.id, dellMode, nil)
-            dellLogicalWidth = Int32(dellMode.width)
-        } else {
-            dellLogicalWidth = Int32(max(Int(CGDisplayBounds(dell.id).width), 1080))
-        }
-
-        if let xiaomi {
-            if let xiaomiMode = findBestPortrait1080pMode(displayID: xiaomi.id) {
-                CGConfigureDisplayWithDisplayMode(config, xiaomi.id, xiaomiMode, nil)
-            }
-        }
-
-        // Dell on the left as main display (0, 0); Xiaomi directly to its right at (dellWidth, 0).
-        CGConfigureDisplayOrigin(config, dell.id, 0, 0)
-        if let xiaomi {
-            CGConfigureDisplayOrigin(config, xiaomi.id, dellLogicalWidth, 0)
-        }
-
-        let err = CGCompleteDisplayConfiguration(config, .permanently)
-        if err != .success {
-            CGCancelDisplayConfiguration(config)
-            return (false, "恢复本地双竖屏配置失败 (CGError \(err.rawValue))")
-        }
-
-        _ = setDockOrientationIfNeeded(.bottom)
-        print("[DisplayProfile] Restored local dual-portrait mode: Dell(\(dell.name)) 90° left + Xiaomi(\(xiaomi?.name ?? "none")) 270° right @ 1080x1920 HiDPI.")
-        return (true, "已恢复本地双竖屏布局 (Dell 90° 左 / 小米 270° 右)")
-    }
-
     // MARK: - Display Discovery & Matching
 
     private struct OnlineDisplay {
@@ -407,16 +315,6 @@ final class DisplayProfileController {
         guard let dell else { return (nil, []) }
         let others = displays.filter { $0.id != dell.id }
         return (dell, others)
-    }
-
-    private func resolveXiaomi(from candidates: [OnlineDisplay]) -> OnlineDisplay? {
-        if let exact = candidates.first(where: { d in
-            let lower = d.name.lowercased()
-            return lower.contains("xiaomi") || lower.contains("redmi") || lower.contains("mi ") || lower == "mi" || lower.contains("xmi")
-        }) {
-            return exact
-        }
-        return candidates.first
     }
 
     private func isAlreadyRemoteMirrored(dellID: CGDirectDisplayID, otherIDs: [CGDirectDisplayID]) -> Bool {
