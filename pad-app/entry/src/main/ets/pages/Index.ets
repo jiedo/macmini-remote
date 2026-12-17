@@ -119,6 +119,7 @@ struct Index {
   @State screenScale: number = 1.0;
   @State screenOffsetX: number = 0;
   @State screenOffsetY: number = 0;
+  @State portraitCutoutSide: string = 'right'; // 'right' | 'left'
 
   // Input & cursor preferences
   @State showRemoteCursor: boolean = false;
@@ -175,7 +176,6 @@ struct Index {
   private roiDebounceTimer: number = -1;
   private cursorWindow: window.Window | null = null;
   private lastWindowPortrait: boolean | null = null;
-  private portraitCutoutSide: string = 'right'; // 'right' | 'left'
   private input: ScreenInputController = new ScreenInputController(this);
 
   aboutToAppear(): void {
@@ -1775,6 +1775,7 @@ struct Index {
         statusText: this.statusText,
         screenViewWidth: this.screenViewWidth,
         screenViewHeight: this.screenViewHeight,
+        portraitBlackBarSide: this.portraitCutoutSide,
         micLockedOn: this.micLockedOn,
         pttPressed: this.pttPressed,
         downlinkAudioOn: this.downlinkAudioOn,

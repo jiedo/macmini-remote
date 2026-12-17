@@ -1,11 +1,9 @@
 import { window } from '@kit.ArkUI';
-import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const HUD_EXPANDED_LONG: number = 650;
 const HUD_EXPANDED_SHORT: number = 52;
 const HUD_COMPACT_SIZE: number = 48;
+const HUD_EDGE_MARGIN: number = 4;
 
 @Component
 export struct FloatingHud {
@@ -15,6 +13,7 @@ export struct FloatingHud {
   @Prop statusText: string;
   @Prop screenViewWidth: number;
   @Prop screenViewHeight: number;
+  @Prop @Watch('onBlackBarSideChange') portraitBlackBarSide: string;
   @Prop micLockedOn: boolean;
   @Prop pttPressed: boolean;
   @Prop downlinkAudioOn: boolean;
@@ -30,13 +29,12 @@ export struct FloatingHud {
   @Require unlockRemoteScreen: () => void = () => {};
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
 
-  @State hudExpanded: boolean = false;
+  @State hudExpanded: boolean = true;
   @State isPortrait: boolean = false;
   @State hudX: number = -1;
   @State hudY: number = 8;
   private hudStartX: number = 0;
   private hudStartY: number = 0;
-  private hudStore: preferences.Preferences | null = null;
   private hudPositionKey: string = '';
   private windowWidth: number = 0;
   private windowHeight: number = 0;
@@ -49,47 +47,36 @@ export struct FloatingHud {
     .borderRadius(10)
   }
 
+  private onBlackBarSideChange(): void {
+    if (this.isPortrait && this.windowWidth > 0 && this.windowHeight > 0) {
+      this.dockExpandedHudToBlackBar(false);
+    }
+  }
+
+  private dockExpandedHudToBlackBar(landscape: boolean): void {
+    this.isPortrait = !landscape;
+    this.hudExpanded = true;
+    if (landscape) {
+      this.hudX = Math.max(0, (this.windowWidth - HUD_COMPACT_SIZE) / 2);
+      this.hudY = HUD_EDGE_MARGIN + this.insetY();
+    } else {
+      this.hudX = this.portraitBlackBarSide === 'left'
+        ? HUD_EDGE_MARGIN + this.insetX()
+        : Math.max(0, this.windowWidth - HUD_COMPACT_SIZE - HUD_EDGE_MARGIN - this.insetX());
+      this.hudY = Math.max(0, (this.windowHeight - HUD_COMPACT_SIZE) / 2);
+    }
+  }
+
   private restoreHudPosition(): void {
     // Keyboard avoidance resizes the content, not the actual window.
     const rect = this.getWindowRect();
     const landscape = rect ? rect.width > rect.height : this.windowWidth > this.windowHeight;
-    this.isPortrait = !landscape;
     const key = landscape ? 'landscape' : 'portrait';
     if (key === this.hudPositionKey) {
       return;
     }
     this.hudPositionKey = key;
-    if (landscape) {
-      this.hudX = Math.max(0, (this.windowWidth - HUD_COMPACT_SIZE) / 2);
-      this.hudY = 8;
-    } else {
-      this.hudX = Math.max(0, this.windowWidth - HUD_COMPACT_SIZE - 4);
-      this.hudY = Math.max(0, (this.windowHeight - HUD_COMPACT_SIZE) / 2);
-    }
-    try {
-      if (!this.hudStore) {
-        this.hudStore = preferences.getPreferencesSync(this.getUIContext().getHostContext() as common.UIAbilityContext, { name: 'floating_hud' });
-      }
-      const point = this.hudStore.getSync(key, []) as number[];
-      if (Array.isArray(point) && point.length === 2 && Number.isFinite(point[0]) && Number.isFinite(point[1])) {
-        this.hudX = point[0];
-        this.hudY = point[1];
-      }
-    } catch (_e) {
-      hilog.warn(0x0001, 'FloatingHud', 'Failed to load HUD position');
-    }
-  }
-
-  private async saveHudPosition(): Promise<void> {
-    if (!this.hudStore || !this.hudPositionKey) {
-      return;
-    }
-    try {
-      this.hudStore.putSync(this.hudPositionKey, [this.hudX, this.hudY]);
-      await this.hudStore.flush();
-    } catch (_e) {
-      hilog.warn(0x0001, 'FloatingHud', 'Failed to save HUD position');
-    }
+    this.dockExpandedHudToBlackBar(landscape);
   }
 
   private moveHud(x: number, y: number): void {
@@ -300,9 +287,6 @@ export struct FloatingHud {
         })
         .onActionUpdate((event: GestureEvent) => {
           this.moveHud(this.hudStartX + event.offsetX, this.hudStartY + event.offsetY);
-        })
-        .onActionEnd(() => {
-          this.saveHudPosition();
         })
     )
   }
