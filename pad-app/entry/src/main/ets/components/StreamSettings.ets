@@ -75,7 +75,7 @@ export struct StreamSettings {
         Text(
           this.activeDisplayProfile === 'remote_mirrored_720p_portrait'
             ? '720×1280 竖屏'
-            : (this.activeDisplayProfile === 'local_dual_portrait' ? '双竖屏' : '1280×720 横屏')
+            : '1280×720 横屏'
         )
           .fontSize(11)
           .fontColor('#38BDF8')
@@ -107,18 +107,6 @@ export struct StreamSettings {
           .opacity(this.isConnected ? 1 : 0.5)
           .enabled(this.isConnected)
           .onClick(() => this.applyDisplayProfile('remote_mirrored_720p_portrait'))
-
-        Button('双竖屏')
-          .layoutWeight(1)
-          .height(32)
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .backgroundColor(this.activeDisplayProfile === 'local_dual_portrait' ? '#0284C7' : '#1E293B')
-          .fontColor('#F8FAFC')
-          .borderRadius(7)
-          .opacity(this.isConnected ? 1 : 0.5)
-          .enabled(this.isConnected)
-          .onClick(() => this.applyDisplayProfile('local_dual_portrait'))
       }
       .width('100%')
 

@@ -52,6 +52,7 @@ const ROI_SLOT_B: number = 5;
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 const LANDSCAPE_TOP_LETTERBOX_RATIO: number = 0.85;
+const PORTRAIT_CAMERA_PILLARBOX_RATIO: number = 0.85;
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
@@ -173,12 +174,21 @@ struct Index {
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
   private cursorWindow: window.Window | null = null;
+  private lastWindowPortrait: boolean | null = null;
+  private portraitCutoutSide: string = 'right'; // 'right' | 'left'
   private input: ScreenInputController = new ScreenInputController(this);
 
   aboutToAppear(): void {
     try {
       this.cursorWindow = this.getAbilityContext().windowStage.getMainWindowSync();
       this.cursorWindow.on('windowEvent', this.onCursorWindowEvent);
+      this.cursorWindow.on('windowSizeChange', this.onWindowSizeChange);
+      this.cursorWindow.on('avoidAreaChange', this.onAvoidAreaChange);
+      const initRect = this.getWindowRect();
+      if (initRect && initRect.width > 0 && initRect.height > 0) {
+        this.lastWindowPortrait = initRect.height > initRect.width;
+      }
+      this.refreshPortraitCutoutSide();
     } catch (_e) {
       hilog.warn(0x0001, 'MouseInput', 'Failed to observe window focus');
     }
@@ -322,8 +332,10 @@ struct Index {
         }
         if (this.autoDisplayProfileOnConnect && !this.hasAppliedAutoDisplayProfileForSession) {
           this.hasAppliedAutoDisplayProfileForSession = true;
+          const targetProfile = this.preferredDisplayProfileForViewport();
+          this.activeDisplayProfile = targetProfile;
           this.applyStreamPresetState(HD_STREAM_PRESET);
-          this.client?.sendApplyDisplayProfile('remote_mirrored_720p');
+          this.client?.sendApplyDisplayProfile(targetProfile);
         }
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
         const prevDisplayCount = this.displays.length;
@@ -483,6 +495,8 @@ struct Index {
 
   aboutToDisappear(): void {
     this.cursorWindow?.off('windowEvent', this.onCursorWindowEvent);
+    this.cursorWindow?.off('windowSizeChange', this.onWindowSizeChange);
+    this.cursorWindow?.off('avoidAreaChange', this.onAvoidAreaChange);
     this.cursorWindow = null;
     this.input.releaseAllRemoteInputs();
     this.input.clearLongPressTimer();
@@ -512,6 +526,117 @@ struct Index {
       this.input.releaseAllRemoteInputs();
     }
   };
+
+  private onWindowSizeChange = (size: window.Size): void => {
+    if (size.width > 0 && size.height > 0) {
+      this.handleWindowOrientationUpdate(size.height > size.width);
+    }
+  };
+
+  private handleWindowOrientationUpdate(windowPortrait: boolean): void {
+    const prev = this.lastWindowPortrait;
+    this.lastWindowPortrait = windowPortrait;
+    if (prev === null || prev === windowPortrait) {
+      return;
+    }
+    this.refreshPortraitCutoutSide();
+    if (!this.isConnected) {
+      return;
+    }
+    const targetProfile = windowPortrait ? 'remote_mirrored_720p_portrait' : 'remote_mirrored_720p';
+    hilog.info(0x0001, 'DisplayProfile', 'Pad rotated -> portrait=%{public}s, applying %{public}s',
+      `${windowPortrait}`, targetProfile);
+    this.applyDisplayProfile(targetProfile);
+  }
+
+  private onAvoidAreaChange = (data: window.AvoidAreaOptions): void => {
+    if (data.type !== window.AvoidAreaType.TYPE_CUTOUT) {
+      return;
+    }
+    const nextSide = this.resolvePortraitCutoutSide(data.area);
+    if (nextSide !== this.portraitCutoutSide) {
+      this.portraitCutoutSide = nextSide;
+      if (this.isPortraitViewport()) {
+        this.clampScreenOffset(
+          this.screenScale <= 1.01 ? this.defaultScreenOffsetX(this.screenScale) : this.screenOffsetX,
+          this.screenOffsetY,
+          this.screenScale
+        );
+      }
+    }
+  };
+
+  private refreshPortraitCutoutSide(): void {
+    if (this.cursorWindow === null) {
+      return;
+    }
+    try {
+      const area = this.cursorWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      this.portraitCutoutSide = this.resolvePortraitCutoutSide(area);
+    } catch (_e) {
+      // Fallback to default right-side camera assumption.
+    }
+  }
+
+  private resolvePortraitCutoutSide(area: window.AvoidArea): string {
+    const leftW = area.leftRect ? area.leftRect.width : 0;
+    const rightW = area.rightRect ? area.rightRect.width : 0;
+    if (leftW > 0 && rightW === 0) {
+      return 'left';
+    }
+    if (rightW > 0 && leftW === 0) {
+      return 'right';
+    }
+    if (leftW > 0 && rightW > 0) {
+      return leftW > rightW ? 'left' : 'right';
+    }
+    const rect = this.getWindowRect();
+    const winW = rect && rect.width > 0 ? rect.width : this.screenViewWidth;
+    if (winW > 0) {
+      const topRect = area.topRect;
+      if (topRect && topRect.width > 0) {
+        const centerX = topRect.left + topRect.width / 2;
+        if (centerX < winW * 0.45) {
+          return 'left';
+        }
+        if (centerX > winW * 0.55) {
+          return 'right';
+        }
+      }
+      const bottomRect = area.bottomRect;
+      if (bottomRect && bottomRect.width > 0) {
+        const centerX = bottomRect.left + bottomRect.width / 2;
+        if (centerX < winW * 0.45) {
+          return 'left';
+        }
+        if (centerX > winW * 0.55) {
+          return 'right';
+        }
+      }
+    }
+    // Default: assume camera is on the right side in upright portrait (shift screen slightly left).
+    return 'right';
+  }
+
+  private getWindowRect(): window.Rect | undefined {
+    try {
+      return this.cursorWindow?.getWindowProperties().windowRect;
+    } catch (_e) {
+      return undefined;
+    }
+  }
+
+  private isPortraitWindow(): boolean {
+    const rect = this.getWindowRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      return rect.height > rect.width;
+    }
+    return this.screenViewHeight > this.screenViewWidth;
+  }
+
+  private preferredDisplayProfileForViewport(): string {
+    return this.isPortraitWindow() ? 'remote_mirrored_720p_portrait' : 'remote_mirrored_720p';
+  }
 
   focusScreenCanvas(): void {
     if (this.activePopover.length > 0 || this.keyboardFocused) {
@@ -931,7 +1056,7 @@ struct Index {
       hilog.warn(0x0001, 'Index', 'Failed to save app preferences');
     }
     if (next && this.isConnected) {
-      this.applyDisplayProfile('remote_mirrored_720p');
+      this.applyDisplayProfile(this.preferredDisplayProfileForViewport());
     }
   }
 
@@ -1158,7 +1283,14 @@ struct Index {
     if (!this.isPortraitViewport()) {
       return 0;
     }
-    return Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
+    const spareX = Math.max(0, this.screenViewWidth - this.getDrawWidth() * scale);
+    if (spareX <= 0) {
+      return 0;
+    }
+    // Bias portrait horizontal pillarbox space toward the camera side so the camera
+    // and vertical FloatingHud have room beside the remote screen.
+    const shift = spareX * (PORTRAIT_CAMERA_PILLARBOX_RATIO - 0.5);
+    return this.portraitCutoutSide === 'left' ? shift : -shift;
   }
 
   private defaultScreenOffsetY(scale: number): number {
@@ -1174,9 +1306,10 @@ struct Index {
   private desktopBaseScale(): number {
     const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
     const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
-    // Portrait: fit height (no top/bottom crop, show left side by default, allow panning right)
-    // Landscape: fit whole desktop (no left/right crop; 16:9 on 16:10 leaves top/bottom letterbox bars)
-    return this.isPortraitViewport() ? sy : Math.min(sx, sy);
+    // Fit whole desktop inside viewport:
+    // - Portrait (9:16 Mac on Pad portrait): top/bottom edge-to-edge with left/right pillarbox bars.
+    // - Landscape (16:9 Mac on Pad landscape): left/right edge-to-edge with top/bottom letterbox bars.
+    return Math.min(sx, sy);
   }
 
   private getDisplayDrawWidth(slot: number): number {
@@ -1212,7 +1345,9 @@ struct Index {
     const height = this.getDrawHeight() * scale;
     const limitX = Math.max(0, (width - this.screenViewWidth) / 2);
     const limitY = Math.max(0, (height - this.screenViewHeight) / 2);
-    this.screenOffsetX = Math.min(Math.max(ox, -limitX), limitX);
+    this.screenOffsetX = limitX > 0
+      ? Math.min(Math.max(ox, -limitX), limitX)
+      : this.defaultScreenOffsetX(scale);
     this.screenOffsetY = limitY > 0
       ? Math.min(Math.max(oy, -limitY), limitY)
       : this.defaultScreenOffsetY(scale);
@@ -1439,6 +1574,13 @@ struct Index {
       const isPortrait = nextH > nextW;
       this.screenViewWidth = nextW;
       this.screenViewHeight = nextH;
+      this.refreshPortraitCutoutSide();
+      const winRect = this.getWindowRect();
+      if (winRect && winRect.width > 0 && winRect.height > 0) {
+        this.handleWindowOrientationUpdate(winRect.height > winRect.width);
+      } else if (!this.keyboardFocused && nextW > 0 && nextH > 0) {
+        this.handleWindowOrientationUpdate(isPortrait);
+      }
       if ((prevW > 0 && prevH > 0 && wasPortrait !== isPortrait) || (prevW === 0 && prevH === 0)) {
         this.screenScale = 1.0;
         this.disableRoiOverlay();
@@ -1639,7 +1781,7 @@ struct Index {
         privacyCurtainOn: this.privacyCurtainOn,
         hasUnlockPassword: this.unlockPassword.length > 0,
         unlockingScreen: this.unlockingScreen,
-        getWindowRect: () => this.cursorWindow?.getWindowProperties().windowRect,
+        getWindowRect: () => this.getWindowRect(),
         togglePopover: (name: string) => this.togglePopover(name),
         toggleMicLock: () => this.toggleMicLock(),
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
