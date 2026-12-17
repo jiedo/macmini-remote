@@ -89,6 +89,7 @@ final class DisplayProfileController {
 
         // Idempotent check: already Dell primary, 0° landscape, 1280×720 HiDPI (2560×1440), and all others mirrored to Dell.
         if isAlreadyRemoteMirrored(dellID: dell.id, otherIDs: others.map(\.id)) {
+            setDockOrientationIfNeeded(.right)
             print("[DisplayProfile] Already in remote 1280x720 HiDPI mirrored mode; skipping.")
             return (true, "显示器已是远程 1280×720 镜像模式")
         }
@@ -178,6 +179,7 @@ final class DisplayProfileController {
             }
         }
 
+        setDockOrientationIfNeeded(.right)
         print("[DisplayProfile] Applied remote mode: Dell(\(dell.name)) 0° 1280x720 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 1280×720 横屏镜像")
     }
@@ -206,6 +208,7 @@ final class DisplayProfileController {
         }
 
         if isAlreadyRemoteMirroredPortrait(dellID: dell.id, otherIDs: others.map(\.id)) {
+            setDockOrientationIfNeeded(.bottom)
             print("[DisplayProfile] Already in remote 720x1280 HiDPI portrait mirrored mode; skipping.")
             return (true, "显示器已是远程 720×1280 竖屏镜像")
         }
@@ -275,6 +278,7 @@ final class DisplayProfileController {
             }
         }
 
+        setDockOrientationIfNeeded(.bottom)
         print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° 720x1280 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 720×1280 竖屏镜像")
     }
@@ -350,6 +354,7 @@ final class DisplayProfileController {
             return (false, "恢复本地双竖屏配置失败 (CGError \(err.rawValue))")
         }
 
+        setDockOrientationIfNeeded(.bottom)
         print("[DisplayProfile] Restored local dual-portrait mode: Dell(\(dell.name)) 90° left + Xiaomi(\(xiaomi?.name ?? "none")) 270° right @ 1080x1920 HiDPI.")
         return (true, "已恢复本地双竖屏布局 (Dell 90° 左 / 小米 270° 右)")
     }
@@ -533,6 +538,62 @@ final class DisplayProfileController {
             $0.width == logicalWidth && $0.height == logicalHeight
         }
         return anyLogical.max(by: { $0.refreshRate < $1.refreshRate })
+    }
+
+    // MARK: - Dock Position (Landscape -> Right, Portrait -> Bottom)
+
+    private enum DockOrientation: Int32 {
+        case bottom = 2
+        case left = 3
+        case right = 4
+
+        var defaultsValue: String {
+            switch self {
+            case .bottom: return "bottom"
+            case .left: return "left"
+            case .right: return "right"
+            }
+        }
+    }
+
+    private func setDockOrientationIfNeeded(_ target: DockOrientation) {
+        typealias GetOrientationFn = @convention(c) (UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>?) -> Int32
+        typealias SetOrientationFn = @convention(c) (Int32, Int32) -> Int32
+
+        if let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+           let getSym = dlsym(handle, "CoreDockGetOrientationAndPinning"),
+           let setSym = dlsym(handle, "CoreDockSetOrientationAndPinning") {
+            let getFn = unsafeBitCast(getSym, to: GetOrientationFn.self)
+            let setFn = unsafeBitCast(setSym, to: SetOrientationFn.self)
+
+            var currentOrientation: Int32 = 0
+            var currentPinning: Int32 = 2 // kCoreDockPinningMiddle
+            let getErr = getFn(&currentOrientation, &currentPinning)
+            if getErr == 0 && currentOrientation == target.rawValue {
+                return
+            }
+            let pinning = (getErr == 0 && currentPinning > 0) ? currentPinning : 2
+            let setErr = setFn(target.rawValue, pinning)
+            if setErr == 0 {
+                print("[DisplayProfile] Set Dock orientation -> \(target.defaultsValue)")
+                return
+            }
+            print("[DisplayProfile] CoreDockSetOrientationAndPinning failed (OSStatus \(setErr)); falling back to defaults.")
+        }
+
+        // Fallback: update com.apple.dock preference and restart Dock
+        let writeProc = Process()
+        writeProc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        writeProc.arguments = ["write", "com.apple.dock", "orientation", "-string", target.defaultsValue]
+        try? writeProc.run()
+        writeProc.waitUntilExit()
+
+        let killProc = Process()
+        killProc.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        killProc.arguments = ["Dock"]
+        try? killProc.run()
+        killProc.waitUntilExit()
+        print("[DisplayProfile] Set Dock orientation via defaults -> \(target.defaultsValue)")
     }
 
     // MARK: - MonitorPanel.framework Runtime Bridge (Apple Silicon Rotation)
