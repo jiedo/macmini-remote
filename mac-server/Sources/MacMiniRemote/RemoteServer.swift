@@ -27,7 +27,6 @@ final class RemoteServer {
     private let displayWakeController = DisplayWakeController()
     private var wakeRecoveryWorkItem: DispatchWorkItem?
     private var lastSentDisplaySignature: String = ""
-    private var hasAppliedRemoteDisplayProfile = false
 
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
@@ -186,10 +185,6 @@ final class RemoteServer {
         wakeRecoveryWorkItem = nil
         displayWakeController.release()
         privacyCurtain.setEnabled(false)
-        if hasAppliedRemoteDisplayProfile {
-            hasAppliedRemoteDisplayProfile = false
-            displayProfile.restoreLocalDualPortraitProfile()
-        }
         inputController.releaseAllInputs()
         Task { await streamer.stop() }
         audioRouter.stop()
@@ -236,10 +231,6 @@ final class RemoteServer {
                     }
                     self.inputController.releaseAllInputs()
                     self.privacyCurtain.setEnabled(false)
-                    if self.hasAppliedRemoteDisplayProfile {
-                        self.hasAppliedRemoteDisplayProfile = false
-                        self.displayProfile.restoreLocalDualPortraitProfile()
-                    }
                     self.streamer.resetState()
                     Task { await self.streamer.stop() }
                     self.notifyState(status: "等待 MatePad 连接")
@@ -429,13 +420,10 @@ final class RemoteServer {
                 }
             }
             if profile == "remote_mirrored_720p" {
-                hasAppliedRemoteDisplayProfile = true
                 displayProfile.applyRemoteMirroredProfile(completion: onProfileDone)
             } else if profile == "remote_mirrored_720p_portrait" {
-                hasAppliedRemoteDisplayProfile = true
                 displayProfile.applyRemoteMirroredPortraitProfile(completion: onProfileDone)
             } else if profile == "local_dual_portrait" {
-                hasAppliedRemoteDisplayProfile = false
                 displayProfile.restoreLocalDualPortraitProfile(completion: onProfileDone)
             }
 
