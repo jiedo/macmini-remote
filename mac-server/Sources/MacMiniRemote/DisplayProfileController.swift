@@ -89,7 +89,12 @@ final class DisplayProfileController {
 
         // Idempotent check: already Dell primary, 0° landscape, 1280×720 HiDPI (2560×1440), and all others mirrored to Dell.
         if isAlreadyRemoteMirrored(dellID: dell.id, otherIDs: others.map(\.id)) {
-            setDockOrientationIfNeeded(.right)
+            let dockChanged = setDockOrientationIfNeeded(.right)
+            if dockChanged {
+                Thread.sleep(forTimeInterval: 0.30)
+                guard generation == activeGeneration else { return (false, "已取消") }
+            }
+            fitFocusedWindow(.leftHalf, on: dell.id)
             print("[DisplayProfile] Already in remote 1280x720 HiDPI mirrored mode; skipping.")
             return (true, "显示器已是远程 1280×720 镜像模式")
         }
@@ -179,7 +184,10 @@ final class DisplayProfileController {
             }
         }
 
-        setDockOrientationIfNeeded(.right)
+        _ = setDockOrientationIfNeeded(.right)
+        Thread.sleep(forTimeInterval: 0.35)
+        guard generation == activeGeneration else { return (false, "已取消") }
+        fitFocusedWindow(.leftHalf, on: dell.id)
         print("[DisplayProfile] Applied remote mode: Dell(\(dell.name)) 0° 1280x720 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 1280×720 横屏镜像")
     }
@@ -208,7 +216,12 @@ final class DisplayProfileController {
         }
 
         if isAlreadyRemoteMirroredPortrait(dellID: dell.id, otherIDs: others.map(\.id)) {
-            setDockOrientationIfNeeded(.bottom)
+            let dockChanged = setDockOrientationIfNeeded(.bottom)
+            if dockChanged {
+                Thread.sleep(forTimeInterval: 0.30)
+                guard generation == activeGeneration else { return (false, "已取消") }
+            }
+            fitFocusedWindow(.maximize, on: dell.id)
             print("[DisplayProfile] Already in remote 720x1280 HiDPI portrait mirrored mode; skipping.")
             return (true, "显示器已是远程 720×1280 竖屏镜像")
         }
@@ -278,7 +291,10 @@ final class DisplayProfileController {
             }
         }
 
-        setDockOrientationIfNeeded(.bottom)
+        _ = setDockOrientationIfNeeded(.bottom)
+        Thread.sleep(forTimeInterval: 0.35)
+        guard generation == activeGeneration else { return (false, "已取消") }
+        fitFocusedWindow(.maximize, on: dell.id)
         print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° 720x1280 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 720×1280 竖屏镜像")
     }
@@ -354,7 +370,7 @@ final class DisplayProfileController {
             return (false, "恢复本地双竖屏配置失败 (CGError \(err.rawValue))")
         }
 
-        setDockOrientationIfNeeded(.bottom)
+        _ = setDockOrientationIfNeeded(.bottom)
         print("[DisplayProfile] Restored local dual-portrait mode: Dell(\(dell.name)) 90° left + Xiaomi(\(xiaomi?.name ?? "none")) 270° right @ 1080x1920 HiDPI.")
         return (true, "已恢复本地双竖屏布局 (Dell 90° 左 / 小米 270° 右)")
     }
@@ -556,7 +572,8 @@ final class DisplayProfileController {
         }
     }
 
-    private func setDockOrientationIfNeeded(_ target: DockOrientation) {
+    @discardableResult
+    private func setDockOrientationIfNeeded(_ target: DockOrientation) -> Bool {
         typealias GetOrientationFn = @convention(c) (UnsafeMutablePointer<Int32>?, UnsafeMutablePointer<Int32>?) -> Int32
         typealias SetOrientationFn = @convention(c) (Int32, Int32) -> Int32
 
@@ -570,13 +587,13 @@ final class DisplayProfileController {
             var currentPinning: Int32 = 2 // kCoreDockPinningMiddle
             let getErr = getFn(&currentOrientation, &currentPinning)
             if getErr == 0 && currentOrientation == target.rawValue {
-                return
+                return false
             }
             let pinning = (getErr == 0 && currentPinning > 0) ? currentPinning : 2
             let setErr = setFn(target.rawValue, pinning)
             if setErr == 0 {
                 print("[DisplayProfile] Set Dock orientation -> \(target.defaultsValue)")
-                return
+                return true
             }
             print("[DisplayProfile] CoreDockSetOrientationAndPinning failed (OSStatus \(setErr)); falling back to defaults.")
         }
@@ -594,6 +611,133 @@ final class DisplayProfileController {
         try? killProc.run()
         killProc.waitUntilExit()
         print("[DisplayProfile] Set Dock orientation via defaults -> \(target.defaultsValue)")
+        return true
+    }
+
+    // MARK: - Focused Window Fit (Landscape -> Left Half, Portrait -> Maximize, non-fullscreen)
+
+    private enum WindowLayoutMode: String {
+        case maximize
+        case leftHalf
+    }
+
+    private func fitFocusedWindow(_ mode: WindowLayoutMode, on displayID: CGDirectDisplayID) {
+        guard AXIsProcessTrusted() else {
+            print("[DisplayProfile] Accessibility not granted; skipping focused window fit.")
+            return
+        }
+
+        let frontApp: NSRunningApplication? = {
+            if Thread.isMainThread {
+                return NSWorkspace.shared.frontmostApplication
+            }
+            return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
+        }()
+        guard let app = frontApp else { return }
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return
+        }
+
+        guard let targetRect = computeVisibleAXRect(for: displayID, mode: mode) else {
+            return
+        }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let windowElement = resolveFocusedWindow(for: appElement) else {
+            return
+        }
+
+        // Skip windows already in native macOS fullscreen Space
+        var fullScreenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(windowElement, "AXFullScreen" as CFString, &fullScreenRef) == .success,
+           let isFullScreen = fullScreenRef as? Bool, isFullScreen {
+            return
+        }
+
+        // Temporarily disable AXEnhancedUserInterface if set (prevents slow animated / clamped resize on Chromium/Electron)
+        var enhancedRef: CFTypeRef?
+        let hadEnhancedUI: Bool
+        if AXUIElementCopyAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, &enhancedRef) == .success,
+           let enabled = enhancedRef as? Bool, enabled {
+            hadEnhancedUI = true
+            AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+        } else {
+            hadEnhancedUI = false
+        }
+        defer {
+            if hadEnhancedUI {
+                AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+        }
+
+        var origin = targetRect.origin
+        var size = targetRect.size
+        guard let posVal = AXValueCreate(.cgPoint, &origin),
+              let sizeVal = AXValueCreate(.cgSize, &size) else {
+            return
+        }
+
+        // Set size -> position -> size so apps that clamp position/size against screen edges settle accurately.
+        AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeVal)
+        AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, posVal)
+        AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeVal)
+
+        print("[DisplayProfile] Fitted focused window (\(app.localizedName ?? "unknown")) -> \(mode.rawValue) \(Int(targetRect.origin.x)),\(Int(targetRect.origin.y)) \(Int(targetRect.width))x\(Int(targetRect.height))")
+    }
+
+    private func resolveFocusedWindow(for appElement: AXUIElement) -> AXUIElement? {
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let ref = focusedRef {
+            return (ref as! AXUIElement)
+        }
+        var mainRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+           let ref = mainRef {
+            return (ref as! AXUIElement)
+        }
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let windows = windowsRef as? [AXUIElement],
+           let first = windows.first {
+            return first
+        }
+        return nil
+    }
+
+    /// Returns the target window frame in Accessibility (top-left origin) coordinates, respecting menu bar and Dock.
+    private func computeVisibleAXRect(for displayID: CGDirectDisplayID, mode: WindowLayoutMode) -> CGRect? {
+        let fetch: () -> CGRect? = {
+            let screens = NSScreen.screens
+            guard let primaryScreen = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first else {
+                return nil
+            }
+            let key = NSDeviceDescriptionKey("NSScreenNumber")
+            let targetScreen = screens.first(where: {
+                ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+            }) ?? primaryScreen
+
+            let primaryHeight = primaryScreen.frame.height
+            let vis = targetScreen.visibleFrame
+            guard vis.width > 0, vis.height > 0 else { return nil }
+
+            let axX = vis.origin.x
+            let axY = primaryHeight - (vis.origin.y + vis.size.height)
+            let axH = vis.size.height
+            let axW: CGFloat
+            switch mode {
+            case .maximize:
+                axW = vis.size.width
+            case .leftHalf:
+                axW = floor(vis.size.width / 2.0)
+            }
+            return CGRect(x: axX, y: axY, width: axW, height: axH)
+        }
+
+        if Thread.isMainThread {
+            return fetch()
+        }
+        return DispatchQueue.main.sync(execute: fetch)
     }
 
     // MARK: - MonitorPanel.framework Runtime Bridge (Apple Silicon Rotation)
