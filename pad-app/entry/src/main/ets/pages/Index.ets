@@ -51,6 +51,7 @@ const ROI_SLOT_A: number = 4;
 const ROI_SLOT_B: number = 5;
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
+const LANDSCAPE_TOP_LETTERBOX_RATIO: number = 0.85;
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
@@ -353,7 +354,11 @@ struct Index {
           this.input.stopPanInertia();
           this.disableRoiOverlay();
           this.screenScale = 1.0;
-          this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
+          this.clampScreenOffset(
+            this.defaultScreenOffsetX(this.screenScale),
+            this.defaultScreenOffsetY(this.screenScale),
+            this.screenScale
+          );
           this.initialDesktopPending = false;
           for (let i = 0; i < this.displays.length; i++) {
             const slot = this.displays[i].index;
@@ -1156,6 +1161,16 @@ struct Index {
     return Math.max(0, (this.getDrawWidth() * scale - this.screenViewWidth) / 2);
   }
 
+  private defaultScreenOffsetY(scale: number): number {
+    if (this.isPortraitViewport()) {
+      return 0;
+    }
+    const spareY = Math.max(0, this.screenViewHeight - this.getDrawHeight() * scale);
+    // Bias landscape vertical letterbox space toward the top so the top camera
+    // and expanded FloatingHud have room above the remote screen.
+    return spareY * (LANDSCAPE_TOP_LETTERBOX_RATIO - 0.5);
+  }
+
   private desktopBaseScale(): number {
     const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
     const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
@@ -1198,12 +1213,18 @@ struct Index {
     const limitX = Math.max(0, (width - this.screenViewWidth) / 2);
     const limitY = Math.max(0, (height - this.screenViewHeight) / 2);
     this.screenOffsetX = Math.min(Math.max(ox, -limitX), limitX);
-    this.screenOffsetY = Math.min(Math.max(oy, -limitY), limitY);
+    this.screenOffsetY = limitY > 0
+      ? Math.min(Math.max(oy, -limitY), limitY)
+      : this.defaultScreenOffsetY(scale);
   }
 
   private resetZoom(): void {
     this.screenScale = 1.0;
-    this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
+    this.clampScreenOffset(
+      this.defaultScreenOffsetX(this.screenScale),
+      this.defaultScreenOffsetY(this.screenScale),
+      this.screenScale
+    );
     this.disableRoiOverlay();
   }
 
@@ -1421,7 +1442,11 @@ struct Index {
       if ((prevW > 0 && prevH > 0 && wasPortrait !== isPortrait) || (prevW === 0 && prevH === 0)) {
         this.screenScale = 1.0;
         this.disableRoiOverlay();
-        this.clampScreenOffset(this.defaultScreenOffsetX(this.screenScale), 0, this.screenScale);
+        this.clampScreenOffset(
+          this.defaultScreenOffsetX(this.screenScale),
+          this.defaultScreenOffsetY(this.screenScale),
+          this.screenScale
+        );
       } else {
         this.clampScreenOffset(this.screenOffsetX, this.screenOffsetY, this.screenScale);
       }
