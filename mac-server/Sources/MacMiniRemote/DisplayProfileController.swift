@@ -71,12 +71,19 @@ final class DisplayProfileController {
             return (false, "未找到主显示器")
         }
 
+        // Move Dock right at the start so Dock animation overlaps with display rotation & mode switch.
+        let dockChanged = setDockOrientationIfNeeded(.right)
+
         // Idempotent check: already Dell primary, 0° landscape, 1280×720 HiDPI (2560×1440), and all others mirrored to Dell.
         if isAlreadyRemoteMirrored(dellID: dell.id, otherIDs: others.map(\.id)) {
-            let dockChanged = setDockOrientationIfNeeded(.right)
             if dockChanged {
-                Thread.sleep(forTimeInterval: 0.30)
-                guard generation == activeGeneration else { return (false, "已取消") }
+                guard waitForVisibleFrameReady(
+                    displayID: dell.id,
+                    expectedLandscape: true,
+                    dockTarget: .right,
+                    maxWait: 0.30,
+                    generation: generation
+                ) else { return (false, "已取消") }
             }
             fitFocusedWindow(.leftHalf, on: dell.id)
             print("[DisplayProfile] Already in remote 1280x720 HiDPI mirrored mode; skipping.")
@@ -90,8 +97,9 @@ final class DisplayProfileController {
         }
         if needsUnmirror {
             stopAllMirroring(displayIDs: displays.map(\.id))
-            Thread.sleep(forTimeInterval: 0.30)
-            guard generation == activeGeneration else { return (false, "已取消") }
+            guard waitForUnmirror(displayIDs: displays.map(\.id), maxWait: 0.30, generation: generation) else {
+                return (false, "已取消")
+            }
         }
 
         // Step 2: Ensure Dell (and any secondary displays before mirroring) are at 0° landscape.
@@ -101,21 +109,22 @@ final class DisplayProfileController {
                 rotatedAny = true
             }
         }
-        if rotatedAny {
-            Thread.sleep(forTimeInterval: 0.40)
-            guard generation == activeGeneration else { return (false, "已取消") }
-        }
 
-        var targetMode = findBestMode(
-            displayID: dell.id,
-            logicalWidth: 1280,
-            logicalHeight: 720,
-            preferredPixelWidth: 2560,
-            preferredPixelHeight: 1440
-        )
-        if targetMode == nil {
-            Thread.sleep(forTimeInterval: 0.35)
-            guard generation == activeGeneration else { return (false, "已取消") }
+        var targetMode: CGDisplayMode?
+        if rotatedAny {
+            guard let polled = waitForDisplayMode(maxWait: 0.60, generation: generation, finder: {
+                self.findBestMode(
+                    displayID: dell.id,
+                    logicalWidth: 1280,
+                    logicalHeight: 720,
+                    preferredPixelWidth: 2560,
+                    preferredPixelHeight: 1440
+                )
+            }) else {
+                return (false, "已取消")
+            }
+            targetMode = polled
+        } else {
             targetMode = findBestMode(
                 displayID: dell.id,
                 logicalWidth: 1280,
@@ -149,9 +158,8 @@ final class DisplayProfileController {
             return (false, "应用远程显示配置失败 (CGError \(err.rawValue))")
         }
 
-        // After mirroring, macOS may occasionally override the mirror set's mode; verify and re-apply 1280×720 HiDPI if needed.
-        Thread.sleep(forTimeInterval: 0.30)
-        guard generation == activeGeneration else { return (false, "已取消") }
+        // After mirroring, macOS may occasionally override the mirror set's mode; verify briefly and re-apply if needed.
+        guard sleepCancellable(0.06, generation: generation) else { return (false, "已取消") }
         if !isModeMatching(displayID: dell.id, logicalW: 1280, logicalH: 720, pixelW: 2560, pixelH: 1440) {
             if let mode = findBestMode(
                 displayID: dell.id,
@@ -168,9 +176,13 @@ final class DisplayProfileController {
             }
         }
 
-        _ = setDockOrientationIfNeeded(.right)
-        Thread.sleep(forTimeInterval: 0.35)
-        guard generation == activeGeneration else { return (false, "已取消") }
+        guard waitForVisibleFrameReady(
+            displayID: dell.id,
+            expectedLandscape: true,
+            dockTarget: .right,
+            maxWait: 0.25,
+            generation: generation
+        ) else { return (false, "已取消") }
         fitFocusedWindow(.leftHalf, on: dell.id)
         print("[DisplayProfile] Applied remote mode: Dell(\(dell.name)) 0° 1280x720 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 1280×720 横屏镜像")
@@ -199,23 +211,35 @@ final class DisplayProfileController {
             return (false, "未找到主显示器")
         }
 
+        // Move Dock right at the start so Dock animation overlaps with display rotation & mode switch.
+        let dockChanged = setDockOrientationIfNeeded(.bottom)
+
         if isAlreadyRemoteMirroredPortrait(dellID: dell.id, otherIDs: others.map(\.id)) {
-            let dockChanged = setDockOrientationIfNeeded(.bottom)
             if dockChanged {
-                Thread.sleep(forTimeInterval: 0.30)
-                guard generation == activeGeneration else { return (false, "已取消") }
+                guard waitForVisibleFrameReady(
+                    displayID: dell.id,
+                    expectedLandscape: false,
+                    dockTarget: .bottom,
+                    maxWait: 0.30,
+                    generation: generation
+                ) else { return (false, "已取消") }
             }
             fitFocusedWindow(.maximize, on: dell.id)
             print("[DisplayProfile] Already in remote 720x1280 HiDPI portrait mirrored mode; skipping.")
             return (true, "显示器已是远程 720×1280 竖屏镜像")
         }
 
-        // Step 1: Stop existing mirroring before rotating displays so orientation applies cleanly.
-        let hasMirrored = displays.contains { CGDisplayIsInMirrorSet($0.id) != 0 }
-        if hasMirrored {
+        // Step 1: Only unmirror upfront if mirrored to the wrong master; if already mirrored to Dell,
+        // try rotating in-place first (saves ~350ms WindowServer topology rebuild) and fall back to unmirroring if needed.
+        let wrongMaster = displays.contains { d in
+            let master = CGDisplayMirrorsDisplay(d.id)
+            return master != kCGNullDirectDisplay && master != dell.id
+        }
+        if wrongMaster {
             stopAllMirroring(displayIDs: displays.map(\.id))
-            Thread.sleep(forTimeInterval: 0.35)
-            guard generation == activeGeneration else { return (false, "已取消") }
+            guard waitForUnmirror(displayIDs: displays.map(\.id), maxWait: 0.30, generation: generation) else {
+                return (false, "已取消")
+            }
         }
 
         // Step 2: Rotate Dell (and any secondary displays before mirroring) to 90° portrait.
@@ -225,16 +249,34 @@ final class DisplayProfileController {
                 rotatedAny = true
             }
         }
+
+        var targetMode: CGDisplayMode?
         if rotatedAny {
-            Thread.sleep(forTimeInterval: 0.45)
-            guard generation == activeGeneration else { return (false, "已取消") }
+            guard let polled = waitForDisplayMode(maxWait: 0.55, generation: generation, finder: {
+                self.findBestPortrait720pMode(displayID: dell.id)
+            }) else {
+                return (false, "已取消")
+            }
+            targetMode = polled
+        } else {
+            targetMode = findBestPortrait720pMode(displayID: dell.id)
         }
 
-        var targetMode = findBestPortrait720pMode(displayID: dell.id)
-        if targetMode == nil {
-            Thread.sleep(forTimeInterval: 0.35)
-            guard generation == activeGeneration else { return (false, "已取消") }
-            targetMode = findBestPortrait720pMode(displayID: dell.id)
+        // Fallback: if portrait mode wasn't exposed while mirrored, unmirror, rotate, and retry once.
+        if targetMode == nil && displays.contains(where: { CGDisplayIsInMirrorSet($0.id) != 0 }) {
+            stopAllMirroring(displayIDs: displays.map(\.id))
+            guard waitForUnmirror(displayIDs: displays.map(\.id), maxWait: 0.30, generation: generation) else {
+                return (false, "已取消")
+            }
+            for targetID in [dell.id] + others.map(\.id) {
+                _ = setOrientationIfNeeded(displayID: targetID, degrees: 90)
+            }
+            guard let polled = waitForDisplayMode(maxWait: 0.55, generation: generation, finder: {
+                self.findBestPortrait720pMode(displayID: dell.id)
+            }) else {
+                return (false, "已取消")
+            }
+            targetMode = polled
         }
 
         // Step 3: Set Dell as primary (0,0), mirror others onto Dell, and switch Dell to 720×1280 HiDPI (1440×2560).
@@ -262,8 +304,7 @@ final class DisplayProfileController {
         }
 
         // Verify mirror set kept the portrait 720p HiDPI mode; re-apply once if overridden by macOS.
-        Thread.sleep(forTimeInterval: 0.30)
-        guard generation == activeGeneration else { return (false, "已取消") }
+        guard sleepCancellable(0.06, generation: generation) else { return (false, "已取消") }
         if let desired = targetMode,
            !isModeMatching(displayID: dell.id, logicalW: desired.width, logicalH: desired.height, pixelW: desired.pixelWidth, pixelH: desired.pixelHeight) {
             if let retryMode = findBestPortrait720pMode(displayID: dell.id) {
@@ -275,9 +316,13 @@ final class DisplayProfileController {
             }
         }
 
-        _ = setDockOrientationIfNeeded(.bottom)
-        Thread.sleep(forTimeInterval: 0.35)
-        guard generation == activeGeneration else { return (false, "已取消") }
+        guard waitForVisibleFrameReady(
+            displayID: dell.id,
+            expectedLandscape: false,
+            dockTarget: .bottom,
+            maxWait: 0.25,
+            generation: generation
+        ) else { return (false, "已取消") }
         fitFocusedWindow(.maximize, on: dell.id)
         print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° 720x1280 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 720×1280 竖屏镜像")
@@ -452,6 +497,108 @@ final class DisplayProfileController {
             $0.width == logicalWidth && $0.height == logicalHeight
         }
         return anyLogical.max(by: { $0.refreshRate < $1.refreshRate })
+    }
+
+    // MARK: - Fast Polling Helpers
+
+    private func sleepCancellable(_ duration: TimeInterval, generation: UInt64) -> Bool {
+        let deadline = CFAbsoluteTimeGetCurrent() + duration
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            guard generation == activeGeneration else { return false }
+            let remaining = deadline - CFAbsoluteTimeGetCurrent()
+            if remaining > 0 {
+                Thread.sleep(forTimeInterval: min(0.02, remaining))
+            }
+        }
+        return generation == activeGeneration
+    }
+
+    private func waitForUnmirror(displayIDs: [CGDirectDisplayID], maxWait: TimeInterval, generation: UInt64) -> Bool {
+        let deadline = CFAbsoluteTimeGetCurrent() + maxWait
+        while true {
+            guard generation == activeGeneration else { return false }
+            let anyMirrored = displayIDs.contains { CGDisplayIsInMirrorSet($0) != 0 }
+            if !anyMirrored || CFAbsoluteTimeGetCurrent() >= deadline {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    /// Polls until the expected display mode becomes available after an orientation change.
+    /// Returns nil ONLY if cancelled by a newer generation; returns `.some(nil)` if timed out without finding a mode.
+    private func waitForDisplayMode(
+        maxWait: TimeInterval,
+        generation: UInt64,
+        finder: () -> CGDisplayMode?
+    ) -> CGDisplayMode?? {
+        let deadline = CFAbsoluteTimeGetCurrent() + maxWait
+        while true {
+            guard generation == activeGeneration else { return nil }
+            if let mode = finder() {
+                return .some(mode)
+            }
+            if CFAbsoluteTimeGetCurrent() >= deadline {
+                return .some(nil)
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    private func isDockAutoHidden() -> Bool {
+        typealias GetAutoHideFn = @convention(c) () -> Bool
+        if let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+           let sym = dlsym(handle, "CoreDockGetAutoHideEnabled") {
+            let fn = unsafeBitCast(sym, to: GetAutoHideFn.self)
+            return fn()
+        }
+        return false
+    }
+
+    /// Waits briefly until AppKit's NSScreen.visibleFrame reflects the new display orientation and Dock edge.
+    private func waitForVisibleFrameReady(
+        displayID: CGDirectDisplayID,
+        expectedLandscape: Bool,
+        dockTarget: DockOrientation,
+        maxWait: TimeInterval,
+        generation: UInt64
+    ) -> Bool {
+        let autoHidden = isDockAutoHidden()
+        let deadline = CFAbsoluteTimeGetCurrent() + maxWait
+        while true {
+            guard generation == activeGeneration else { return false }
+            let ready: Bool = DispatchQueue.main.sync {
+                let screens = NSScreen.screens
+                let key = NSDeviceDescriptionKey("NSScreenNumber")
+                guard let screen = screens.first(where: {
+                    ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+                }) ?? screens.first(where: { $0.frame.origin == .zero }) ?? screens.first else {
+                    return false
+                }
+                let frame = screen.frame
+                let vis = screen.visibleFrame
+                guard frame.width > 0, frame.height > 0, vis.width > 0, vis.height > 0 else { return false }
+                let isLandscape = frame.width >= frame.height
+                if isLandscape != expectedLandscape {
+                    return false
+                }
+                if autoHidden {
+                    return true
+                }
+                switch dockTarget {
+                case .right:
+                    return (frame.maxX - vis.maxX) >= 16.0
+                case .left:
+                    return (vis.minX - frame.minX) >= 16.0
+                case .bottom:
+                    return (vis.minY - frame.minY) >= 16.0
+                }
+            }
+            if ready || CFAbsoluteTimeGetCurrent() >= deadline {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
     }
 
     // MARK: - Dock Position (Landscape -> Right, Portrait -> Bottom)

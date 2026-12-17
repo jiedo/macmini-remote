@@ -96,6 +96,7 @@ struct Index {
   @State autoHdEnabled: boolean = true;
   @State roiActive: boolean = false;
   @State h264HasFrame: boolean = false;
+  @State displayTransitioning: boolean = false;
   // 0 = none visible (show base), ROI_SLOT_A (4) = ROI buffer A visible, ROI_SLOT_B (5) = ROI buffer B visible
   @State activeRoiSlot: number = 0;
   @State roiADisplayIndex: number = 0;
@@ -171,6 +172,9 @@ struct Index {
   private h264RoiASurfaceReady: boolean = false;
   private h264RoiBSurfaceReady: boolean = false;
   private h264RoiGen: number = 0;
+  private baseFrameGen: number = 0;
+  private awaitingProfileAck: boolean = false;
+  private displayTransitionTimer: number = -1;
   private pendingRoiSlot: number = 0;
   private lastRequestedRoi: RoiRect | null = null;
   private roiDebounceTimer: number = -1;
@@ -201,6 +205,9 @@ struct Index {
       if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
         if (!this.h264HasFrame) {
           this.h264HasFrame = true;
+        }
+        if (this.displayTransitioning && !this.awaitingProfileAck && generation === this.baseFrameGen) {
+          this.finishDisplayTransition();
         }
       } else if (slot === ROI_SLOT_A || slot === ROI_SLOT_B) {
         if (slot === this.pendingRoiSlot && generation === this.h264RoiGen
@@ -279,6 +286,7 @@ struct Index {
         this.hostSummary = '';
         this.hasPermissionWarn = false;
         this.h264HasFrame = false;
+        this.finishDisplayTransition();
         this.activeRoiSlot = 0;
         this.pendingRoiSlot = 0;
         this.h264RoiGen += 1;
@@ -309,8 +317,14 @@ struct Index {
         this.privacyCurtainOn = enabled;
       },
       onDisplayProfileState: (ok: boolean, message: string) => {
-        if (!ok && message.length > 0) {
-          this.statusText = message;
+        if (!ok) {
+          this.finishDisplayTransition();
+          if (message.length > 0) {
+            this.statusText = message;
+          }
+        } else if (this.awaitingProfileAck) {
+          this.awaitingProfileAck = false;
+          this.baseFrameGen += 1;
         }
       },
       onHello: (info: ServerHelloMessage) => {
@@ -335,6 +349,7 @@ struct Index {
           const targetProfile = this.preferredDisplayProfileForViewport();
           this.activeDisplayProfile = targetProfile;
           this.applyStreamPresetState(HD_STREAM_PRESET);
+          this.beginDisplayTransition(true, 2500);
           this.client?.sendApplyDisplayProfile(targetProfile);
         }
         const bh = info.blackholeFound ? (info.blackholeName ?? 'BlackHole 2ch') : '未检测到 BlackHole';
@@ -363,6 +378,17 @@ struct Index {
         if (this.initialDesktopPending || prevDisplayCount !== this.displays.length
           || prevDesktopW !== this.desktopWidth
           || prevDesktopH !== this.desktopHeight) {
+          const geometryChanged = !this.initialDesktopPending
+            && (prevDisplayCount !== this.displays.length
+              || prevDesktopW !== this.desktopWidth
+              || prevDesktopH !== this.desktopHeight);
+          if (geometryChanged) {
+            if (!this.displayTransitioning) {
+              this.beginDisplayTransition(false, 1500);
+            } else if (!this.awaitingProfileAck) {
+              this.baseFrameGen += 1;
+            }
+          }
           this.input.stopPanInertia();
           this.disableRoiOverlay();
           this.screenScale = 1.0;
@@ -372,10 +398,12 @@ struct Index {
             this.screenScale
           );
           this.initialDesktopPending = false;
-          for (let i = 0; i < this.displays.length; i++) {
-            const slot = this.displays[i].index;
-            if (slot >= 0 && slot < MAX_DISPLAY_SLOTS && this.displaySurfaceReady[slot]) {
-              this.client?.sendRequestKeyFrame(slot);
+          if (!this.awaitingProfileAck) {
+            for (let i = 0; i < this.displays.length; i++) {
+              const slot = this.displays[i].index;
+              if (slot >= 0 && slot < MAX_DISPLAY_SLOTS && this.displaySurfaceReady[slot]) {
+                this.client?.sendRequestKeyFrame(slot);
+              }
             }
           }
         }
@@ -403,7 +431,18 @@ struct Index {
         if (displayIndex < 0 || displayIndex >= MAX_DISPLAY_SLOTS || !this.displaySurfaceReady[displayIndex]) {
           return;
         }
-        const decoded = h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, 0);
+        if (this.displayTransitioning) {
+          // Drop stale pre-switch frames while waiting for server profile ack or mismatched orientation frames
+          if (this.awaitingProfileAck) {
+            return;
+          }
+          const targetDisp = this.getDisplayByIndex(displayIndex);
+          if ((targetDisp.width >= targetDisp.height) !== (width >= height)) {
+            return;
+          }
+        }
+        const gen = this.baseFrameGen;
+        const decoded = h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, gen);
         if (decoded) {
           if (!this.roiActive && this.activeRoiSlot !== 0) {
             this.activeRoiSlot = 0;
@@ -503,6 +542,7 @@ struct Index {
     this.unlockToken += 1;
     this.unlockingScreen = false;
     this.clearRoiDebounce();
+    this.finishDisplayTransition();
     this.stopAllAudio();
     this.activeViaSsh = false;
     this.sshConnecting = false;
@@ -1060,15 +1100,47 @@ struct Index {
     }
   }
 
+  private clearDisplayTransitionTimer(): void {
+    if (this.displayTransitionTimer >= 0) {
+      clearTimeout(this.displayTransitionTimer);
+      this.displayTransitionTimer = -1;
+    }
+  }
+
+  private beginDisplayTransition(awaitProfileAck: boolean, timeoutMs: number = 2500): void {
+    this.clearDisplayTransitionTimer();
+    this.displayTransitioning = true;
+    this.awaitingProfileAck = awaitProfileAck;
+    this.baseFrameGen += 1;
+    this.displayTransitionTimer = setTimeout(() => {
+      this.displayTransitionTimer = -1;
+      this.awaitingProfileAck = false;
+      this.displayTransitioning = false;
+    }, timeoutMs);
+  }
+
+  private finishDisplayTransition(): void {
+    this.clearDisplayTransitionTimer();
+    this.awaitingProfileAck = false;
+    this.displayTransitioning = false;
+  }
+
   private applyDisplayProfile(profile: string): void {
     if (!this.isConnected) {
       return;
     }
     this.hasAppliedAutoDisplayProfileForSession = true;
     this.activeDisplayProfile = profile;
+    this.beginDisplayTransition(true, 2500);
     if (profile === 'remote_mirrored_720p' || profile === 'remote_mirrored_720p_portrait') {
+      const presetChanged = this.streamMode !== HD_STREAM_PRESET.id
+        || this.streamWidth !== HD_STREAM_PRESET.width
+        || this.streamFps !== HD_STREAM_PRESET.fps
+        || Math.abs(this.streamQuality - HD_STREAM_PRESET.quality) > 0.001;
       this.applyStreamPresetState(HD_STREAM_PRESET);
-      this.syncStreamConfig();
+      if (presetChanged) {
+        this.syncStreamConfig();
+      }
     }
     this.client?.sendApplyDisplayProfile(profile);
   }
@@ -1442,6 +1514,7 @@ struct Index {
         }
         .width(this.getDrawWidth())
         .height(this.getDrawHeight())
+        .opacity(this.displayTransitioning ? 0 : 1)
         .hitTestBehavior(HitTestMode.None)
         .scale({ x: this.screenScale, y: this.screenScale })
         .translate({ x: this.screenOffsetX, y: this.screenOffsetY })

@@ -24,6 +24,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
     private var appliedRoiRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var sendVideo = false
     private var sendAudio = false
+    private var videoPaused = false
     private var isRunning = false
     private var isReconfiguring = false
     private var lastFrameTime: CFTimeInterval = 0
@@ -53,6 +54,18 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         h264Encoder.requestKeyFrame()
     }
 
+    func setVideoPaused(_ paused: Bool) {
+        stateLock.withLock {
+            videoPaused = paused
+        }
+    }
+
+    func beginReconfigure() {
+        stateLock.withLock {
+            isReconfiguring = true
+        }
+    }
+
     func resetEncoderState() {
         h264Encoder.invalidate()
         stateLock.withLock {
@@ -72,7 +85,8 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         wantRoi: Bool,
         roiRect: CGRect,
         baseQuality: CGFloat,
-        captureCursor: Bool
+        captureCursor: Bool,
+        videoPaused: Bool = false
     ) async throws {
         stateLock.withLock {
             sendVideo = captureVideo
@@ -176,6 +190,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                     appliedHeight = scaledH
                     appliedFPS = fps
                     lastFrameTime = 0
+                    self.videoPaused = videoPaused
                     isReconfiguring = false
                 }
             } catch {
@@ -204,6 +219,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
             appliedHeight = scaledH
             appliedFPS = fps
             lastFrameTime = 0
+            self.videoPaused = videoPaused
             isReconfiguring = false
         }
 
@@ -250,7 +266,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                 return
             }
             stateLock.lock()
-            if !sendVideo || isReconfiguring {
+            if !sendVideo || isReconfiguring || videoPaused {
                 stateLock.unlock()
                 return
             }
@@ -320,6 +336,7 @@ final class ScreenAudioStreamer {
     private var streamQuality: CGFloat = 0.50
     private var sendVideo = false
     private var sendAudio = false
+    private var videoPaused = false
     private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
     private var showsCursor: Bool = false
@@ -339,10 +356,29 @@ final class ScreenAudioStreamer {
         }
     }
 
-    /// Rebuilds encoder state and reconfigures/restarts capture streams after macOS wakes from display sleep.
-    func recoverAfterDisplayWake() {
-        guard sendVideo || sendAudio else { return }
+    func setVideoPaused(_ paused: Bool) {
+        videoPaused = paused
         for session in sessions.values {
+            session.setVideoPaused(paused)
+        }
+    }
+
+    /// Rebuilds encoder state and reconfigures/restarts capture streams after macOS wakes from display sleep
+    /// or finishes a display profile switch.
+    func recoverAfterDisplayWake(unpauseVideo: Bool = false) {
+        if unpauseVideo {
+            videoPaused = false
+        }
+        guard sendVideo || sendAudio else {
+            if unpauseVideo {
+                for session in sessions.values {
+                    session.setVideoPaused(false)
+                }
+            }
+            return
+        }
+        for session in sessions.values {
+            session.beginReconfigure()
             session.resetEncoderState()
         }
         scheduleReconfigure()
@@ -383,6 +419,7 @@ final class ScreenAudioStreamer {
     }
 
     func resetState() {
+        videoPaused = false
         roiActive = false
         roiDisplayIndex = 0
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -396,7 +433,14 @@ final class ScreenAudioStreamer {
         }
     }
 
-    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil) {
+    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil, unpauseVideo: Bool = false) {
+        if unpauseVideo {
+            for session in sessions.values {
+                session.beginReconfigure()
+                session.resetEncoderState()
+            }
+            videoPaused = false
+        }
         sendVideo = screen
         sendAudio = downlinkAudio
         streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
@@ -438,6 +482,7 @@ final class ScreenAudioStreamer {
         let baseQuality = streamQuality
         let captureCursor = showsCursor
         let shouldExcludeSelf = excludeSelfApp
+        let isVideoPaused = videoPaused
         reconfigureTask = Task { [weak self] in
             guard let self, !Task.isCancelled else {
                 onComplete?()
@@ -453,7 +498,8 @@ final class ScreenAudioStreamer {
                 roiRect: roiRect,
                 baseQuality: baseQuality,
                 captureCursor: captureCursor,
-                excludeSelfApp: shouldExcludeSelf
+                excludeSelfApp: shouldExcludeSelf,
+                videoPaused: isVideoPaused
             )
             onComplete?()
         }
@@ -469,7 +515,8 @@ final class ScreenAudioStreamer {
         roiRect: CGRect,
         baseQuality: CGFloat,
         captureCursor: Bool,
-        excludeSelfApp: Bool
+        excludeSelfApp: Bool,
+        videoPaused: Bool
     ) async {
         do {
             // Use onScreenWindowsOnly: false so this menu-bar app is always discoverable in applications/windows
@@ -564,7 +611,8 @@ final class ScreenAudioStreamer {
                         wantRoi: sessionWantRoi,
                         roiRect: sessionWantRoi ? roiRect : CGRect(x: 0, y: 0, width: 1, height: 1),
                         baseQuality: baseQuality,
-                        captureCursor: captureCursor
+                        captureCursor: captureCursor,
+                        videoPaused: videoPaused
                     )
                 } catch {
                     if !Task.isCancelled {

@@ -27,6 +27,8 @@ final class RemoteServer {
     private let displayWakeController = DisplayWakeController()
     private var wakeRecoveryWorkItem: DispatchWorkItem?
     private var lastSentDisplaySignature: String = ""
+    private var activeDisplayProfileTransitions: Int = 0
+    private var pendingStreamConfigSync = false
 
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
@@ -103,12 +105,17 @@ final class RemoteServer {
         displays.map { "\($0.id):\($0.x),\($0.y),\($0.width)x\($0.height)" }.joined(separator: "|")
     }
 
-    private func scheduleDisplayWakeRecovery(forceRecoverStream: Bool) {
+    private func scheduleDisplayWakeRecovery(forceRecoverStream: Bool, delay: TimeInterval = 0.35) {
         queue.async { [weak self] in
             guard let self else { return }
+            // Suppress intermediate display reconfiguration events while an explicit display profile switch is in progress.
+            if self.activeDisplayProfileTransitions > 0 {
+                return
+            }
             self.wakeRecoveryWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self] in
+            let performRecovery = { [weak self] in
                 guard let self,
+                      self.activeDisplayProfileTransitions == 0,
                       let conn = self.activeConnection,
                       self.isClientConnected else { return }
 
@@ -116,12 +123,18 @@ final class RemoteServer {
                 let signature = self.displayTopologySignature(displays)
                 let topologyChanged = (signature != self.lastSentDisplaySignature)
 
-                if topologyChanged {
+                if topologyChanged || forceRecoverStream {
                     self.sendHello(to: conn)
                 }
 
-                guard (forceRecoverStream || topologyChanged),
-                      (self.clientWantsScreen || self.clientWantsDownlinkAudio) else { return }
+                let needsConfigSync = self.pendingStreamConfigSync
+                self.pendingStreamConfigSync = false
+
+                guard (forceRecoverStream || topologyChanged || needsConfigSync),
+                      (self.clientWantsScreen || self.clientWantsDownlinkAudio) else {
+                    self.streamer.setVideoPaused(false)
+                    return
+                }
                 if self.clientWantsScreen {
                     self.sendLock.withLock {
                         for idx in 0..<ScreenAudioStreamer.maxDisplays {
@@ -129,11 +142,29 @@ final class RemoteServer {
                         }
                     }
                 }
-                self.streamer.recoverAfterDisplayWake()
+                if needsConfigSync {
+                    self.streamer.updateConfig(
+                        screen: self.clientWantsScreen,
+                        downlinkAudio: self.clientWantsDownlinkAudio,
+                        fps: self.streamFPS,
+                        quality: self.streamQuality,
+                        width: self.streamWidth,
+                        showsCursor: self.clientShowsCursor,
+                        unpauseVideo: true
+                    )
+                } else {
+                    self.streamer.recoverAfterDisplayWake(unpauseVideo: true)
+                }
             }
+            if delay <= 0 {
+                self.wakeRecoveryWorkItem = nil
+                performRecovery()
+                return
+            }
+            let item = DispatchWorkItem(block: performRecovery)
             self.wakeRecoveryWorkItem = item
             // Give WindowServer a brief moment to bring displays online after wake / link training
-            self.queue.asyncAfter(deadline: .now() + 0.35, execute: item)
+            self.queue.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
@@ -183,6 +214,9 @@ final class RemoteServer {
     func stop() {
         wakeRecoveryWorkItem?.cancel()
         wakeRecoveryWorkItem = nil
+        activeDisplayProfileTransitions = 0
+        pendingStreamConfigSync = false
+        streamer.setVideoPaused(false)
         displayWakeController.release()
         privacyCurtain.setEnabled(false)
         inputController.releaseAllInputs()
@@ -224,6 +258,8 @@ final class RemoteServer {
                     self.clientShowsCursor = false
                     self.wakeRecoveryWorkItem?.cancel()
                     self.wakeRecoveryWorkItem = nil
+                    self.activeDisplayProfileTransitions = 0
+                    self.pendingStreamConfigSync = false
                     self.displayWakeController.release()
                     self.sendLock.withLock {
                         self.videoInFlightCount = 0
@@ -337,25 +373,49 @@ final class RemoteServer {
         case "stream_config":
             let screen = json["screen"] as? Bool ?? false
             let downlinkAudio = json["downlinkAudio"] as? Bool ?? false
+            var nextWidth = streamWidth
             if let reqWidth = json["width"] as? Int {
-                streamWidth = min(max(reqWidth, 320), ScreenAudioStreamer.maxStreamWidth)
+                nextWidth = min(max(reqWidth, 320), ScreenAudioStreamer.maxStreamWidth)
             } else if let reqWidthD = json["width"] as? Double {
-                streamWidth = min(max(Int(reqWidthD), 320), ScreenAudioStreamer.maxStreamWidth)
+                nextWidth = min(max(Int(reqWidthD), 320), ScreenAudioStreamer.maxStreamWidth)
             }
+            var nextFPS = streamFPS
             if let reqFPS = json["fps"] as? Int {
-                streamFPS = min(max(reqFPS, 1), 30)
+                nextFPS = min(max(reqFPS, 1), 30)
             } else if let reqFPSD = json["fps"] as? Double {
-                streamFPS = min(max(Int(reqFPSD), 1), 30)
+                nextFPS = min(max(Int(reqFPSD), 1), 30)
             }
+            var nextQuality = streamQuality
             if let reqQuality = json["quality"] as? Double {
-                streamQuality = min(max(reqQuality, 0.15), 0.9)
+                nextQuality = min(max(reqQuality, 0.15), 0.9)
             }
-            if let showsCursor = json["showsCursor"] as? Bool {
-                clientShowsCursor = showsCursor
-            }
+            let nextShowsCursor = (json["showsCursor"] as? Bool) ?? clientShowsCursor
+            let configChanged = (screen != clientWantsScreen)
+                || (downlinkAudio != clientWantsDownlinkAudio)
+                || (nextWidth != streamWidth)
+                || (nextFPS != streamFPS)
+                || (abs(nextQuality - streamQuality) > 0.001)
+                || (nextShowsCursor != clientShowsCursor)
+
+            streamWidth = nextWidth
+            streamFPS = nextFPS
+            streamQuality = nextQuality
+            clientShowsCursor = nextShowsCursor
+            clientWantsScreen = screen
+            clientWantsDownlinkAudio = downlinkAudio
+            onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
+
             if screen {
                 displayWakeController.setPreventDisplaySleep(true)
                 displayWakeController.declareUserActivity(force: true)
+            }
+            // Skip redundant SCStream reconfigures (e.g. client echoing stream_config after hello).
+            guard configChanged else { return }
+            if activeDisplayProfileTransitions > 0 && (screen || downlinkAudio) {
+                pendingStreamConfigSync = true
+                return
+            }
+            if screen {
                 sendLock.withLock {
                     for idx in 0..<ScreenAudioStreamer.maxDisplays {
                         waitingForH264KeyFrame[idx] = true
@@ -363,9 +423,6 @@ final class RemoteServer {
                 }
                 streamer.requestKeyFrame()
             }
-            clientWantsScreen = screen
-            clientWantsDownlinkAudio = downlinkAudio
-            onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
             streamer.updateConfig(
                 screen: screen,
                 downlinkAudio: downlinkAudio,
@@ -404,10 +461,23 @@ final class RemoteServer {
 
         case "apply_display_profile":
             let profile = json["profile"] as? String ?? "remote_mirrored_720p"
+            guard profile == "remote_mirrored_720p" || profile == "remote_mirrored_720p_portrait" else { return }
+            activeDisplayProfileTransitions += 1
+            wakeRecoveryWorkItem?.cancel()
+            wakeRecoveryWorkItem = nil
+            // Pause video encoding/sending during multi-step display/Dock/window transition so Pad never sees
+            // intermediate topologies or stretched frames.
+            streamer.setVideoPaused(true)
             let onProfileDone: (Bool, String) -> Void = { [weak self] ok, msg in
                 guard let self else { return }
                 self.queue.async {
-                    guard let activeConn = self.activeConnection, self.isClientConnected else { return }
+                    self.activeDisplayProfileTransitions = max(0, self.activeDisplayProfileTransitions - 1)
+                    // If a newer rotation superseded this one, keep video paused until the latest transition finishes.
+                    guard self.activeDisplayProfileTransitions == 0 else { return }
+                    guard let activeConn = self.activeConnection, self.isClientConnected else {
+                        self.streamer.setVideoPaused(false)
+                        return
+                    }
                     self.sendJSON([
                         "type": "display_profile_state",
                         "profile": profile,
@@ -415,7 +485,10 @@ final class RemoteServer {
                         "message": msg
                     ], to: activeConn)
                     if ok {
-                        self.scheduleDisplayWakeRecovery(forceRecoverStream: true)
+                        // Recover immediately (0ms delay): displays, Dock, and focused window are already settled.
+                        self.scheduleDisplayWakeRecovery(forceRecoverStream: true, delay: 0)
+                    } else {
+                        self.streamer.setVideoPaused(false)
                     }
                 }
             }
