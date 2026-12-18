@@ -13,8 +13,13 @@ struct FloatingHudView: View {
     @State private var anchorY: CGFloat = -1
     @State private var dragStartAnchor: CGPoint?
 
+    static let panelHeight: CGFloat = 54
+    static let dockedTopGap: CGFloat = 4
+    static let dockedBottomMargin: CGFloat = 4
+    static let dockedVerticalClearance: CGFloat = dockedTopGap + dockedBottomMargin
+
     private let panelWidth: CGFloat = 724
-    private let panelHeight: CGFloat = 54
+    private let panelHeight: CGFloat = FloatingHudView.panelHeight
     private let tileWidth: CGFloat = 46
     private let tileHeight: CGFloat = 42
     private let hudCoordinateSpace = "FloatingHudContainer"
@@ -282,16 +287,16 @@ struct FloatingHudView: View {
 
     private func dockedPosition(containerW: CGFloat, containerH: CGFloat) -> CGPoint {
         let maxX = max(8, containerW - panelWidth - 8)
-        let maxY = max(8, containerH - panelHeight - 8)
+        let dockedMaxY = max(8, containerH - panelHeight - Self.dockedBottomMargin)
         let x = min(max((containerW - panelWidth) * 0.5, 8), maxX)
         let bottomBar = transformState.bottomBlackBarHeight
         let y: CGFloat
-        if bottomBar >= panelHeight + 8 {
+        if bottomBar >= panelHeight + Self.dockedVerticalClearance {
             y = containerH - bottomBar + (bottomBar - panelHeight) * 0.5
         } else {
-            y = maxY
+            y = dockedMaxY
         }
-        return CGPoint(x: x, y: min(max(y, 8), maxY))
+        return CGPoint(x: x, y: min(max(y, 8), dockedMaxY))
     }
 
     private func hudTile(

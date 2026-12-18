@@ -367,9 +367,13 @@ final class KVMViewportNSView: NSView {
     private func defaultPanOffsetY(for scaledH: CGFloat) -> CGFloat {
         let spareY = max(0, bounds.height - scaledH)
         guard spareY > 0 else { return 0 }
-        // Flush remote desktop to the very top (y = 0) so 100% of vertical letterbox
-        // black bar stays at the bottom for the single-row floating HUD.
-        return -spareY * 0.5
+        // Reserve just enough bottom black bar for the single-row floating HUD
+        // (panelHeight + snug top/bottom clearance) and shift the remote desktop
+        // downward with the remaining vertical space (capped at vertical centering)
+        // so it isn't flush against the top edge while staying snug above the HUD.
+        let reservedBottomBar = FloatingHudView.panelHeight + FloatingHudView.dockedVerticalClearance
+        let topInset = min(max(0, spareY - reservedBottomBar), spareY * 0.5)
+        return -spareY * 0.5 + topInset
     }
 
     private func clampPanOffset() {
