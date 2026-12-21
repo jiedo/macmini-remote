@@ -709,7 +709,8 @@ export class G9N9NBleInspector {
       const rawPred = (bytes[4] << 8) | bytes[5];
       const predictor = rawPred >= 0x8000 ? rawPred - 0x10000 : rawPred;
       const stepIndex = bytes[6];
-      this.atvvDecoder.synchronize(predictor, stepIndex);
+      const ignoreZeroAfterFirstSync = this.isGoogleRemote() && this.atvvVersion === 0x0100;
+      this.atvvDecoder.synchronize(predictor, stepIndex, ignoreZeroAfterFirstSync);
       return;
     }
 
@@ -808,6 +809,11 @@ export class G9N9NBleInspector {
     } else {
       this.info.batchHint = `已探测 ${this.info.serviceCount} 个 GATT 服务 (VID=${vid} PID=${pid})`;
     }
+  }
+
+  private isGoogleRemote(): boolean {
+    return (this.info.vendorIdHex === '0x18D1' && this.info.productIdHex === '0x9450') ||
+      isGoogleRemoteName(this.info.deviceName);
   }
 
   private beginVoiceRecording(): void {

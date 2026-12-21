@@ -35,6 +35,7 @@ export class AtvvImaAdpcmDecoder {
   private precedingSample: number | null = null;
   private pendingBytes: Uint8Array = new Uint8Array(0);
   private hasPendingSync: boolean = false;
+  private hasReceivedSync: boolean = false;
   private pendingSyncPredictor: number = 0;
   private pendingSyncStepIndex: number = 0;
   private framesBeforeSync: number = 0;
@@ -47,6 +48,7 @@ export class AtvvImaAdpcmDecoder {
     this.precedingSample = null;
     this.pendingBytes = new Uint8Array(0);
     this.hasPendingSync = false;
+    this.hasReceivedSync = false;
     this.framesBeforeSync = 0;
     if (frameSize >= 1 && frameSize <= 512) {
       this.frameSize = frameSize;
@@ -59,7 +61,12 @@ export class AtvvImaAdpcmDecoder {
     }
   }
 
-  public synchronize(predictor: number, stepIndex: number): void {
+  public synchronize(predictor: number, stepIndex: number, ignoreZeroAfterFirstSync: boolean = false): void {
+    // G9N9N firmware 26.2 sends zero state every 16 frames even during speech.
+    if (ignoreZeroAfterFirstSync && this.hasReceivedSync && predictor === 0 && stepIndex === 0) {
+      return;
+    }
+    this.hasReceivedSync = true;
     this.pendingSyncPredictor = Math.min(32767, Math.max(-32768, predictor));
     this.pendingSyncStepIndex = Math.min(88, Math.max(0, stepIndex));
     this.hasPendingSync = true;
