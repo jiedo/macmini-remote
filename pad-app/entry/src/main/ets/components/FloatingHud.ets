@@ -1,6 +1,6 @@
 import { window } from '@kit.ArkUI';
 
-const HUD_EXPANDED_LONG: number = 696;
+const HUD_EXPANDED_LONG: number = 742;
 const HUD_EXPANDED_SHORT: number = 52;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_EDGE_MARGIN: number = 4;
@@ -18,6 +18,7 @@ export struct FloatingHud {
   @Prop pttPressed: boolean;
   @Prop downlinkAudioOn: boolean;
   @Prop privacyCurtainOn: boolean;
+  @Prop activeDisplayProfile: string;
   @Prop hasUnlockPassword: boolean;
   @Prop unlockingScreen: boolean;
   @Require getWindowRect: () => window.Rect | undefined = () => undefined;
@@ -25,6 +26,7 @@ export struct FloatingHud {
   @Require toggleMicLock: () => void = () => {};
   @Require toggleDownlinkAudio: () => void = () => {};
   @Require togglePrivacyCurtain: () => void = () => {};
+  @Require togglePortraitResolution: () => void = () => {};
   @Require lockRemoteScreen: () => void = () => {};
   @Require unlockRemoteScreen: () => void = () => {};
   @Require sendKey: (code: string, modifiers: string[]) => void = () => {};
@@ -160,6 +162,15 @@ export struct FloatingHud {
       .opacity(this.hasUnlockPassword ? 1 : 0.65)
       .accessibilityText('输入解锁密码')
       .onClick(() => this.unlockRemoteScreen())
+    Button(this.activeDisplayProfile === 'remote_mirrored_1080p_portrait' ? '1080' : '720', { type: ButtonType.Normal })
+      .hudButtonStyle()
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor('#F8FAFC')
+      .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_1080p_portrait' ? '#0284C7' : '#1E293B')
+      .opacity(this.isConnected ? 1 : 0.55)
+      .accessibilityText('切换720/1080竖屏')
+      .onClick(() => this.togglePortraitResolution())
     Button('⚙', { type: ButtonType.Normal })
       .hudButtonStyle()
       .fontSize(17)

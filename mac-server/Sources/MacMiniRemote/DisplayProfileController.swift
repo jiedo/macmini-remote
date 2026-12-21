@@ -5,12 +5,26 @@ import ObjectiveC
 
 /// Manages automatic display switching on Mac mini:
 /// - Remote landscape mode: Primary display @ 0° landscape 1280×720 HiDPI (2560×1440 pixels), any secondary displays mirrored.
-/// - Remote portrait mode: Primary display @ 90° portrait 720×1280 HiDPI (1440×2560 pixels), any secondary displays mirrored.
+/// - Remote portrait 720p mode: Primary display @ 90° portrait 720×1280 HiDPI (1440×2560 pixels), any secondary displays mirrored.
+/// - Remote portrait 1080p mode: Primary display @ 90° portrait 1080×1920 HiDPI (2160×3840 pixels), any secondary displays mirrored.
 final class DisplayProfileController {
     enum Mode: String {
         case unknown
         case remoteMirrored720p
         case remoteMirrored720pPortrait
+        case remoteMirrored1080pPortrait
+    }
+
+    private enum PortraitResolution {
+        case p720
+        case p1080
+
+        var logicalWidth: Int { self == .p720 ? 720 : 1080 }
+        var logicalHeight: Int { self == .p720 ? 1280 : 1920 }
+        var pixelWidth: Int { self == .p720 ? 1440 : 2160 }
+        var pixelHeight: Int { self == .p720 ? 2560 : 3840 }
+        var label: String { "\(logicalWidth)×\(logicalHeight)" }
+        var mode: Mode { self == .p720 ? .remoteMirrored720pPortrait : .remoteMirrored1080pPortrait }
     }
 
     private let queue = DispatchQueue(label: "com.macminiremote.displayprofile", qos: .userInitiated)
@@ -39,9 +53,23 @@ final class DisplayProfileController {
             guard let self else { return }
             self.activeGeneration &+= 1
             let gen = self.activeGeneration
-            let result = self.performApplyRemoteMirroredPortrait(generation: gen)
+            let result = self.performApplyRemoteMirroredPortrait(.p720, generation: gen)
             if result.0 {
                 self.currentMode = .remoteMirrored720pPortrait
+            }
+            completion?(result.0, result.1)
+        }
+    }
+
+    /// Apply remote mirrored 1080×1920 HiDPI portrait profile (idempotent: skips reconfiguration if already matched).
+    func applyRemoteMirroredPortrait1080pProfile(completion: ((Bool, String) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.activeGeneration &+= 1
+            let gen = self.activeGeneration
+            let result = self.performApplyRemoteMirroredPortrait(.p1080, generation: gen)
+            if result.0 {
+                self.currentMode = .remoteMirrored1080pPortrait
             }
             completion?(result.0, result.1)
         }
@@ -188,9 +216,18 @@ final class DisplayProfileController {
         return (true, "已切换为远程 1280×720 横屏镜像")
     }
 
-    // MARK: - Remote Portrait Mode: Primary 90° 720×1280 HiDPI (+ Secondary Mirrored if present)
+    // MARK: - Remote Portrait Mode: Primary 90° 720×1280 / 1080×1920 HiDPI (+ Secondary Mirrored if present)
 
-    private func performApplyRemoteMirroredPortrait(generation: UInt64) -> (Bool, String) {
+    private func findBestPortraitMode(_ resolution: PortraitResolution, displayID: CGDirectDisplayID) -> CGDisplayMode? {
+        switch resolution {
+        case .p720:
+            return findBestPortrait720pMode(displayID: displayID)
+        case .p1080:
+            return findBestPortrait1080pMode(displayID: displayID)
+        }
+    }
+
+    private func performApplyRemoteMirroredPortrait(_ resolution: PortraitResolution, generation: UInt64) -> (Bool, String) {
         for _ in 0..<7 {
             let online = listOnlineDisplays()
             let anyAsleep = online.contains { CGDisplayIsAsleep($0.id) != 0 }
@@ -214,7 +251,7 @@ final class DisplayProfileController {
         // Move Dock right at the start so Dock animation overlaps with display rotation & mode switch.
         let dockChanged = setDockOrientationIfNeeded(.bottom)
 
-        if isAlreadyRemoteMirroredPortrait(dellID: dell.id, otherIDs: others.map(\.id)) {
+        if isAlreadyRemoteMirroredPortrait(dellID: dell.id, otherIDs: others.map(\.id), resolution: resolution) {
             if dockChanged {
                 guard waitForVisibleFrameReady(
                     displayID: dell.id,
@@ -225,8 +262,8 @@ final class DisplayProfileController {
                 ) else { return (false, "已取消") }
             }
             fitFocusedWindow(.maximize, on: dell.id)
-            print("[DisplayProfile] Already in remote 720x1280 HiDPI portrait mirrored mode; skipping.")
-            return (true, "显示器已是远程 720×1280 竖屏镜像")
+            print("[DisplayProfile] Already in remote \(resolution.label) HiDPI portrait mirrored mode; skipping.")
+            return (true, "显示器已是远程 \(resolution.label) 竖屏镜像")
         }
 
         // Step 1: Only unmirror upfront if mirrored to the wrong master; if already mirrored to Dell,
@@ -253,13 +290,13 @@ final class DisplayProfileController {
         var targetMode: CGDisplayMode?
         if rotatedAny {
             guard let polled = waitForDisplayMode(maxWait: 0.55, generation: generation, finder: {
-                self.findBestPortrait720pMode(displayID: dell.id)
+                self.findBestPortraitMode(resolution, displayID: dell.id)
             }) else {
                 return (false, "已取消")
             }
             targetMode = polled
         } else {
-            targetMode = findBestPortrait720pMode(displayID: dell.id)
+            targetMode = findBestPortraitMode(resolution, displayID: dell.id)
         }
 
         // Fallback: if portrait mode wasn't exposed while mirrored, unmirror, rotate, and retry once.
@@ -272,14 +309,14 @@ final class DisplayProfileController {
                 _ = setOrientationIfNeeded(displayID: targetID, degrees: 90)
             }
             guard let polled = waitForDisplayMode(maxWait: 0.55, generation: generation, finder: {
-                self.findBestPortrait720pMode(displayID: dell.id)
+                self.findBestPortraitMode(resolution, displayID: dell.id)
             }) else {
                 return (false, "已取消")
             }
             targetMode = polled
         }
 
-        // Step 3: Set Dell as primary (0,0), mirror others onto Dell, and switch Dell to 720×1280 HiDPI (1440×2560).
+        // Step 3: Set Dell as primary (0,0), mirror others onto Dell, and switch Dell to target portrait HiDPI mode.
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
             return (false, "无法开启显示器配置事务")
@@ -294,7 +331,7 @@ final class DisplayProfileController {
         if let mode = targetMode {
             CGConfigureDisplayWithDisplayMode(config, dell.id, mode, nil)
         } else {
-            print("[DisplayProfile] Warning: 720x1280 HiDPI portrait mode not found for display \(dell.id)")
+            print("[DisplayProfile] Warning: \(resolution.label) HiDPI portrait mode not found for display \(dell.id)")
         }
 
         let err = CGCompleteDisplayConfiguration(config, .permanently)
@@ -303,11 +340,11 @@ final class DisplayProfileController {
             return (false, "应用远程竖屏配置失败 (CGError \(err.rawValue))")
         }
 
-        // Verify mirror set kept the portrait 720p HiDPI mode; re-apply once if overridden by macOS.
+        // Verify mirror set kept the portrait HiDPI mode; re-apply once if overridden by macOS.
         guard sleepCancellable(0.06, generation: generation) else { return (false, "已取消") }
         if let desired = targetMode,
            !isModeMatching(displayID: dell.id, logicalW: desired.width, logicalH: desired.height, pixelW: desired.pixelWidth, pixelH: desired.pixelHeight) {
-            if let retryMode = findBestPortrait720pMode(displayID: dell.id) {
+            if let retryMode = findBestPortraitMode(resolution, displayID: dell.id) {
                 var retryCfg: CGDisplayConfigRef?
                 if CGBeginDisplayConfiguration(&retryCfg) == .success, let cfg = retryCfg {
                     CGConfigureDisplayWithDisplayMode(cfg, dell.id, retryMode, nil)
@@ -324,8 +361,8 @@ final class DisplayProfileController {
             generation: generation
         ) else { return (false, "已取消") }
         fitFocusedWindow(.maximize, on: dell.id)
-        print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° 720x1280 HiDPI + \(others.count) mirrored.")
-        return (true, "已切换为远程 720×1280 竖屏镜像")
+        print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° \(resolution.label) HiDPI + \(others.count) mirrored.")
+        return (true, "已切换为远程 \(resolution.label) 竖屏镜像")
     }
 
     // MARK: - Display Discovery & Matching
@@ -378,12 +415,22 @@ final class DisplayProfileController {
         return true
     }
 
-    private func isAlreadyRemoteMirroredPortrait(dellID: CGDirectDisplayID, otherIDs: [CGDirectDisplayID]) -> Bool {
+    private func isAlreadyRemoteMirroredPortrait(
+        dellID: CGDirectDisplayID,
+        otherIDs: [CGDirectDisplayID],
+        resolution: PortraitResolution
+    ) -> Bool {
         guard CGMainDisplayID() == dellID else { return false }
         if let orient = getOrientation(displayID: dellID), orient != 90 {
             return false
         }
-        guard isModeMatching(displayID: dellID, logicalW: 720, logicalH: 1280, pixelW: 1440, pixelH: 2560) else {
+        guard isModeMatching(
+            displayID: dellID,
+            logicalW: resolution.logicalWidth,
+            logicalH: resolution.logicalHeight,
+            pixelW: resolution.pixelWidth,
+            pixelH: resolution.pixelHeight
+        ) else {
             return false
         }
         for otherID in otherIDs {

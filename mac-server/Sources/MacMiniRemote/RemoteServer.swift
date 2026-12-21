@@ -461,7 +461,9 @@ final class RemoteServer {
 
         case "apply_display_profile":
             let profile = json["profile"] as? String ?? "remote_mirrored_720p"
-            guard profile == "remote_mirrored_720p" || profile == "remote_mirrored_720p_portrait" else { return }
+            guard profile == "remote_mirrored_720p"
+                || profile == "remote_mirrored_720p_portrait"
+                || profile == "remote_mirrored_1080p_portrait" else { return }
             activeDisplayProfileTransitions += 1
             wakeRecoveryWorkItem?.cancel()
             wakeRecoveryWorkItem = nil
@@ -496,6 +498,8 @@ final class RemoteServer {
                 displayProfile.applyRemoteMirroredProfile(completion: onProfileDone)
             } else if profile == "remote_mirrored_720p_portrait" {
                 displayProfile.applyRemoteMirroredPortraitProfile(completion: onProfileDone)
+            } else if profile == "remote_mirrored_1080p_portrait" {
+                displayProfile.applyRemoteMirroredPortrait1080pProfile(completion: onProfileDone)
             }
 
         case "lock_screen":

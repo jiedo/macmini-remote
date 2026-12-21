@@ -90,7 +90,7 @@ struct Index {
   @State privacyCurtainOn: boolean = false;
   @State autoPrivacyCurtainOnConnect: boolean = true;
   @State autoDisplayProfileOnConnect: boolean = true;
-  @State activeDisplayProfile: string = 'remote_mirrored_720p';
+  @State activeDisplayProfile: string = 'remote_mirrored_720p_portrait';
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
   @State autoHdEnabled: boolean = true;
@@ -373,7 +373,9 @@ struct Index {
           }];
         }
         this.activeDisplayProfile = this.displays.length <= 1
-          ? (this.desktopWidth >= this.desktopHeight ? 'remote_mirrored_720p' : 'remote_mirrored_720p_portrait')
+          ? (this.desktopWidth >= this.desktopHeight
+            ? 'remote_mirrored_720p'
+            : (this.desktopWidth >= 1000 ? 'remote_mirrored_1080p_portrait' : 'remote_mirrored_720p_portrait'))
           : 'local_dual_portrait';
         if (this.initialDesktopPending || prevDisplayCount !== this.displays.length
           || prevDesktopW !== this.desktopWidth
@@ -675,7 +677,7 @@ struct Index {
   }
 
   private preferredDisplayProfileForViewport(): string {
-    return this.isPortraitWindow() ? 'remote_mirrored_720p_portrait' : 'remote_mirrored_720p';
+    return 'remote_mirrored_720p_portrait';
   }
 
   focusScreenCanvas(): void {
@@ -1132,7 +1134,9 @@ struct Index {
     this.hasAppliedAutoDisplayProfileForSession = true;
     this.activeDisplayProfile = profile;
     this.beginDisplayTransition(true, 2500);
-    if (profile === 'remote_mirrored_720p' || profile === 'remote_mirrored_720p_portrait') {
+    if (profile === 'remote_mirrored_720p'
+      || profile === 'remote_mirrored_720p_portrait'
+      || profile === 'remote_mirrored_1080p_portrait') {
       const presetChanged = this.streamMode !== HD_STREAM_PRESET.id
         || this.streamWidth !== HD_STREAM_PRESET.width
         || this.streamFps !== HD_STREAM_PRESET.fps
@@ -1143,6 +1147,17 @@ struct Index {
       }
     }
     this.client?.sendApplyDisplayProfile(profile);
+  }
+
+  private togglePortraitResolution(): void {
+    if (!this.isConnected) {
+      this.statusText = '请先连接 Mac mini';
+      return;
+    }
+    const nextProfile = this.activeDisplayProfile === 'remote_mirrored_1080p_portrait'
+      ? 'remote_mirrored_720p_portrait'
+      : 'remote_mirrored_1080p_portrait';
+    this.applyDisplayProfile(nextProfile);
   }
 
   private toggleAutoPrivacyCurtainOnConnect(): void {
@@ -1853,6 +1868,7 @@ struct Index {
         pttPressed: this.pttPressed,
         downlinkAudioOn: this.downlinkAudioOn,
         privacyCurtainOn: this.privacyCurtainOn,
+        activeDisplayProfile: this.activeDisplayProfile,
         hasUnlockPassword: this.unlockPassword.length > 0,
         unlockingScreen: this.unlockingScreen,
         getWindowRect: () => this.getWindowRect(),
@@ -1860,6 +1876,7 @@ struct Index {
         toggleMicLock: () => this.toggleMicLock(),
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
+        togglePortraitResolution: () => this.togglePortraitResolution(),
         lockRemoteScreen: () => this.lockRemoteScreen(),
         unlockRemoteScreen: () => this.unlockRemoteScreen(),
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)

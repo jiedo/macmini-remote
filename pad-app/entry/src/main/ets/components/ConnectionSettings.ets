@@ -351,7 +351,7 @@ export struct ConnectionSettings {
         .borderRadius(8)
         .onClick(() => this.toggleAutoPrivacyCurtainOnConnect())
 
-      Button(this.autoDisplayProfileOnConnect ? '自动跟随横竖屏切 720p: 开' : '自动跟随横竖屏切 720p: 关')
+      Button(this.autoDisplayProfileOnConnect ? '连接时默认 720p 竖屏: 开' : '连接时默认 720p 竖屏: 关')
         .width('100%')
         .height(34)
         .fontSize(12)
@@ -379,6 +379,15 @@ export struct ConnectionSettings {
             .fontColor('#F8FAFC')
             .borderRadius(7)
             .onClick(() => this.applyDisplayProfile('remote_mirrored_720p_portrait'))
+
+          Button('竖屏 1080p')
+            .layoutWeight(1)
+            .height(30)
+            .fontSize(11)
+            .backgroundColor(this.activeDisplayProfile === 'remote_mirrored_1080p_portrait' ? '#0284C7' : '#1E293B')
+            .fontColor('#F8FAFC')
+            .borderRadius(7)
+            .onClick(() => this.applyDisplayProfile('remote_mirrored_1080p_portrait'))
         }
         .width('100%')
       }
