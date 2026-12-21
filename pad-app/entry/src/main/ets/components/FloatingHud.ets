@@ -1,6 +1,6 @@
 import { window } from '@kit.ArkUI';
 
-const HUD_EXPANDED_LONG: number = 650;
+const HUD_EXPANDED_LONG: number = 696;
 const HUD_EXPANDED_SHORT: number = 52;
 const HUD_COMPACT_SIZE: number = 48;
 const HUD_EDGE_MARGIN: number = 4;
@@ -175,6 +175,7 @@ export struct FloatingHud {
       .accessibilityText('Ctrl+D')
       .onClick(() => this.sendKey('d', ['ctrl']))
     this.HudFunctionKeyButton('Fn', 'fn')
+    this.HudFunctionKeyButton('F13', 'f13')
     this.HudFunctionKeyButton('F14', 'f14')
     Button('⌫', { type: ButtonType.Normal })
       .hudButtonStyle()
