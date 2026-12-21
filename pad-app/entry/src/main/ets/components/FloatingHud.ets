@@ -2,11 +2,11 @@ import { window } from '@kit.ArkUI';
 
 const HUD_EXPANDED_LONG: number = 742;
 const HUD_EXPANDED_SHORT: number = 52;
-const HUD_PORTRAIT_SHORT: number = 44;
-const HUD_PORTRAIT_BUTTON_WIDTH: number = 40;
-const HUD_COMPACT_SIZE: number = 44;
+const HUD_PORTRAIT_SHORT: number = 52;
+const HUD_PORTRAIT_BUTTON_WIDTH: number = 44;
+const HUD_COMPACT_SIZE: number = 48;
 const HUD_EDGE_MARGIN: number = 4;
-const HUD_PORTRAIT_EDGE_MARGIN: number = 0;
+const HUD_PORTRAIT_EDGE_MARGIN: number = 3;
 export const PORTRAIT_HUD_RESERVED_WIDTH: number = HUD_PORTRAIT_SHORT + HUD_PORTRAIT_EDGE_MARGIN;
 
 @Component
@@ -54,7 +54,7 @@ export struct FloatingHud {
     .width(this.hudButtonWidth())
     .height(42)
     .padding(0)
-    .borderRadius(this.isPortrait ? 9 : 10)
+    .borderRadius(10)
   }
 
   private onBlackBarSideChange(): void {
@@ -207,7 +207,7 @@ export struct FloatingHud {
       .width(this.isPortrait ? HUD_PORTRAIT_BUTTON_WIDTH : 88)
       .height(this.isPortrait ? 88 : 42)
       .padding(0)
-      .borderRadius(this.isPortrait ? 9 : 10)
+      .borderRadius(10)
       .fontSize(17)
       .fontWeight(FontWeight.Medium)
       .fontColor('#FFFFFF')
@@ -218,7 +218,7 @@ export struct FloatingHud {
       Circle({ width: 7, height: 7 })
         .fill(this.isConnected ? '#22C55E' : '#F59E0B')
       Text(this.isConnected ? `↓${this.downloadRate}` : this.statusText)
-        .fontSize(this.isPortrait ? 9 : 10)
+        .fontSize(10)
         .fontColor('#E2E8F0')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -227,7 +227,7 @@ export struct FloatingHud {
     .height(42)
     .justifyContent(FlexAlign.Center)
     .backgroundColor(this.activePopover === 'connection' ? '#2563EB' : '#1E293B')
-    .borderRadius(this.isPortrait ? 9 : 10)
+    .borderRadius(10)
     .onClick(() => this.togglePopover('connection'))
     Text('−')
       .width(this.hudButtonWidth())
@@ -251,7 +251,7 @@ export struct FloatingHud {
       .alignItems(HorizontalAlign.Center)
       .backgroundColor('#0F172A')
       .border({ width: 1, color: '#334155' })
-      .borderRadius(11)
+      .borderRadius(14)
       .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
     } else {
       Row({ space: 4 }) {

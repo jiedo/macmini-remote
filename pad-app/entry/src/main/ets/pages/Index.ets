@@ -61,11 +61,11 @@ const ROI_SLOT_B: number = 5;
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 const LANDSCAPE_TOP_LETTERBOX_RATIO: number = 0.85;
-// In portrait mode, allow modest vertical overscan into macOS menu bar & Dock margins
-// so the remote desktop fills more width beside the vertical FloatingHud while staying at logical scale 1.0.
-const PORTRAIT_MAX_VERTICAL_OVERSCAN: number = 1.07;
-// Split vertical overscan ~35% top (menu bar) / ~65% bottom (Dock margin).
-const PORTRAIT_OVERSCAN_TOP_SHARE: number = 0.35;
+// In portrait mode, allow a slight vertical overscan (~1.2%) into macOS menu bar top edge & bottom Dock padding
+// so the remote desktop maximizes usable size while keeping menu bar text and Dock icons intact at logical scale 1.0.
+const PORTRAIT_MAX_VERTICAL_OVERSCAN: number = 1.012;
+// Allocate ~30% to top menu bar edge (~0.36%) and ~70% to bottom Dock padding (~0.84%).
+const PORTRAIT_OVERSCAN_TOP_SHARE: number = 0.30;
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
