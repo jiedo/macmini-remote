@@ -1867,6 +1867,22 @@ struct Index {
 
   // ==================== Popover Panels ====================
 
+  private settingsPanelMaxWidth(): number {
+    if (this.screenViewWidth <= 1) {
+      return 640;
+    }
+    const ratio = this.isPortraitViewport() ? 0.84 : 0.62;
+    return Math.max(540, Math.min(760, Math.round(this.screenViewWidth * ratio)));
+  }
+
+  private settingsPanelMaxHeight(): number {
+    if (this.screenViewHeight <= 1) {
+      return 680;
+    }
+    const ratio = this.isPortraitViewport() ? 0.72 : 0.80;
+    return Math.max(520, Math.min(880, Math.round(this.screenViewHeight * ratio)));
+  }
+
   @Builder
   SettingsTab(name: string, label: string) {
     Button(label, { type: ButtonType.Normal })
@@ -1989,8 +2005,11 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .constraintSize({ maxWidth: 420, maxHeight: 440 })
-    .padding(14)
+    .constraintSize({
+      maxWidth: this.settingsPanelMaxWidth(),
+      maxHeight: this.settingsPanelMaxHeight()
+    })
+    .padding(16)
     .backgroundColor('#0F172A')
     .border({ width: 1, color: '#334155' })
     .borderRadius(14)
@@ -2065,7 +2084,12 @@ struct Index {
         Stack({ alignContent: Alignment.Top }) {
           this.SettingsPanel()
         }
-        .padding({ top: 32, left: 14, right: 14, bottom: 14 })
+        .padding({
+          top: this.isPortraitViewport() ? 32 : 64,
+          left: 16,
+          right: 16,
+          bottom: 16
+        })
         .width('100%')
         .height('100%')
         .hitTestBehavior(HitTestMode.None)
