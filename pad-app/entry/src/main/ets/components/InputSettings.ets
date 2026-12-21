@@ -12,6 +12,10 @@ import {
   RemoteControlConfig,
   RemoteControlProfile
 } from '../services/RemoteControlService';
+import {
+  createInitialRemoteVoiceStatus,
+  RemoteVoiceStatus
+} from '../services/RemoteVoiceService';
 
 @Component
 export struct InputSettings {
@@ -22,12 +26,18 @@ export struct InputSettings {
   @Prop @Watch('onUnlockPasswordChanged') unlockPassword: string = '';
   @Prop remoteConfig: RemoteControlConfig = createDefaultRemoteConfig();
   @Prop remoteLearnedDeviceId: number = -1;
+  @Prop remoteVoiceEnabled: boolean = true;
+  @Prop remoteVoiceGainDb: number = 6;
+  @Prop remoteVoiceStatus: RemoteVoiceStatus = createInitialRemoteVoiceStatus();
   @Require syncStreamConfig: () => void = () => {};
   @Require closeOverlays: () => void = () => {};
   @Require dismissKeyboard: () => void = () => {};
   @Require saveUnlockPassword: (password: string) => void = () => {};
   @Require onUpdateRemoteConfig: (next: RemoteControlConfig, showHud: boolean) => void = () => {};
   @Require onResetRemoteConfig: () => void = () => {};
+  @Require onToggleRemoteVoice: () => void = () => {};
+  @Require onConnectRemoteVoice: () => void = () => {};
+  @Require onCycleRemoteVoiceGain: () => void = () => {};
 
   @State private unlockPasswordDraft: string = '';
   @State private showMappingEditor: boolean = false;
@@ -91,6 +101,43 @@ export struct InputSettings {
       activeProfileId: activeId,
       profiles: nextProfiles,
     }, false);
+  }
+
+  private remoteVoiceBadgeText(): string {
+    switch (this.remoteVoiceStatus.state) {
+      case 'ready':
+        return this.remoteVoiceStatus.isSpeaking
+          ? '语音中 (Fn)'
+          : `已就绪${this.remoteVoiceStatus.deviceName.length > 0 ? ` · ${this.remoteVoiceStatus.deviceName}` : ''}`;
+      case 'connecting':
+        return '连接中...';
+      case 'no_permission':
+        return '需蓝牙权限';
+      case 'bt_off':
+        return '蓝牙未开';
+      case 'not_found':
+        return '未发现 G9N9N';
+      case 'disabled':
+        return '已关闭';
+      default:
+        return this.remoteVoiceStatus.detail || '未连接';
+    }
+  }
+
+  private remoteVoiceBadgeColor(): string {
+    if (this.remoteVoiceStatus.isSpeaking) {
+      return '#F87171';
+    }
+    if (this.remoteVoiceStatus.state === 'ready') {
+      return '#22C55E';
+    }
+    if (this.remoteVoiceStatus.state === 'connecting') {
+      return '#38BDF8';
+    }
+    if (this.remoteVoiceStatus.state === 'no_permission' || this.remoteVoiceStatus.state === 'bt_off') {
+      return '#FBBF24';
+    }
+    return '#94A3B8';
   }
 
   build() {
@@ -201,6 +248,61 @@ export struct InputSettings {
       .width('100%')
 
       Text('按遥控器 Input 键可循环切换以上模式，所有按键均为纯短按即时触发')
+        .fontSize(11)
+        .fontColor('#94A3B8')
+        .width('100%')
+
+      // ==================== Remote Voice (ATVV -> Fn for Doubao IME) ====================
+      Row() {
+        Text('遥控器语音 (豆包 Fn)')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#E2E8F0')
+        Blank()
+        Text(this.remoteVoiceBadgeText())
+          .fontSize(11)
+          .fontColor(this.remoteVoiceBadgeColor())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Row({ space: 6 }) {
+        Button(this.remoteVoiceEnabled ? '语音→Fn: 开启' : '语音→Fn: 关闭')
+          .layoutWeight(1)
+          .height(32)
+          .fontSize(12)
+          .backgroundColor(this.remoteVoiceEnabled ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(8)
+          .onClick(() => {
+            this.onToggleRemoteVoice();
+          })
+
+        Button(this.remoteVoiceStatus.state === 'ready' ? '重连语音' : '连接语音')
+          .height(32)
+          .fontSize(12)
+          .backgroundColor(this.remoteVoiceStatus.state === 'no_permission' ? '#D97706' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(8)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => {
+            this.onConnectRemoteVoice();
+          })
+
+        Button(`+${this.remoteVoiceGainDb}dB`)
+          .height(32)
+          .fontSize(12)
+          .backgroundColor('#1E293B')
+          .fontColor('#FBBF24')
+          .borderRadius(8)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => {
+            this.onCycleRemoteVoiceGain();
+          })
+      }
+      .width('100%')
+
+      Text('按住 G9N9N 语音键：自动按住 Mac Fn 键并推流遥控器麦克风到 BlackHole 2ch，松开上屏')
         .fontSize(11)
         .fontColor('#94A3B8')
         .width('100%')

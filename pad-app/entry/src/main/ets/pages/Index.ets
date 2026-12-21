@@ -15,6 +15,11 @@ import {
   RemoteControlProfile,
   RemoteControlService
 } from '../services/RemoteControlService';
+import {
+  createInitialRemoteVoiceStatus,
+  RemoteVoiceService,
+  RemoteVoiceStatus
+} from '../services/RemoteVoiceService';
 import { ScreenInputController } from '../services/ScreenInputController';
 import {
   APP_VERSION,
@@ -71,6 +76,8 @@ const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
 const UNLOCK_PASSWORD_KEY: string = 'lock_screen_unlock_password';
 const REMOTE_CONTROL_CONFIG_KEY: string = 'remote_control_config_v1';
+const REMOTE_VOICE_ENABLED_KEY: string = 'remote_voice_enabled_v1';
+const REMOTE_VOICE_GAIN_DB_KEY: string = 'remote_voice_gain_db_v1';
 
 @Entry
 @Component
@@ -144,13 +151,17 @@ struct Index {
   @State unlockingScreen: boolean = false;
   private unlockToken: number = 0;
 
-  // Remote control (pure short-press profiles)
+  // Remote control (pure short-press profiles + BLE ATVV voice -> Fn)
   @State remoteConfig: RemoteControlConfig = createDefaultRemoteConfig();
   @State remoteLearnedDeviceId: number = -1;
   @State remoteHudVisible: boolean = false;
   @State remoteHudTitle: string = '';
   @State remoteHudHint: string = '';
   private remoteHudTimer: number = -1;
+  @State remoteVoiceEnabled: boolean = true;
+  @State remoteVoiceGainDb: number = 6;
+  @State remoteVoiceStatus: RemoteVoiceStatus = createInitialRemoteVoiceStatus();
+  private remoteVoiceFnHeld: boolean = false;
 
   // Pad-controlled stream quality & bandwidth states (default to office LAN HD preset)
   @State streamMode: string = HD_STREAM_PRESET.id;
@@ -204,6 +215,7 @@ struct Index {
   private lastWindowPortrait: boolean | null = null;
   private input: ScreenInputController = new ScreenInputController(this);
   private remoteControl: RemoteControlService | null = null;
+  private remoteVoice: RemoteVoiceService | null = null;
 
   private initRemoteControl(): void {
     const host: RemoteControlHost = {
@@ -237,6 +249,35 @@ struct Index {
       }
     };
     this.remoteControl = new RemoteControlService(host);
+  }
+
+  private initRemoteVoice(): void {
+    this.remoteVoice = new RemoteVoiceService({
+      onStatusChange: (status: RemoteVoiceStatus) => {
+        this.remoteVoiceStatus = status;
+      },
+      onVoiceStart: () => {
+        if (!this.isConnected) {
+          return;
+        }
+        this.remoteVoiceFnHeld = true;
+        this.client?.sendKeyEvent('fn', true);
+      },
+      onAudioPacket: (adpcmPayload: ArrayBuffer) => {
+        if (!this.isConnected) {
+          return;
+        }
+        this.client?.sendUplinkAudio(adpcmPayload);
+      },
+      onVoiceStop: () => {
+        if (this.remoteVoiceFnHeld) {
+          this.remoteVoiceFnHeld = false;
+          if (this.isConnected) {
+            this.client?.sendKeyEvent('fn', false);
+          }
+        }
+      },
+    });
   }
 
   aboutToAppear(): void {
@@ -275,7 +316,10 @@ struct Index {
       }
     });
     this.initRemoteControl();
+    this.initRemoteVoice();
     this.loadAppPreferences();
+    this.remoteVoice?.setGainDb(this.remoteVoiceGainDb);
+    this.remoteVoice?.setEnabled(this.remoteVoiceEnabled, this.getAbilityContext());
     this.sshProfileStore = new SshProfileStore(this.getAbilityContext());
     this.sshProfileStore.load().then((profile: SshProfile) => {
       this.sshHost = profile.host;
@@ -596,7 +640,12 @@ struct Index {
     return this.remoteControl !== null ? this.remoteControl.handleBackPress() : false;
   }
 
+  onPageShow(): void {
+    this.remoteVoice?.resume(this.getAbilityContext());
+  }
+
   onPageHide(): void {
+    this.remoteVoice?.pause();
     this.input.releaseAllRemoteInputs();
     this.remoteControl?.clearHeldState();
   }
@@ -606,6 +655,9 @@ struct Index {
     this.cursorWindow?.off('windowSizeChange', this.onWindowSizeChange);
     this.cursorWindow?.off('avoidAreaChange', this.onAvoidAreaChange);
     this.cursorWindow = null;
+    this.remoteVoice?.dispose();
+    this.remoteVoice = null;
+    this.remoteVoiceFnHeld = false;
     this.input.releaseAllRemoteInputs();
     this.input.clearLongPressTimer();
     this.remoteControl?.clearHeldState();
@@ -829,6 +881,7 @@ struct Index {
   }
 
   private disconnectAll(statusLabel: string): void {
+    this.remoteVoiceFnHeld = false;
     this.input.releaseAllRemoteInputs();
     this.stopAllAudio();
     this.activeViaSsh = false;
@@ -1010,6 +1063,9 @@ struct Index {
         return;
       }
       const ok = await this.audioBridge.startCapture(this.getAbilityContext(), (adpcmPayload: ArrayBuffer) => {
+        if (this.remoteVoice?.isVoiceActive()) {
+          return;
+        }
         this.client?.sendUplinkAudio(adpcmPayload);
       });
       if (!ok) {
@@ -1063,13 +1119,70 @@ struct Index {
       const normalizedRemote = normalizeRemoteConfig(typeof savedRemoteJson === 'string' ? savedRemoteJson : '');
       this.remoteConfig = normalizedRemote;
       this.remoteControl?.setConfig(normalizedRemote);
+      const savedVoiceEnabled = this.appPrefsStore.getSync(REMOTE_VOICE_ENABLED_KEY, true);
+      this.remoteVoiceEnabled = typeof savedVoiceEnabled === 'boolean' ? savedVoiceEnabled : true;
+      const savedVoiceGain = this.appPrefsStore.getSync(REMOTE_VOICE_GAIN_DB_KEY, 6);
+      this.remoteVoiceGainDb = (savedVoiceGain === 0 || savedVoiceGain === 6 || savedVoiceGain === 12)
+        ? savedVoiceGain
+        : 6;
     } catch (_e) {
       this.autoPrivacyCurtainOnConnect = true;
       this.autoDisplayProfileOnConnect = true;
       this.unlockPassword = '';
       this.remoteConfig = createDefaultRemoteConfig();
       this.remoteControl?.setConfig(this.remoteConfig);
+      this.remoteVoiceEnabled = true;
+      this.remoteVoiceGainDb = 6;
       hilog.warn(0x0001, 'Index', 'Failed to load app preferences');
+    }
+  }
+
+  private toggleRemoteVoiceEnabled(): void {
+    const next = !this.remoteVoiceEnabled;
+    this.remoteVoiceEnabled = next;
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(REMOTE_VOICE_ENABLED_KEY, next);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush remote voice enabled');
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save remote voice enabled');
+    }
+    this.remoteVoice?.setEnabled(next, this.getAbilityContext());
+    if (next && this.remoteVoice !== null && !this.remoteVoice.hasBluetoothPermission()) {
+      this.remoteVoice.connectWithPermissionRequest(this.getAbilityContext());
+    }
+  }
+
+  private connectRemoteVoice(): void {
+    if (!this.remoteVoiceEnabled) {
+      this.toggleRemoteVoiceEnabled();
+      return;
+    }
+    this.remoteVoice?.connectWithPermissionRequest(this.getAbilityContext());
+  }
+
+  private cycleRemoteVoiceGain(): void {
+    const next = this.remoteVoiceGainDb === 0 ? 6 : (this.remoteVoiceGainDb === 6 ? 12 : 0);
+    this.remoteVoiceGainDb = next;
+    this.remoteVoice?.setGainDb(next);
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(REMOTE_VOICE_GAIN_DB_KEY, next);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush remote voice gain');
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save remote voice gain');
     }
   }
 
@@ -1974,13 +2087,19 @@ struct Index {
             unlockPassword: this.unlockPassword,
             remoteConfig: this.remoteConfig,
             remoteLearnedDeviceId: this.remoteLearnedDeviceId,
+            remoteVoiceEnabled: this.remoteVoiceEnabled,
+            remoteVoiceGainDb: this.remoteVoiceGainDb,
+            remoteVoiceStatus: this.remoteVoiceStatus,
             syncStreamConfig: () => this.syncStreamConfig(),
             closeOverlays: () => this.closeOverlays(),
             dismissKeyboard: () => this.dismissKeyboard(),
             saveUnlockPassword: (password: string) => this.saveUnlockPassword(password),
             onUpdateRemoteConfig: (next: RemoteControlConfig, showHud: boolean) =>
               this.updateRemoteConfig(next, showHud),
-            onResetRemoteConfig: () => this.resetRemoteConfig()
+            onResetRemoteConfig: () => this.resetRemoteConfig(),
+            onToggleRemoteVoice: () => this.toggleRemoteVoiceEnabled(),
+            onConnectRemoteVoice: () => this.connectRemoteVoice(),
+            onCycleRemoteVoiceGain: () => this.cycleRemoteVoiceGain()
           })
         } else {
           StreamSettings({
@@ -2054,8 +2173,48 @@ struct Index {
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
 
+      // Remote voice push-to-talk HUD pill (non-blocking, visible while holding G9N9N voice key)
+      if (this.remoteVoiceStatus.isSpeaking) {
+        Stack({ alignContent: Alignment.Top }) {
+          Column({ space: 6 }) {
+            Row({ space: 8 }) {
+              Text(this.isConnected ? '🎙 遥控器语音 · 按住 Fn' : '🎙 遥控器语音 · 未连接 Mac')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.isConnected ? '#F8FAFC' : '#FBBF24')
+              Text(`${this.remoteVoiceStatus.durationSec.toFixed(1)}s`)
+                .fontSize(12)
+                .fontColor('#94A3B8')
+                .fontFamily('monospace')
+            }
+            Stack({ alignContent: Alignment.Start }) {
+              Row()
+                .width(180)
+                .height(6)
+                .backgroundColor('#1E293B')
+                .borderRadius(3)
+              Row()
+                .width(Math.max(8, Math.round(180 * Math.max(0, Math.min(100, this.remoteVoiceStatus.levelPercent)) / 100)))
+                .height(6)
+                .backgroundColor(this.remoteVoiceStatus.levelPercent > 75 ? '#EF4444' : '#22C55E')
+                .borderRadius(3)
+            }
+            .width(180)
+            .height(6)
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#E60F172A')
+          .border({ width: 1, color: this.isConnected ? '#EF4444' : '#F59E0B' })
+          .borderRadius(12)
+          .shadow({ radius: 16, color: '#00000099', offsetX: 0, offsetY: 4 })
+        }
+        .padding({ top: 18, left: 16, right: 16 })
+        .width('100%')
+        .hitTestBehavior(HitTestMode.None)
+      }
+
       // Remote mode switch HUD pill (non-blocking, auto-hides after 1.8s)
-      if (this.remoteHudVisible) {
+      if (this.remoteHudVisible && !this.remoteVoiceStatus.isSpeaking) {
         Stack({ alignContent: Alignment.Top }) {
           Column({ space: 3 }) {
             Text(this.remoteHudTitle)
