@@ -27,6 +27,7 @@ export interface ScreenInputHost {
   clampScreenOffset(ox: number, oy: number, scale: number): void;
   isPointInsideVideoRect(px: number, py: number): boolean;
   mapScreenPoint(px: number, py: number): number[];
+  handleRemoteKeyEvent(event: KeyEvent): boolean;
 }
 
 export class ScreenInputController {
@@ -125,6 +126,10 @@ export class ScreenInputController {
     const isDown = event.type === KeyType.Down;
     const keyCode = event.keyCode;
     hilog.info(0x0002, 'KeyInput', 'keyCode=%{public}d type=%{public}d connected=%{public}s', keyCode, event.type, `${this.host.isConnected}`);
+
+    if (this.host.handleRemoteKeyEvent(event)) {
+      return true;
+    }
 
     if (!this.host.isConnected) {
       return false;

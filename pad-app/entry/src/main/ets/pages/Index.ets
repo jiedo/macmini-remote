@@ -6,6 +6,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
 import { mapCharToMacKey } from '../services/KeyMapper';
+import {
+  buildProfileHintSummary,
+  createDefaultRemoteConfig,
+  normalizeRemoteConfig,
+  RemoteControlConfig,
+  RemoteControlHost,
+  RemoteControlProfile,
+  RemoteControlService
+} from '../services/RemoteControlService';
 import { ScreenInputController } from '../services/ScreenInputController';
 import {
   APP_VERSION,
@@ -57,6 +66,7 @@ const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
 const UNLOCK_PASSWORD_KEY: string = 'lock_screen_unlock_password';
+const REMOTE_CONTROL_CONFIG_KEY: string = 'remote_control_config_v1';
 
 @Entry
 @Component
@@ -130,6 +140,14 @@ struct Index {
   @State unlockingScreen: boolean = false;
   private unlockToken: number = 0;
 
+  // Remote control (pure short-press profiles)
+  @State remoteConfig: RemoteControlConfig = createDefaultRemoteConfig();
+  @State remoteLearnedDeviceId: number = -1;
+  @State remoteHudVisible: boolean = false;
+  @State remoteHudTitle: string = '';
+  @State remoteHudHint: string = '';
+  private remoteHudTimer: number = -1;
+
   // Pad-controlled stream quality & bandwidth states (default to office LAN HD preset)
   @State streamMode: string = HD_STREAM_PRESET.id;
   @State streamWidth: number = HD_STREAM_PRESET.width;
@@ -181,6 +199,41 @@ struct Index {
   private cursorWindow: window.Window | null = null;
   private lastWindowPortrait: boolean | null = null;
   private input: ScreenInputController = new ScreenInputController(this);
+  private remoteControl: RemoteControlService | null = null;
+
+  private initRemoteControl(): void {
+    const host: RemoteControlHost = {
+      isConnected: (): boolean => this.isConnected,
+      sendKey: (code: string, modifiers: string[]): void => {
+        this.client?.sendKey(code, modifiers);
+      },
+      sendScroll: (dx: number, dy: number): void => {
+        this.client?.sendScroll(dx, dy);
+      },
+      togglePrivacyCurtain: (): void => {
+        this.togglePrivacyCurtain();
+      },
+      lockRemoteScreen: (): void => {
+        this.lockRemoteScreen();
+      },
+      togglePortraitResolution: (): void => {
+        this.togglePortraitResolution();
+      },
+      onProfileChanged: (profile: RemoteControlProfile, showHud: boolean): void => {
+        if (this.remoteControl !== null) {
+          this.remoteConfig = this.remoteControl.getConfig();
+          this.persistRemoteConfig(this.remoteConfig);
+        }
+        if (showHud) {
+          this.showRemoteModeHud(profile);
+        }
+      },
+      onRemoteDeviceLearned: (deviceId: number): void => {
+        this.remoteLearnedDeviceId = deviceId;
+      }
+    };
+    this.remoteControl = new RemoteControlService(host);
+  }
 
   aboutToAppear(): void {
     try {
@@ -217,6 +270,7 @@ struct Index {
         }
       }
     });
+    this.initRemoteControl();
     this.loadAppPreferences();
     this.sshProfileStore = new SshProfileStore(this.getAbilityContext());
     this.sshProfileStore.load().then((profile: SshProfile) => {
@@ -444,7 +498,7 @@ struct Index {
           }
         }
         const gen = this.baseFrameGen;
-        const decoded = h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, gen);
+        const decoded: boolean = Boolean(h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, gen));
         if (decoded) {
           if (!this.roiActive && this.activeRoiSlot !== 0) {
             this.activeRoiSlot = 0;
@@ -515,7 +569,7 @@ struct Index {
           this.pendingRoiSlot = targetSlot;
           h264Decoder.decodeFrame(targetSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
         } else {
-          const decoded = h264Decoder.decodeFrame(curSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
+          const decoded: boolean = Boolean(h264Decoder.decodeFrame(curSlot, annexB, isKeyFrame, width, height, this.h264RoiGen));
           if (!decoded && !isKeyFrame) {
             this.client?.sendRequestKeyFrame(displayIndex);
           }
@@ -530,8 +584,17 @@ struct Index {
     });
   }
 
+  onBackPress(): boolean {
+    if (this.activePopover.length > 0) {
+      this.closeOverlays();
+      return true;
+    }
+    return this.remoteControl !== null ? this.remoteControl.handleBackPress() : false;
+  }
+
   onPageHide(): void {
     this.input.releaseAllRemoteInputs();
+    this.remoteControl?.clearHeldState();
   }
 
   aboutToDisappear(): void {
@@ -541,6 +604,8 @@ struct Index {
     this.cursorWindow = null;
     this.input.releaseAllRemoteInputs();
     this.input.clearLongPressTimer();
+    this.remoteControl?.clearHeldState();
+    this.clearRemoteHudTimer();
     this.unlockToken += 1;
     this.unlockingScreen = false;
     this.clearRoiDebounce();
@@ -990,12 +1055,71 @@ struct Index {
       this.autoDisplayProfileOnConnect = typeof savedDisplayProfile === 'boolean' ? savedDisplayProfile : true;
       const savedUnlockPassword = this.appPrefsStore.getSync(UNLOCK_PASSWORD_KEY, '');
       this.unlockPassword = typeof savedUnlockPassword === 'string' ? savedUnlockPassword : '';
+      const savedRemoteJson = this.appPrefsStore.getSync(REMOTE_CONTROL_CONFIG_KEY, '');
+      const normalizedRemote = normalizeRemoteConfig(typeof savedRemoteJson === 'string' ? savedRemoteJson : '');
+      this.remoteConfig = normalizedRemote;
+      this.remoteControl?.setConfig(normalizedRemote);
     } catch (_e) {
       this.autoPrivacyCurtainOnConnect = true;
       this.autoDisplayProfileOnConnect = true;
       this.unlockPassword = '';
+      this.remoteConfig = createDefaultRemoteConfig();
+      this.remoteControl?.setConfig(this.remoteConfig);
       hilog.warn(0x0001, 'Index', 'Failed to load app preferences');
     }
+  }
+
+  handleRemoteKeyEvent(event: KeyEvent): boolean {
+    return this.remoteControl !== null ? this.remoteControl.handleKeyEvent(event) : false;
+  }
+
+  private persistRemoteConfig(config: RemoteControlConfig): void {
+    try {
+      if (this.appPrefsStore === null) {
+        this.appPrefsStore = preferences.getPreferencesSync(this.getAbilityContext(), {
+          name: APP_PREFERENCES_NAME
+        });
+      }
+      this.appPrefsStore.putSync(REMOTE_CONTROL_CONFIG_KEY, JSON.stringify(config));
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush remote control config');
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save remote control config');
+    }
+  }
+
+  private updateRemoteConfig(next: RemoteControlConfig, showHud: boolean): void {
+    this.remoteConfig = next;
+    this.remoteControl?.setConfig(next);
+    this.persistRemoteConfig(next);
+    if (showHud && this.remoteControl !== null) {
+      this.showRemoteModeHud(this.remoteControl.getActiveProfile());
+    }
+  }
+
+  private resetRemoteConfig(): void {
+    const defaults = createDefaultRemoteConfig();
+    this.updateRemoteConfig(defaults, true);
+    this.showToast('遥控器按键映射已恢复默认');
+  }
+
+  private clearRemoteHudTimer(): void {
+    if (this.remoteHudTimer >= 0) {
+      clearTimeout(this.remoteHudTimer);
+      this.remoteHudTimer = -1;
+    }
+  }
+
+  private showRemoteModeHud(profile: RemoteControlProfile): void {
+    this.clearRemoteHudTimer();
+    this.remoteHudTitle = `遥控模式: ${profile.name}`;
+    this.remoteHudHint = buildProfileHintSummary(profile);
+    this.remoteHudVisible = true;
+    this.remoteHudTimer = setTimeout(() => {
+      this.remoteHudTimer = -1;
+      this.remoteHudVisible = false;
+    }, 1800);
   }
 
   private showToast(message: string): void {
@@ -1808,10 +1932,15 @@ struct Index {
             swapCtrlCmd: $swapCtrlCmd,
             keyboardFocused: $keyboardFocused,
             unlockPassword: this.unlockPassword,
+            remoteConfig: this.remoteConfig,
+            remoteLearnedDeviceId: this.remoteLearnedDeviceId,
             syncStreamConfig: () => this.syncStreamConfig(),
             closeOverlays: () => this.closeOverlays(),
             dismissKeyboard: () => this.dismissKeyboard(),
-            saveUnlockPassword: (password: string) => this.saveUnlockPassword(password)
+            saveUnlockPassword: (password: string) => this.saveUnlockPassword(password),
+            onUpdateRemoteConfig: (next: RemoteControlConfig, showHud: boolean) =>
+              this.updateRemoteConfig(next, showHud),
+            onResetRemoteConfig: () => this.resetRemoteConfig()
           })
         } else {
           StreamSettings({
@@ -1881,6 +2010,31 @@ struct Index {
         unlockRemoteScreen: () => this.unlockRemoteScreen(),
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
+
+      // Remote mode switch HUD pill (non-blocking, auto-hides after 1.8s)
+      if (this.remoteHudVisible) {
+        Stack({ alignContent: Alignment.Top }) {
+          Column({ space: 3 }) {
+            Text(this.remoteHudTitle)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F8FAFC')
+            Text(this.remoteHudHint)
+              .fontSize(11)
+              .fontColor('#CBD5E1')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#E60F172A')
+          .border({ width: 1, color: '#38BDF8' })
+          .borderRadius(12)
+          .shadow({ radius: 16, color: '#00000099', offsetX: 0, offsetY: 4 })
+        }
+        .padding({ top: 18, left: 16, right: 16 })
+        .width('100%')
+        .hitTestBehavior(HitTestMode.None)
+      }
 
       // Active Popover (non-blocking: no full-screen backdrop)
       if (this.activePopover.length > 0) {
