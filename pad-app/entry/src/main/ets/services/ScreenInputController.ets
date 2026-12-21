@@ -245,11 +245,13 @@ export class ScreenInputController {
   }
 
   private canPanHorizontally(): boolean {
-    return this.host.getDrawWidth() * this.host.screenScale > this.host.screenViewWidth + 0.5;
+    return this.host.screenScale > 1.01
+      && this.host.getDrawWidth() * this.host.screenScale > this.host.screenViewWidth + 0.5;
   }
 
   private canPanVertically(): boolean {
-    return this.host.getDrawHeight() * this.host.screenScale > this.host.screenViewHeight + 0.5;
+    return this.host.screenScale > 1.01
+      && this.host.getDrawHeight() * this.host.screenScale > this.host.screenViewHeight + 0.5;
   }
 
   private routeWheel(dx: number, dy: number): void {

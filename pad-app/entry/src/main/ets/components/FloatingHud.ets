@@ -2,8 +2,12 @@ import { window } from '@kit.ArkUI';
 
 const HUD_EXPANDED_LONG: number = 742;
 const HUD_EXPANDED_SHORT: number = 52;
-const HUD_COMPACT_SIZE: number = 48;
+const HUD_PORTRAIT_SHORT: number = 44;
+const HUD_PORTRAIT_BUTTON_WIDTH: number = 40;
+const HUD_COMPACT_SIZE: number = 44;
 const HUD_EDGE_MARGIN: number = 4;
+const HUD_PORTRAIT_EDGE_MARGIN: number = 0;
+export const PORTRAIT_HUD_RESERVED_WIDTH: number = HUD_PORTRAIT_SHORT + HUD_PORTRAIT_EDGE_MARGIN;
 
 @Component
 export struct FloatingHud {
@@ -41,12 +45,16 @@ export struct FloatingHud {
   private windowWidth: number = 0;
   private windowHeight: number = 0;
 
+  private hudButtonWidth(): number {
+    return this.isPortrait ? HUD_PORTRAIT_BUTTON_WIDTH : 42;
+  }
+
   @Styles
   hudButtonStyle() {
-    .width(42)
+    .width(this.hudButtonWidth())
     .height(42)
     .padding(0)
-    .borderRadius(10)
+    .borderRadius(this.isPortrait ? 9 : 10)
   }
 
   private onBlackBarSideChange(): void {
@@ -63,8 +71,8 @@ export struct FloatingHud {
       this.hudY = HUD_EDGE_MARGIN + this.insetY();
     } else {
       this.hudX = this.portraitBlackBarSide === 'left'
-        ? HUD_EDGE_MARGIN + this.insetX()
-        : Math.max(0, this.windowWidth - HUD_COMPACT_SIZE - HUD_EDGE_MARGIN - this.insetX());
+        ? HUD_PORTRAIT_EDGE_MARGIN + this.insetX()
+        : Math.max(0, this.windowWidth - HUD_COMPACT_SIZE - HUD_PORTRAIT_EDGE_MARGIN - this.insetX());
       this.hudY = Math.max(0, (this.windowHeight - HUD_COMPACT_SIZE) / 2);
     }
   }
@@ -87,7 +95,7 @@ export struct FloatingHud {
   }
 
   private expandedWidth(): number {
-    return this.isPortrait ? HUD_EXPANDED_SHORT : HUD_EXPANDED_LONG;
+    return this.isPortrait ? HUD_PORTRAIT_SHORT : HUD_EXPANDED_LONG;
   }
 
   private expandedHeight(): number {
@@ -196,10 +204,10 @@ export struct FloatingHud {
       .accessibilityText('删除')
       .onClick(() => this.sendKey('backspace', []))
     Button('↵', { type: ButtonType.Normal })
-      .width(this.isPortrait ? 42 : 88)
+      .width(this.isPortrait ? HUD_PORTRAIT_BUTTON_WIDTH : 88)
       .height(this.isPortrait ? 88 : 42)
       .padding(0)
-      .borderRadius(10)
+      .borderRadius(this.isPortrait ? 9 : 10)
       .fontSize(17)
       .fontWeight(FontWeight.Medium)
       .fontColor('#FFFFFF')
@@ -210,19 +218,19 @@ export struct FloatingHud {
       Circle({ width: 7, height: 7 })
         .fill(this.isConnected ? '#22C55E' : '#F59E0B')
       Text(this.isConnected ? `↓${this.downloadRate}` : this.statusText)
-        .fontSize(10)
+        .fontSize(this.isPortrait ? 9 : 10)
         .fontColor('#E2E8F0')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    .width(42)
+    .width(this.hudButtonWidth())
     .height(42)
     .justifyContent(FlexAlign.Center)
     .backgroundColor(this.activePopover === 'connection' ? '#2563EB' : '#1E293B')
-    .borderRadius(10)
+    .borderRadius(this.isPortrait ? 9 : 10)
     .onClick(() => this.togglePopover('connection'))
     Text('−')
-      .width(42)
+      .width(this.hudButtonWidth())
       .height(42)
       .textAlign(TextAlign.Center)
       .fontSize(24)
@@ -237,13 +245,13 @@ export struct FloatingHud {
       Column({ space: 4 }) {
         this.ExpandedHudItems()
       }
-      .width(HUD_EXPANDED_SHORT)
+      .width(HUD_PORTRAIT_SHORT)
       .height(HUD_EXPANDED_LONG)
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
       .backgroundColor('#0F172A')
       .border({ width: 1, color: '#334155' })
-      .borderRadius(15)
+      .borderRadius(11)
       .shadow({ radius: 18, color: '#00000088', offsetX: 0, offsetY: 6 })
     } else {
       Row({ space: 4 }) {

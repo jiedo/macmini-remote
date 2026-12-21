@@ -18,6 +18,9 @@ export default class EntryAbility extends UIAbility {
     win.setWindowSystemBarEnable([]).catch((err: BusinessError) => {
       hilog.error(DOMAIN, 'MacMiniRemote', 'Failed to hide system bars. Cause: %{public}s', JSON.stringify(err));
     });
+    win.setSpecificSystemBarEnabled('navigationIndicator', false).catch((err: BusinessError) => {
+      hilog.error(DOMAIN, 'MacMiniRemote', 'Failed to hide navigation indicator. Cause: %{public}s', JSON.stringify(err));
+    });
   }
 
   onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {

@@ -39,7 +39,7 @@ import {
   BandwidthSample
 } from '../components/BandwidthChart';
 import { ConnectionSettings, QUICK_HOSTS, QuickHostItem } from '../components/ConnectionSettings';
-import { FloatingHud } from '../components/FloatingHud';
+import { FloatingHud, PORTRAIT_HUD_RESERVED_WIDTH } from '../components/FloatingHud';
 import { InputSettings } from '../components/InputSettings';
 import {
   HD_STREAM_PRESET,
@@ -61,7 +61,11 @@ const ROI_SLOT_B: number = 5;
 
 const SCREEN_CANVAS_ID: string = 'macScreenCanvas';
 const LANDSCAPE_TOP_LETTERBOX_RATIO: number = 0.85;
-const PORTRAIT_CAMERA_PILLARBOX_RATIO: number = 0.85;
+// In portrait mode, allow modest vertical overscan into macOS menu bar & Dock margins
+// so the remote desktop fills more width beside the vertical FloatingHud while staying at logical scale 1.0.
+const PORTRAIT_MAX_VERTICAL_OVERSCAN: number = 1.07;
+// Split vertical overscan ~35% top (menu bar) / ~65% bottom (Dock margin).
+const PORTRAIT_OVERSCAN_TOP_SHARE: number = 0.35;
 const APP_PREFERENCES_NAME: string = 'macmini_app_settings';
 const AUTO_PRIVACY_CURTAIN_KEY: string = 'auto_privacy_curtain_on_connect';
 const AUTO_DISPLAY_PROFILE_KEY: string = 'auto_display_profile_on_connect';
@@ -1498,15 +1502,19 @@ struct Index {
     if (spareX <= 0) {
       return 0;
     }
-    // Bias portrait horizontal pillarbox space toward the camera side so the camera
-    // and vertical FloatingHud have room beside the remote screen.
-    const shift = spareX * (PORTRAIT_CAMERA_PILLARBOX_RATIO - 0.5);
-    return this.portraitCutoutSide === 'left' ? shift : -shift;
+    // Center the remote screen in the usable region beside the vertical FloatingHud
+    // (flush to the opposite screen edge when the remote screen fills availableW).
+    const desiredShift = Math.min(spareX / 2, PORTRAIT_HUD_RESERVED_WIDTH / 2);
+    return this.portraitCutoutSide === 'left' ? desiredShift : -desiredShift;
   }
 
   private defaultScreenOffsetY(scale: number): number {
     if (this.isPortraitViewport()) {
-      return 0;
+      const overflowY = Math.max(0, this.getDrawHeight() * scale - this.screenViewHeight);
+      if (overflowY <= 0) {
+        return 0;
+      }
+      return overflowY * (0.5 - PORTRAIT_OVERSCAN_TOP_SHARE);
     }
     const spareY = Math.max(0, this.screenViewHeight - this.getDrawHeight() * scale);
     // Bias landscape vertical letterbox space toward the top so the top camera
@@ -1515,10 +1523,18 @@ struct Index {
   }
 
   private desktopBaseScale(): number {
-    const sx = Math.max(this.screenViewWidth, 1) / this.desktopWidth;
-    const sy = Math.max(this.screenViewHeight, 1) / this.desktopHeight;
+    const viewW = Math.max(this.screenViewWidth, 1);
+    const viewH = Math.max(this.screenViewHeight, 1);
+    const sx = viewW / this.desktopWidth;
+    const sy = viewH / this.desktopHeight;
+    if (this.isPortraitViewport() && this.desktopHeight > this.desktopWidth && sy < sx) {
+      const availableW = Math.max(1, viewW - PORTRAIT_HUD_RESERVED_WIDTH);
+      const sxAvailable = availableW / this.desktopWidth;
+      if (sxAvailable > sy) {
+        return Math.min(sxAvailable, sy * PORTRAIT_MAX_VERTICAL_OVERSCAN);
+      }
+    }
     // Fit whole desktop inside viewport:
-    // - Portrait (9:16 Mac on Pad portrait): top/bottom edge-to-edge with left/right pillarbox bars.
     // - Landscape (16:9 Mac on Pad landscape): left/right edge-to-edge with top/bottom letterbox bars.
     return Math.min(sx, sy);
   }
@@ -1552,6 +1568,13 @@ struct Index {
   }
 
   clampScreenOffset(ox: number, oy: number, scale: number): void {
+    // At logical minimum scale (1.0), lock to default alignment even when portrait vertical overscan is active,
+    // so single-finger drag scrolls remote content instead of panning the viewport.
+    if (scale <= 1.01) {
+      this.screenOffsetX = this.defaultScreenOffsetX(scale);
+      this.screenOffsetY = this.defaultScreenOffsetY(scale);
+      return;
+    }
     const width = this.getDrawWidth() * scale;
     const height = this.getDrawHeight() * scale;
     const limitX = Math.max(0, (width - this.screenViewWidth) / 2);
@@ -1775,6 +1798,7 @@ struct Index {
     .width('100%')
     .layoutWeight(1)
     .backgroundColor('#000000')
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     .clip(true)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.input.stopPanInertia();
@@ -2050,6 +2074,7 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor('#000000')
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     .focusable(true)
     .onAreaChange((_oldVal: Area, area: Area) => {
       this.input.windowWidth = Number(area.width);
