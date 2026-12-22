@@ -28,33 +28,27 @@
 
 先按真机反馈调整，再开始第二批。
 
-## 第二批：连接与流畅度
+## 第二批：连接与流畅度（代码已完成，待真机验证）
 
-按顺序做；**丢帧恢复必须先于自适应帧率**，否则提帧后更容易花屏。
+Pad 与 `mac-server` 必须同时更新。实现要点：
 
-### 2.1 丢帧恢复（`mac-server` + `h264_decoder.cpp`）
-- 静止画面停在旧帧：`RemoteServer.sendH264Frame` / `sendH264RoiFrame` 拥塞丢帧后只调用 `requestKeyFrame()`，而它只标记“下一帧为 IDR”；屏幕静止时 ScreenCaptureKit 不再出帧，就永远补不上。客户端 `request_keyframe` 有同样问题。
-  - 做法：`DisplayCaptureSession` 保留最后一个 `CVPixelBuffer` 及其 ROI 元数据，收到关键帧请求且短时间内没有新帧时，用它重新编码一帧 IDR；拥塞恢复后同样触发。注意重编码的 PTS 必须递增，并遵守 `isReconfiguring` / `videoPaused`。
-- 解码队列静默丢帧：`DecodeFrame` 在 `pendingFrames_.size() >= 4` 时直接丢最老的帧却仍返回 true；`DrainQueueLocked` 在输入缓冲不足时也静默丢弃。
-  - 做法：丢帧后清空队列并进入“等待 IDR”状态，拒绝 P 帧并返回 false，让 ArkTS 现有逻辑请求关键帧；对关键帧请求限频，避免每个 P 帧都发一次。
-- 解码器竞态（推断，未复现）：`OnNewOutputBuffer` 释放锁后仍使用 `codec`，此时另一线程可能正在 Stop / Destroy。先查 OH_VideoDecoder 文档确认 Stop 是否等待回调返回，再定方案，避免持锁 Stop 造成死锁。
+- **丢帧恢复**：`DisplayCaptureSession` 保留最后一帧及其 ROI 元数据，100ms 内没有新帧带走关键帧请求时重编码一帧 IDR；被限帧拦下的末帧也会补发。拥塞时等发送队列排空后只请求一次 IDR。解码器丢帧后进入“等待 IDR”，静止画面下由 `setKeyFrameNeededCallback` 主动通知；请求由 `KeyFrameRequester` 限频（0.5s 起，无效时退避到 4s）。
+- **解码器竞态**：SDK 头文件未说明 `OH_VideoDecoder_Stop` 是否等待回调，因此不依赖该行为：先摘除 codec，等进行中的渲染调用结束，再在锁外 Stop / Destroy。
+- **重连**：`sessionWanted`（用户想要会话）/ `sessionActive`（画布与最后一帧保留）/ `isConnected`（链路可用）三者分开。退避 1s 起、上限 15s（`ReconnectScheduler`）。上次用 SSH 时启动自动连接；首次手动连接失败不重试。恢复后还原隐私遮罩、下行音频、ROI 与横竖屏，麦克风不自动恢复。
+- **不重试**：SSH 认证失败、私钥无效、指纹不匹配、版本不兼容，以及被其他设备接管（服务端新增 `session_replaced`，避免两台设备互相踢）。
+- **心跳**：4s 一次 `ping`，10s 没有任何入站消息视为断线；回前台时 3s 快速探测。
+- **自适应帧率**：`stream_config.adaptiveFps`，Pad 上为 FPS 的“自动”档（空闲 4fps，操作时 30fps，停手 1s 回落）；手动选定帧率或“极省流”不升帧。与原计划不同：自动档下采集始终为 30fps、由服务端限帧，升降帧不调用 `updateConfiguration`，避免与 ROI 重配竞争。拥塞后 3s 内不升帧。
 
-### 2.2 SSH 自动连接与重连（`Index.ets`、`RemoteClient.ets`、`SshTunnelService.ets`、`ssh_tunnel.cpp`）
-- 持久化 `connectionMode`，启动后用上次的 SSH 配置自动连接；用户手动断开后不自动重连。
-- 断线后指数退避重连（建议 1s 起、上限 15s），回到前台时立即重试。认证失败、指纹不匹配、版本不兼容不重试。
-- 重连期间保留最后一帧并显示“重连中”。现状：`isConnected` 为 false 时画布整块切到首页，XComponent 被销毁，需要把“会话存在”和“已连接”拆开。
-- Pad 发送 `ping`（服务端已支持 `ping` / `pong`，mac-client 为 4 秒一次），超时未收到 `pong` 视为断线。`RemoteClient.handleText` 目前不处理 `pong`。
-- `libssh2_keepalive_config(session, 0, 20)` 不要求回复，无法发现假死链路；以应用层心跳为准。
-- 进入后台时停止视频流，回前台恢复；连接期间保持屏幕常亮（`setWindowKeepScreenOn`），断开后取消。
+已验证：四端编译；用合成帧 + 真实 VideoToolbox / WebSocket 测试了重编码、限帧补发、拥塞恢复、升降帧、会话接管；用虚拟时钟测试了退避与限频（均为临时脚本，未入库）。
+未验证：真实 ScreenCaptureKit 采集，以及任何真机行为：
 
-### 2.3 自适应帧率（`mac-server` 为主）
-- 收到键鼠、滚动等输入时升到 30fps，停手约 1 秒后回落到用户设置的帧率。
-- 升降帧只改 `minInterval`、`minimumFrameInterval` 和编码器帧率，不要走会触发 `requestKeyFrame()` 的完整重配路径，否则每次操作都会多发一个大 IDR。
-- 该行为需要开关：用户手动选定帧率时不升帧，或提供“自动”档。走 SSH / 4G 时关注码率变化。
-- 服务端 `NWParameters.tcp` 未开 `noDelay`，改用 `NWProtocolTCP.Options` 并设 `noDelay = true`。
-- `ScreenInputController.handleScreenMouse` 的 Move 节流没有补发末点，悬停位置可能停偏，补一个尾沿发送。
-
-验收：断网 10 秒能自动恢复；弱网下不花屏、不停在旧画面；局域网操作时明显跟手，静止时仍为零流量。改协议或共享文件时同步 `mac-client` 与 `ios-app`。
+- [ ] 局域网：静止时零流量（仅心跳），操作时明显跟手，停手后回落
+- [ ] 断网 10 秒自动恢复，期间保留最后一帧；放大（ROI）状态下断线重连后仍清晰
+- [ ] SSH：启动自动连接；错误私钥 / 错误指纹不重试；手动断开后不重连
+- [ ] 切后台流量归零，回前台画面立即恢复；连接期间屏幕常亮，断开后恢复息屏
+- [ ] 弱网 / 4G：不花屏、不停在旧画面；观察自动档码率
+- [ ] 反复旋转、缩放、切换显示模式，解码器无崩溃或卡死
+- [ ] 外接鼠标悬停停在正确位置
 
 ## 第三批：设置面板与视觉统一
 

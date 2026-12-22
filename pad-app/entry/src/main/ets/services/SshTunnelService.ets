@@ -8,7 +8,8 @@ const LOG_TAG = 'SshTunnelService';
 export interface SshTunnelCallbacks {
   onReady: (localPort: number) => void;
   onHostFingerprint: (fingerprint: string) => void;
-  onDisconnected: (reason: string) => void;
+  /** `permanent` means retrying with the same profile cannot succeed (login or fingerprint rejected). */
+  onDisconnected: (reason: string, permanent: boolean) => void;
   onError: (message: string) => void;
 }
 
@@ -118,11 +119,11 @@ export class SshTunnelService {
         hilog.error(DOMAIN, LOG_TAG, 'SSH tunnel error: %{public}s', ev.message);
         this.callbacks.onError(ev.message);
       } else if (ev.type === 'state') {
-        if (ev.state === 'failed' || ev.state === 'disconnected') {
+        if (ev.state === 'failed' || ev.state === 'rejected' || ev.state === 'disconnected') {
           const reason = this.lastError.length > 0 ? this.lastError : 'SSH 隧道已断开';
           this.active = false;
           this.stopPolling();
-          this.callbacks.onDisconnected(reason);
+          this.callbacks.onDisconnected(reason, ev.state === 'rejected');
           return;
         }
       }

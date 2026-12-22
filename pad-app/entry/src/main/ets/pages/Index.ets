@@ -5,6 +5,7 @@ import { inputMethod } from '@kit.IMEKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
+import { KeyFrameRequester } from '../services/KeyFrameRequester';
 import { mapCharToMacKey } from '../services/KeyMapper';
 import { PadVoiceController, PadVoiceHost, PadVoiceState } from '../services/PadVoiceController';
 import {
@@ -18,6 +19,7 @@ import {
   RemoteControlProfile,
   RemoteControlService
 } from '../services/RemoteControlService';
+import { ReconnectScheduler } from '../services/ReconnectScheduler';
 import {
   createInitialRemoteVoiceStatus,
   RemoteVoiceService,
@@ -51,6 +53,7 @@ import { FloatingHud, PORTRAIT_HUD_RESERVED_WIDTH } from '../components/Floating
 import { InputSettings } from '../components/InputSettings';
 import {
   HD_STREAM_PRESET,
+  isAdaptivePreset,
   StreamQualityPreset,
   StreamSettings
 } from '../components/StreamSettings';
@@ -62,6 +65,26 @@ interface RoiRect {
   y: number;
   w: number;
   h: number;
+}
+
+interface ConnectionPrefs {
+  mode: string;
+  address: string;
+}
+
+interface StreamPrefs {
+  id: string;
+  width: number;
+  fps: number;
+  quality: number;
+  adaptive: boolean;
+}
+
+/** State the server forgets when a link drops, restored once the session is back. */
+interface SessionResume {
+  privacyCurtain: boolean;
+  downlinkAudio: boolean;
+  windowPortrait: boolean | null;
 }
 
 interface OperationPrefs {
@@ -91,6 +114,8 @@ const REMOTE_VOICE_ENABLED_KEY: string = 'remote_voice_enabled_v1';
 const REMOTE_VOICE_GAIN_DB_KEY: string = 'remote_voice_gain_db_v1';
 const OPERATION_PREFS_KEY: string = 'operation_prefs_v1';
 const STREAM_PREFS_KEY: string = 'stream_prefs_v1';
+const CONNECTION_PREFS_KEY: string = 'connection_prefs_v1';
+const RESUME_PROBE_TIMEOUT_MS: number = 3000;
 const HUD_CUSTOM_KEYS_KEY: string = 'hud_custom_keys_v1';
 const HUD_POSITION_KEY_PREFIX: string = 'hud_position_v1_';
 const TOUCH_CUE_SIZE: number = 64;
@@ -108,9 +133,14 @@ struct Index {
   @State sshPassphrase: string = '';
   @State sshRemotePortText: string = `${DEFAULT_REMOTE_PORT}`;
   @State sshHostFingerprint: string = '';
-  @State sshConnecting: boolean = false;
   @State sshErrorText: string = '';
+  // The link is up right now
   @State isConnected: boolean = false;
+  // The user wants a session: connecting, connected, or retrying after a drop
+  @State sessionWanted: boolean = false;
+  // A session was established and its canvas (with the last frame) stays on screen until the session ends
+  @State sessionActive: boolean = false;
+  @State reconnectAttempt: number = 0;
   @State statusText: string = '未连接';
   @State hostName: string = 'Mac mini';
   @State hostSummary: string = '';
@@ -197,6 +227,7 @@ struct Index {
   @State streamWidth: number = HD_STREAM_PRESET.width;
   @State streamFps: number = HD_STREAM_PRESET.fps;
   @State streamQuality: number = HD_STREAM_PRESET.quality;
+  @State streamAdaptive: boolean = true;
 
   // Text input states
   @State keyboardFocused: boolean = false;
@@ -220,6 +251,14 @@ struct Index {
   private hasAppliedAutoPrivacyCurtainForSession: boolean = false;
   private hasAppliedAutoDisplayProfileForSession: boolean = false;
   private activeViaSsh: boolean = false;
+  // Auto-started sessions keep retrying even before the first success (e.g. network not up yet at launch)
+  private autoStarted: boolean = false;
+  private inForeground: boolean = true;
+  private sessionResume: SessionResume | null = null;
+  private reconnect: ReconnectScheduler = new ReconnectScheduler(() => this.openLink());
+  private keyFrames: KeyFrameRequester = new KeyFrameRequester((displayIndex: number) => {
+    this.client?.sendRequestKeyFrame(displayIndex);
+  });
   private audioBridge: AudioBridge = new AudioBridge();
   private displayControllers: XComponentController[] = [
     new XComponentController(),
@@ -345,6 +384,13 @@ struct Index {
         }
       }
     });
+    h264Decoder.setKeyFrameNeededCallback((slot: number) => {
+      if (slot >= 0 && slot < MAX_DISPLAY_SLOTS) {
+        this.keyFrames.request(slot);
+      } else if (this.roiActive && (slot === this.activeRoiSlot || slot === this.pendingRoiSlot)) {
+        this.keyFrames.request(slot === ROI_SLOT_A ? this.roiADisplayIndex : this.roiBDisplayIndex);
+      }
+    });
     this.initRemoteControl();
     this.initRemoteVoice();
     this.loadAppPreferences();
@@ -360,6 +406,7 @@ struct Index {
       this.sshPassphrase = profile.passphrase;
       this.sshRemotePortText = `${profile.remotePort}`;
       this.sshHostFingerprint = profile.hostFingerprint;
+      this.autoConnectSsh();
     });
     this.sshTunnel = new SshTunnelService({
       onReady: (localPort: number) => {
@@ -378,29 +425,27 @@ struct Index {
       onError: (message: string) => {
         this.sshErrorText = message;
       },
-      onDisconnected: (reason: string) => {
-        const wasActive = this.activeViaSsh || this.sshConnecting;
-        this.activeViaSsh = false;
-        this.sshConnecting = false;
-        if (this.isConnected) {
-          this.releaseHeldInputs();
-          this.stopAllAudio();
-          this.client?.disconnect();
-          this.isConnected = false;
+      onDisconnected: (reason: string, permanent: boolean) => {
+        if (!this.activeViaSsh) {
+          return;
         }
-        if (wasActive) {
-          this.statusText = reason;
-          this.sshErrorText = reason;
-        }
+        this.sshErrorText = reason;
+        this.handleLinkLost(reason, permanent);
       }
     });
     this.client = new RemoteClient({
       onConnected: () => {
-        this.initialDesktopPending = true;
-        this.hasAppliedAutoPrivacyCurtainForSession = false;
-        this.hasAppliedAutoDisplayProfileForSession = false;
+        if (!this.sessionActive) {
+          this.initialDesktopPending = true;
+          this.hasAppliedAutoPrivacyCurtainForSession = false;
+          this.hasAppliedAutoDisplayProfileForSession = false;
+        }
         this.isConnected = true;
-        this.sshConnecting = false;
+        this.sessionActive = true;
+        this.reconnect.linkUp();
+        this.reconnectAttempt = 0;
+        this.keyFrames.reset();
+        this.setKeepScreenOn(true);
         this.sshErrorText = '';
         this.statusText = this.activeViaSsh ? '已连接 (SSH)' : '已连接';
         if (this.activePopover === 'connection') {
@@ -409,42 +454,7 @@ struct Index {
         this.syncStreamConfig();
       },
       onDisconnected: (reason: string) => {
-        this.isConnected = false;
-        this.sshConnecting = false;
-        if (this.activeViaSsh) {
-          this.activeViaSsh = false;
-          this.sshTunnel?.stop();
-        }
-        this.statusText = reason;
-        this.hostSummary = '';
-        this.hasPermissionWarn = false;
-        this.h264HasFrame = false;
-        this.finishDisplayTransition();
-        this.activeRoiSlot = 0;
-        this.pendingRoiSlot = 0;
-        this.h264RoiGen += 1;
-        this.roiADisplayIndex = 0;
-        this.roiAX = 0;
-        this.roiAY = 0;
-        this.roiAW = 1;
-        this.roiAH = 1;
-        this.roiBDisplayIndex = 0;
-        this.roiBX = 0;
-        this.roiBY = 0;
-        this.roiBW = 1;
-        this.roiBH = 1;
-        this.roiActive = false;
-        this.privacyCurtainOn = false;
-        this.hasAppliedAutoPrivacyCurtainForSession = false;
-        this.hasAppliedAutoDisplayProfileForSession = false;
-        this.lastRequestedRoi = null;
-        this.input.clearLongPressTimer();
-        this.input.clearHeldInputState();
-        this.unlockToken += 1;
-        this.unlockingScreen = false;
-        this.clearRoiDebounce();
-        this.resetZoom();
-        this.stopAllAudio();
+        this.handleLinkLost(reason, false);
       },
       onPrivacyCurtainChange: (enabled: boolean) => {
         this.privacyCurtainOn = enabled;
@@ -468,8 +478,16 @@ struct Index {
           return;
         }
         this.hostName = info.host ?? 'Mac mini';
+        const resume = this.sessionResume;
+        this.sessionResume = null;
         if (this.autoPrivacyCurtainOnConnect && !this.hasAppliedAutoPrivacyCurtainForSession) {
           this.hasAppliedAutoPrivacyCurtainForSession = true;
+          this.privacyCurtainOn = true;
+          if (info.privacyCurtain !== true) {
+            this.client?.sendSetPrivacyCurtain(true);
+          }
+        } else if (resume !== null && resume.privacyCurtain) {
+          // The server lifts the curtain when a link drops; the session is the same, so put it back.
           this.privacyCurtainOn = true;
           if (info.privacyCurtain !== true) {
             this.client?.sendSetPrivacyCurtain(true);
@@ -554,8 +572,14 @@ struct Index {
         const screenCountText = this.displays.length > 1 ? ` · ${this.displays.length}块屏幕` : '';
         this.hostSummary = `v${APP_VERSION}↔v${serverVer} · ${this.hostName}${screenCountText} · ${bh}${warn}`;
         this.syncStreamConfig();
+        if (resume !== null) {
+          this.restoreSession(resume);
+        }
       },
       onVersionMismatch: (message: string) => {
+        this.disconnectAll(message);
+      },
+      onSessionReplaced: (message: string) => {
         this.disconnectAll(message);
       },
       onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => {
@@ -578,15 +602,18 @@ struct Index {
         const gen = this.baseFrameGen;
         const decoded: boolean = Boolean(h264Decoder.decodeFrame(displayIndex, annexB, isKeyFrame, width, height, gen));
         if (decoded) {
+          if (isKeyFrame) {
+            this.keyFrames.satisfied(displayIndex);
+          }
           if (!this.roiActive && this.activeRoiSlot !== 0) {
             this.activeRoiSlot = 0;
           }
           if (!this.h264HasFrame) {
             this.h264HasFrame = true;
           }
-        } else if (!isKeyFrame) {
+        } else {
           // Waiting for an IDR keyframe to initialize/recover the hardware decoder
-          this.client?.sendRequestKeyFrame(displayIndex);
+          this.keyFrames.request(displayIndex);
         }
       },
       onScreenH264RoiFrame: (
@@ -617,7 +644,7 @@ struct Index {
           || Math.abs(h - curH) > 0.002;
         if (rectChanged) {
           if (!isKeyFrame) {
-            this.client?.sendRequestKeyFrame(displayIndex);
+            this.keyFrames.request(displayIndex);
             return;
           }
           // Decode new ROI into the hidden back-buffer while keeping the current ROI visible (zero flicker)
@@ -645,12 +672,14 @@ struct Index {
           }
           this.h264RoiGen += 1;
           this.pendingRoiSlot = targetSlot;
-          h264Decoder.decodeFrame(targetSlot, annexB, isKeyFrame, width, height, this.h264RoiGen);
-        } else {
-          const decoded: boolean = Boolean(h264Decoder.decodeFrame(curSlot, annexB, isKeyFrame, width, height, this.h264RoiGen));
-          if (!decoded && !isKeyFrame) {
-            this.client?.sendRequestKeyFrame(displayIndex);
-          }
+        }
+        const decodeSlot = rectChanged ? this.pendingRoiSlot : curSlot;
+        const decoded: boolean = Boolean(
+          h264Decoder.decodeFrame(decodeSlot, annexB, isKeyFrame, width, height, this.h264RoiGen));
+        if (!decoded) {
+          this.keyFrames.request(displayIndex);
+        } else if (isKeyFrame) {
+          this.keyFrames.satisfied(displayIndex);
         }
       },
       onTrafficStats: (stats: TrafficStats) => {
@@ -671,12 +700,20 @@ struct Index {
   }
 
   onPageShow(): void {
+    this.inForeground = true;
+    this.reconnect.retryNow();
+    if (this.isConnected) {
+      this.syncStreamConfig();
+      this.client?.probe(RESUME_PROBE_TIMEOUT_MS);
+    }
     this.remoteVoice?.resume(this.getAbilityContext());
   }
 
   onPageHide(): void {
     this.remoteVoice?.pause();
     this.releaseHeldInputs();
+    this.inForeground = false;
+    this.syncStreamConfig();
     this.remoteControl?.clearHeldState();
   }
 
@@ -698,7 +735,10 @@ struct Index {
     this.finishDisplayTransition();
     this.stopAllAudio();
     this.activeViaSsh = false;
-    this.sshConnecting = false;
+    this.sessionWanted = false;
+    this.reconnect.reset();
+    this.keyFrames.reset();
+    this.setKeepScreenOn(false);
     this.client?.disconnect();
     this.sshTunnel?.dispose();
     h264Decoder.release();
@@ -736,10 +776,14 @@ struct Index {
     if (!this.isConnected) {
       return;
     }
-    const targetProfile = windowPortrait ? 'remote_mirrored_720p_portrait' : 'remote_mirrored_720p';
+    const targetProfile = this.displayProfileForOrientation(windowPortrait);
     hilog.info(0x0001, 'DisplayProfile', 'Pad rotated -> portrait=%{public}s, applying %{public}s',
       `${windowPortrait}`, targetProfile);
     this.applyDisplayProfile(targetProfile);
+  }
+
+  private displayProfileForOrientation(portrait: boolean): string {
+    return portrait ? 'remote_mirrored_720p_portrait' : 'remote_mirrored_720p';
   }
 
   private onAvoidAreaChange = (data: window.AvoidAreaOptions): void => {
@@ -910,23 +954,131 @@ struct Index {
     this.sshProfileStore?.save(this.buildSshProfile());
   }
 
+  /** Ends the session for good: user action, or a failure that retrying cannot fix. */
   private disconnectAll(statusLabel: string): void {
     this.remoteVoiceFnHeld = false;
     this.releaseHeldInputs();
-    this.stopAllAudio();
+    this.closeLink();
+    this.sessionWanted = false;
+    this.sessionActive = false;
+    this.autoStarted = false;
     this.activeViaSsh = false;
-    this.sshConnecting = false;
-    this.client?.disconnect();
-    this.sshTunnel?.stop();
-    this.isConnected = false;
+    this.sessionResume = null;
+    this.reconnect.reset();
+    this.reconnectAttempt = 0;
+    this.statusText = statusLabel;
+    this.hostSummary = '';
+    this.hasPermissionWarn = false;
+    this.h264HasFrame = false;
     this.privacyCurtainOn = false;
     this.hasAppliedAutoPrivacyCurtainForSession = false;
     this.hasAppliedAutoDisplayProfileForSession = false;
-    this.hostSummary = '';
-    this.statusText = statusLabel;
+    this.roiADisplayIndex = 0;
+    this.roiAX = 0;
+    this.roiAY = 0;
+    this.roiAW = 1;
+    this.roiAH = 1;
+    this.roiBDisplayIndex = 0;
+    this.roiBX = 0;
+    this.roiBY = 0;
+    this.roiBW = 1;
+    this.roiBH = 1;
+    this.resetZoom();
   }
 
-  private connectViaSsh(): void {
+  /** Tears down the transport and everything that only makes sense while it is up. */
+  private closeLink(): void {
+    this.isConnected = false;
+    this.client?.disconnect();
+    if (this.activeViaSsh) {
+      this.sshTunnel?.stop();
+    }
+    this.keyFrames.reset();
+    this.setKeepScreenOn(false);
+    this.finishDisplayTransition();
+    this.input.clearLongPressTimer();
+    this.input.clearHeldInputState();
+    this.unlockToken += 1;
+    this.unlockingScreen = false;
+    this.clearRoiDebounce();
+    this.stopAllAudio();
+  }
+
+  private handleLinkLost(reason: string, permanent: boolean): void {
+    if (!this.sessionWanted) {
+      return;
+    }
+    if (permanent || !(this.sessionActive || this.autoStarted)) {
+      this.disconnectAll(reason);
+      return;
+    }
+    if (this.isConnected && this.sessionResume === null) {
+      this.sessionResume = {
+        privacyCurtain: this.privacyCurtainOn,
+        downlinkAudio: this.downlinkAudioOn,
+        windowPortrait: this.lastWindowPortrait
+      };
+    }
+    hilog.info(0x0001, 'Index', 'Link lost: %{public}s', reason);
+    // The canvas keeps showing the last frame (including the ROI overlay, whose base layer is stale).
+    this.closeLink();
+    this.statusText = `重连中 · ${reason}`;
+    this.reconnect.schedule();
+    this.reconnectAttempt = this.reconnect.getAttempt();
+  }
+
+  private startSession(viaSsh: boolean, auto: boolean): void {
+    this.activeViaSsh = viaSsh;
+    this.autoStarted = auto;
+    this.sessionWanted = true;
+    const prefs: ConnectionPrefs = { mode: viaSsh ? 'ssh' : 'direct', address: this.serverAddress.trim() };
+    this.savePref(CONNECTION_PREFS_KEY, JSON.stringify(prefs));
+    this.openLink();
+  }
+
+  private openLink(): void {
+    if (!this.sessionWanted) {
+      return;
+    }
+    this.reconnectAttempt = this.reconnect.getAttempt();
+    if (this.activeViaSsh) {
+      this.statusText = '建立 SSH 隧道...';
+      this.sshTunnel?.start(this.buildSshProfile());
+    } else {
+      this.statusText = '连接中...';
+      this.client?.connect(this.serverAddress);
+    }
+  }
+
+  private restoreSession(resume: SessionResume): void {
+    if (this.lastWindowPortrait !== null && resume.windowPortrait !== null
+      && this.lastWindowPortrait !== resume.windowPortrait) {
+      this.applyDisplayProfile(this.displayProfileForOrientation(this.lastWindowPortrait));
+    }
+    if (resume.downlinkAudio && !this.downlinkAudioOn) {
+      this.toggleDownlinkAudio();
+    }
+    this.lastRequestedRoi = null;
+    this.scheduleRoiUpdate(0);
+  }
+
+  private setKeepScreenOn(on: boolean): void {
+    this.cursorWindow?.setWindowKeepScreenOn(on).catch(() => {
+      hilog.warn(0x0001, 'Index', 'Failed to change keep-screen-on');
+    });
+  }
+
+  private autoConnectSsh(): void {
+    if (this.connectionMode !== 'ssh' || this.sessionWanted) {
+      return;
+    }
+    const profile = this.buildSshProfile();
+    if (profile.host.length > 0 && profile.username.length > 0 && profile.privateKey.trim().length > 0) {
+      this.connectViaSsh(true);
+    }
+  }
+
+  private connectViaSsh(auto: boolean = false): void {
     const profile = this.buildSshProfile();
     if (profile.host.length === 0) {
       this.sshErrorText = '请输入外网 IP 或域名';
@@ -947,10 +1099,7 @@ struct Index {
     this.sshRemotePortText = `${profile.remotePort}`;
     this.persistSshProfile();
     this.sshErrorText = '';
-    this.activeViaSsh = true;
-    this.sshConnecting = true;
-    this.statusText = '建立 SSH 隧道...';
-    this.sshTunnel?.start(profile);
+    this.startSession(true, auto);
   }
 
   private recordBandwidthSample(rxBps: number, txBps: number): void {
@@ -1004,17 +1153,14 @@ struct Index {
 
   private toggleConnect(): void {
     this.dismissKeyboard();
-    if (this.isConnected || this.sshConnecting) {
+    if (this.sessionWanted) {
       this.disconnectAll('已断开');
       return;
     }
     if (this.connectionMode === 'ssh') {
       this.connectViaSsh();
     } else {
-      this.activeViaSsh = false;
-      this.sshTunnel?.stop();
-      this.statusText = '连接中...';
-      this.client?.connect(this.serverAddress);
+      this.startSession(false, false);
     }
   }
 
@@ -1028,11 +1174,10 @@ struct Index {
       return;
     }
     this.serverAddress = target;
-    if (this.isConnected || this.sshConnecting || this.activeViaSsh) {
+    if (this.sessionWanted) {
       this.disconnectAll('连接中...');
     }
-    this.statusText = '连接中...';
-    this.client?.connect(this.serverAddress);
+    this.startSession(false, false);
   }
 
   private selectSshMode(): void {
@@ -1044,13 +1189,15 @@ struct Index {
     if (!this.isConnected) {
       return;
     }
+    // Nothing can be shown or played in the background, so stop the stream instead of paying for it.
     this.client?.sendStreamConfig(
-      true,
-      this.downlinkAudioOn,
+      this.inForeground,
+      this.inForeground && this.downlinkAudioOn,
       this.streamFps,
       this.streamQuality,
       this.streamWidth,
-      this.showRemoteCursor
+      this.showRemoteCursor,
+      this.streamAdaptive
     );
   }
 
@@ -1059,15 +1206,17 @@ struct Index {
     this.streamWidth = preset.width;
     this.streamFps = preset.fps;
     this.streamQuality = preset.quality;
+    this.streamAdaptive = isAdaptivePreset(preset.id);
     this.saveStreamPrefs();
     this.syncStreamConfig();
   }
 
-  private applyCustomStreamSettings(width: number, fps: number, quality: number): void {
+  private applyCustomStreamSettings(width: number, fps: number, quality: number, adaptive: boolean): void {
     this.streamMode = 'custom';
     this.streamWidth = width;
     this.streamFps = fps;
     this.streamQuality = quality;
+    this.streamAdaptive = adaptive;
     this.saveStreamPrefs();
     this.syncStreamConfig();
   }
@@ -1313,12 +1462,12 @@ struct Index {
   }
 
   private saveStreamPrefs(): void {
-    const prefs: StreamQualityPreset = {
+    const prefs: StreamPrefs = {
       id: this.streamMode,
-      label: '',
       width: this.streamWidth,
       fps: this.streamFps,
-      quality: this.streamQuality
+      quality: this.streamQuality,
+      adaptive: this.streamAdaptive
     };
     this.savePref(STREAM_PREFS_KEY, JSON.stringify(prefs));
   }
@@ -1335,13 +1484,22 @@ struct Index {
       }
       const rawStream = this.loadStringPref(STREAM_PREFS_KEY);
       if (rawStream.length > 0) {
-        const saved = JSON.parse(rawStream) as Partial<StreamQualityPreset>;
+        const saved = JSON.parse(rawStream) as Partial<StreamPrefs>;
         if (typeof saved.id === 'string' && typeof saved.width === 'number'
           && typeof saved.fps === 'number' && typeof saved.quality === 'number') {
           this.streamMode = saved.id;
           this.streamWidth = saved.width;
           this.streamFps = saved.fps;
           this.streamQuality = saved.quality;
+          this.streamAdaptive = typeof saved.adaptive === 'boolean' ? saved.adaptive : isAdaptivePreset(saved.id);
+        }
+      }
+      const rawConnection = this.loadStringPref(CONNECTION_PREFS_KEY);
+      if (rawConnection.length > 0) {
+        const saved = JSON.parse(rawConnection) as Partial<ConnectionPrefs>;
+        this.connectionMode = saved.mode === 'ssh' ? 'ssh' : 'direct';
+        if (typeof saved.address === 'string' && saved.address.length > 0) {
+          this.serverAddress = saved.address;
         }
       }
     } catch (_e) {
@@ -1898,7 +2056,7 @@ struct Index {
   @Builder
   ScreenCanvas() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.isConnected) {
+      if (this.sessionActive) {
         Stack({ alignContent: Alignment.TopStart }) {
           ForEach(this.getRenderDisplays(), (disp: RemoteDisplayInfo) => {
             XComponent({
@@ -1921,7 +2079,7 @@ struct Index {
                   if (h264Decoder.attachSurface(slot, sid)) {
                     this.displaySurfaceIds[slot] = sid;
                     this.displaySurfaceReady[slot] = true;
-                    this.client?.sendRequestKeyFrame(slot);
+                    this.keyFrames.request(slot);
                   }
                 }
               })
@@ -2049,14 +2207,16 @@ struct Index {
                 .borderRadius(10)
                 .onClick(() => this.selectQuickHost(item.address))
             }, (item: QuickHostItem) => item.address)
-            Button(this.sshConnecting ? '取消 SSH' : 'SSH 隧道')
+            Button(this.sessionWanted ? '取消连接' : 'SSH 隧道')
               .width(96)
               .height(44)
               .fontSize(15)
               .backgroundColor('#2563EB')
               .borderRadius(10)
               .onClick(() => {
-                this.selectSshMode();
+                if (!this.sessionWanted) {
+                  this.selectSshMode();
+                }
                 this.toggleConnect();
                 if (this.sshErrorText.length > 0) {
                   this.activePopover = 'connection';
@@ -2212,7 +2372,7 @@ struct Index {
             uploadRate: this.formatBandwidth(this.txBandwidthBps),
             connectionMode: this.connectionMode,
             isConnected: this.isConnected,
-            sshConnecting: this.sshConnecting,
+            sessionWanted: this.sessionWanted,
             sshErrorText: this.sshErrorText,
             hostSummary: this.hostSummary,
             hasPermissionWarn: this.hasPermissionWarn,
@@ -2275,10 +2435,11 @@ struct Index {
             streamWidth: this.streamWidth,
             streamFps: this.streamFps,
             streamQuality: this.streamQuality,
+            streamAdaptive: this.streamAdaptive,
             applyDisplayProfile: (profile: string) => this.applyDisplayProfile(profile),
             selectStreamPreset: (preset: StreamQualityPreset) => this.selectStreamPreset(preset),
-            applyCustomStreamSettings: (width: number, fps: number, quality: number) =>
-              this.applyCustomStreamSettings(width, fps, quality),
+            applyCustomStreamSettings: (width: number, fps: number, quality: number, adaptive: boolean) =>
+              this.applyCustomStreamSettings(width, fps, quality, adaptive),
             scheduleRoiUpdate: (delayMs: number) => this.scheduleRoiUpdate(delayMs)
           })
         }
@@ -2308,6 +2469,52 @@ struct Index {
       return '遥控器语音 · 松开上屏';
     }
     return this.padVoiceState === 'latched' ? '正在听 · 再点一次结束' : '正在听 · 松开上屏';
+  }
+
+  @Builder
+  ReconnectBanner() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: 12 }) {
+        Row({ space: 10 }) {
+          LoadingProgress()
+            .width(22)
+            .height(22)
+            .color('#38BDF8')
+          Text(`重连中 · 第 ${this.reconnectAttempt} 次`)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F8FAFC')
+        }
+        Text(this.statusText)
+          .fontSize(12)
+          .fontColor('#94A3B8')
+          .maxLines(2)
+          .textAlign(TextAlign.Center)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 12 }) {
+          Button('立即重试')
+            .height(44)
+            .fontSize(14)
+            .backgroundColor('#2563EB')
+            .borderRadius(10)
+            .onClick(() => this.reconnect.retryNow())
+          Button('断开')
+            .height(44)
+            .fontSize(14)
+            .backgroundColor('#334155')
+            .borderRadius(10)
+            .onClick(() => this.disconnectAll('已断开'))
+        }
+      }
+      .constraintSize({ maxWidth: 360 })
+      .padding(18)
+      .backgroundColor('#E60F172A')
+      .border({ width: 1, color: '#334155' })
+      .borderRadius(14)
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.Transparent)
   }
 
   // ==================== Root Build ====================
@@ -2355,6 +2562,11 @@ struct Index {
         unlockRemoteScreen: () => this.unlockRemoteScreen(),
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
+
+      // Session dropped: the last frame stays visible underneath while the link is re-opened
+      if (this.sessionActive && !this.isConnected) {
+        this.ReconnectBanner()
+      }
 
       // Voice session pill (non-blocking), shared by the on-screen voice key and the G9N9N remote
       if (this.remoteVoiceStatus.isSpeaking || this.padVoiceState !== 'idle') {

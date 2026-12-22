@@ -88,7 +88,7 @@ make ios-device TEAM=<团队ID> DEVICE=<UDID或名称>    # 安装到真机
 
 ## 四、通信协议简述（WebSocket `ws://<IP>:8765`，v2.0.0）
 
-- **Text 帧（JSON 控制指令）**：`mouse_move`、`mouse_abs`、`mouse_click`、`mouse_down`、`mouse_up`、`scroll`、`text`、`key`、`key_event`、`release_all`、`stream_config`、`set_roi`、`select_display`、`request_keyframe`、`hello`/`client_hello`、`ping`/`pong`。
+- **Text 帧（JSON 控制指令）**：`mouse_move`、`mouse_abs`、`mouse_click`、`mouse_down`、`mouse_up`、`scroll`、`text`、`key`、`key_event`、`release_all`、`stream_config`、`set_roi`、`select_display`、`request_keyframe`、`hello`/`client_hello`、`ping`/`pong`、`session_replaced`。
 - **Binary 帧（1 字节 Tag + Payload）**：
   - `0x05`：上行语音（Pad → Mac `BlackHole 2ch`，16kHz / Mono IMA-ADPCM）
   - `0x06`：下行语音（Mac 系统音频 → Pad，16kHz / Mono IMA-ADPCM）

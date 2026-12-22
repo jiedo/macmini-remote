@@ -9,4 +9,6 @@ export const decodeFrame: (
   generation: number
 ) => boolean;
 export const setFrameRenderedCallback: (cb: (slot: number, generation: number) => void) => void;
+/** Decoding stopped outside a decodeFrame() call; the slot needs a fresh IDR. */
+export const setKeyFrameNeededCallback: (cb: (slot: number) => void) => void;
 export const release: () => void;

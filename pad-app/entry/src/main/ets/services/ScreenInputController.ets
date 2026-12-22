@@ -70,6 +70,7 @@ export class ScreenInputController {
   private pinchStartOffsetX: number = 0;
   private pinchStartOffsetY: number = 0;
   private lastMouseMoveSent: number = 0;
+  private mouseMoveTimer: number = -1;
   private heldMacModifiers: Set<string> = new Set<string>();
   private activeMouseButton: string | null = null;
   private mouseVpPerUnit: number = 1;
@@ -96,7 +97,15 @@ export class ScreenInputController {
     this.lastHoverY = -9999;
   }
 
+  private cancelPendingMouseMove(): void {
+    if (this.mouseMoveTimer >= 0) {
+      clearTimeout(this.mouseMoveTimer);
+      this.mouseMoveTimer = -1;
+    }
+  }
+
   clearHeldInputState(): void {
+    this.cancelPendingMouseMove();
     this.stopPanInertia();
     this.resetHover();
     this.mouseVpPerUnit = 1;
@@ -738,6 +747,8 @@ export class ScreenInputController {
       event.stopPropagation();
     }
 
+    // A held-back move must never be delivered after the press/release that follows it.
+    this.cancelPendingMouseMove();
     const mapped = this.host.mapScreenPoint(event.x, event.y);
     const nx = mapped[0];
     const ny = mapped[1];
@@ -745,9 +756,17 @@ export class ScreenInputController {
     if (event.action === MouseAction.Move) {
       const now = Date.now();
       const minInterval = this.activeMouseButton !== null ? 8 : 12;
-      if (now - this.lastMouseMoveSent >= minInterval) {
+      const waitMs = minInterval - (now - this.lastMouseMoveSent);
+      if (waitMs <= 0) {
         this.lastMouseMoveSent = now;
         this.host.client?.sendMouseAbs(nx, ny);
+      } else {
+        // Without this the pointer rests wherever the last unthrottled move happened to be.
+        this.mouseMoveTimer = setTimeout(() => {
+          this.mouseMoveTimer = -1;
+          this.lastMouseMoveSent = Date.now();
+          this.host.client?.sendMouseAbs(nx, ny);
+        }, waitMs);
       }
     } else if (event.action === MouseAction.Press) {
       // Ignore clicks on letterbox black bars

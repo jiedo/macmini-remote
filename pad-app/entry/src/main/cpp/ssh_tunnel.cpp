@@ -27,6 +27,12 @@ constexpr size_t kChunkBufferSize = 32 * 1024;
 constexpr size_t kForwardBufferLimit = 2 * 1024 * 1024;
 constexpr size_t kMaxForwardConnections = 8;
 
+// A failure that retrying with the same profile cannot fix (bad key, rejected login, fingerprint mismatch).
+class PermanentError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 std::once_flag g_libssh2InitOnce;
 
 void EnsureLibssh2Initialized() {
@@ -84,7 +90,7 @@ std::string DecodeBase64(const std::string& input) {
         }
         const unsigned char decoded = table[static_cast<unsigned char>(ch)];
         if (decoded == kInvalid) {
-            throw std::runtime_error("SSH 私钥格式无效（需要 PEM 原文或 Base64 编码）");
+            throw PermanentError("SSH 私钥格式无效（需要 PEM 原文或 Base64 编码）");
         }
         value = (value << 6) + decoded;
         bits += 6;
@@ -94,7 +100,7 @@ std::string DecodeBase64(const std::string& input) {
         }
     }
     if (output.empty()) {
-        throw std::runtime_error("SSH 私钥解码后为空");
+        throw PermanentError("SSH 私钥解码后为空");
     }
     return output;
 }
@@ -133,6 +139,22 @@ std::string Libssh2LastError(LIBSSH2_SESSION* session, const std::string& prefix
         return result + ": " + std::string(message, static_cast<size_t>(length));
     }
     return result;
+}
+
+bool IsTransportError(int rc) {
+    switch (rc) {
+        case LIBSSH2_ERROR_SOCKET_NONE:
+        case LIBSSH2_ERROR_SOCKET_SEND:
+        case LIBSSH2_ERROR_SOCKET_RECV:
+        case LIBSSH2_ERROR_SOCKET_DISCONNECT:
+        case LIBSSH2_ERROR_SOCKET_TIMEOUT:
+        case LIBSSH2_ERROR_BAD_SOCKET:
+        case LIBSSH2_ERROR_TIMEOUT:
+        case LIBSSH2_ERROR_EAGAIN:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool IsLibssh2Waitable(int rc) {
@@ -197,7 +219,7 @@ void SshTunnelSession::Run(const SshTunnelProfile& profile) {
 
         const std::string fingerprint = HostFingerprint(session);
         if (!profile.expectedFingerprint.empty() && fingerprint != profile.expectedFingerprint) {
-            throw std::runtime_error("SSH 主机指纹不匹配，服务端返回: " + fingerprint);
+            throw PermanentError("SSH 主机指纹不匹配，服务端返回: " + fingerprint);
         }
         PushEvent({ "host-fingerprint", fingerprint, "" });
 
@@ -211,9 +233,15 @@ void SshTunnelSession::Run(const SshTunnelProfile& profile) {
                 privateKey.c_str(),
                 privateKey.size(),
                 profile.passphrase.empty() ? nullptr : profile.passphrase.c_str());
-        });
+        }, true);
 
         RunLocalForward(session, profile);
+    } catch (const PermanentError& error) {
+        failed = true;
+        if (!stopRequested_) {
+            PushError(error.what());
+            PushState("rejected");
+        }
     } catch (const std::exception& error) {
         failed = true;
         if (!stopRequested_) {
@@ -234,19 +262,19 @@ void SshTunnelSession::Run(const SshTunnelProfile& profile) {
 
 void SshTunnelSession::ValidateProfile(const SshTunnelProfile& profile) {
     if (TrimWhitespace(profile.host).empty()) {
-        throw std::runtime_error("请输入外网 IP 或域名");
+        throw PermanentError("请输入外网 IP 或域名");
     }
     if (profile.port < 1 || profile.port > 65535) {
-        throw std::runtime_error("SSH 端口无效");
+        throw PermanentError("SSH 端口无效");
     }
     if (TrimWhitespace(profile.username).empty()) {
-        throw std::runtime_error("请输入 SSH 用户名");
+        throw PermanentError("请输入 SSH 用户名");
     }
     if (TrimWhitespace(profile.privateKey).empty()) {
-        throw std::runtime_error("请输入 SSH 私钥");
+        throw PermanentError("请输入 SSH 私钥");
     }
     if (profile.remotePort < 1 || profile.remotePort > 65535) {
-        throw std::runtime_error("远端服务端口无效");
+        throw PermanentError("远端服务端口无效");
     }
 }
 
@@ -336,7 +364,8 @@ void SshTunnelSession::ConfigureSocket(int fd) {
 void SshTunnelSession::LoopLibssh2(
     LIBSSH2_SESSION* session,
     const std::string& label,
-    const std::function<int()>& operation) {
+    const std::function<int()>& operation,
+    bool rejectionIsPermanent) {
     int rc = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLibssh2OperationTimeoutMs);
     while (!stopRequested_) {
@@ -353,7 +382,11 @@ void SshTunnelSession::LoopLibssh2(
         throw std::runtime_error(label + "已取消");
     }
     if (rc != 0) {
-        throw std::runtime_error(Libssh2LastError(session, label + "失败", rc));
+        const std::string message = Libssh2LastError(session, label + "失败", rc);
+        if (rejectionIsPermanent && !IsTransportError(rc)) {
+            throw PermanentError(message);
+        }
+        throw std::runtime_error(message);
     }
 }
 

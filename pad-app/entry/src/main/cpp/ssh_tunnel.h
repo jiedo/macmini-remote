@@ -61,7 +61,11 @@ private:
     void ValidateProfile(const SshTunnelProfile& profile);
     int ConnectTcp(const std::string& host, int32_t port, int32_t timeoutMs);
     void ConfigureSocket(int fd);
-    void LoopLibssh2(LIBSSH2_SESSION* session, const std::string& label, const std::function<int()>& operation);
+    void LoopLibssh2(
+        LIBSSH2_SESSION* session,
+        const std::string& label,
+        const std::function<int()>& operation,
+        bool rejectionIsPermanent = false);
     void RunLocalForward(LIBSSH2_SESSION* session, const SshTunnelProfile& profile);
     void PumpForwardConnections(LIBSSH2_SESSION* session, std::vector<ForwardConnection>& connections);
     void PumpForwardConnection(LIBSSH2_SESSION* session, ForwardConnection& connection);

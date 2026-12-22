@@ -25,7 +25,8 @@ export struct ConnectionSettings {
   @Link keyboardFocused: boolean;
   @Prop connectionMode: string;
   @Prop isConnected: boolean;
-  @Prop sshConnecting: boolean;
+  /** A session is connecting, connected or retrying. */
+  @Prop sessionWanted: boolean;
   @Prop sshErrorText: string;
   @Prop hostSummary: string;
   @Prop hasPermissionWarn: boolean;
@@ -132,16 +133,16 @@ export struct ConnectionSettings {
             })
             .onSubmit(() => {
               this.dismissKeyboard();
-              if (!this.isConnected) {
+              if (!this.sessionWanted) {
                 this.toggleConnect();
               }
             })
 
-          Button(this.isConnected ? '断开' : '连接')
+          Button(this.isConnected ? '断开' : (this.sessionWanted ? '取消' : '连接'))
             .height(36)
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .backgroundColor(this.isConnected ? '#DC2626' : '#2563EB')
+            .backgroundColor(this.sessionWanted ? '#DC2626' : '#2563EB')
             .fontColor('#FFFFFF')
             .borderRadius(8)
             .padding({ left: 14, right: 14 })
@@ -283,11 +284,11 @@ export struct ConnectionSettings {
                 this.sshPassphrase = val;
               })
 
-            Button(this.isConnected ? '断开' : (this.sshConnecting ? '取消' : 'SSH 连接'))
+            Button(this.isConnected ? '断开' : (this.sessionWanted ? '取消' : 'SSH 连接'))
               .height(34)
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
-              .backgroundColor(this.isConnected || this.sshConnecting ? '#DC2626' : '#2563EB')
+              .backgroundColor(this.sessionWanted ? '#DC2626' : '#2563EB')
               .fontColor('#FFFFFF')
               .borderRadius(8)
               .padding({ left: 14, right: 14 })

@@ -46,6 +46,14 @@ export const STREAM_PRESETS: StreamQualityPreset[] = [
   ULTRA_STREAM_PRESET
 ];
 
+// Idle rate of the "自动" frame-rate option; the server raises it to 30 while the user is operating.
+const AUTO_BASE_FPS: number = 4;
+
+/** Every preset follows user input except the one that exists purely to save traffic. */
+export function isAdaptivePreset(id: string): boolean {
+  return id !== 'saver' && STREAM_PRESETS.some((preset: StreamQualityPreset) => preset.id === id);
+}
+
 const STREAM_WIDTH_OPTIONS: number[] = [640, 960, 1280, 1600, 1920, 2560, 2940];
 const STREAM_FPS_OPTIONS: number[] = [1, 2, 4, 8, 15, 30];
 const STREAM_QUALITY_OPTIONS: number[] = [0.25, 0.45, 0.60, 0.75, 0.90];
@@ -59,9 +67,11 @@ export struct StreamSettings {
   @Prop streamWidth: number;
   @Prop streamFps: number;
   @Prop streamQuality: number;
+  @Prop streamAdaptive: boolean;
   @Require applyDisplayProfile: (profile: string) => void = () => {};
   @Require selectStreamPreset: (preset: StreamQualityPreset) => void = () => {};
-  @Require applyCustomStreamSettings: (width: number, fps: number, quality: number) => void = () => {};
+  @Require applyCustomStreamSettings: (width: number, fps: number, quality: number, adaptive: boolean) => void =
+    () => {};
   @Require scheduleRoiUpdate: (delayMs: number) => void = () => {};
 
   build() {
@@ -132,7 +142,7 @@ export struct StreamSettings {
           .fontWeight(FontWeight.Medium)
           .fontColor('#F8FAFC')
         Blank()
-        Text(`${this.streamWidth}px · ${this.streamFps}F · ${Math.round(this.streamQuality * 100)}%`)
+        Text(`${this.streamWidth}px · ${this.streamAdaptive ? '自动' : `${this.streamFps}`}F · ${Math.round(this.streamQuality * 100)}%`)
           .fontSize(11)
           .fontColor('#38BDF8')
       }
@@ -170,7 +180,8 @@ export struct StreamSettings {
               .borderRadius(6)
               .padding({ left: 8, right: 8 })
               .margin({ right: 6, bottom: 4 })
-              .onClick(() => this.applyCustomStreamSettings(w, this.streamFps, this.streamQuality))
+              .onClick(() => this.applyCustomStreamSettings(
+                w, this.streamFps, this.streamQuality, this.streamAdaptive))
           }, (w: number) => `w_${w}`)
         }
         .layoutWeight(1)
@@ -183,15 +194,24 @@ export struct StreamSettings {
           .fontSize(11)
           .fontColor('#94A3B8')
           .width(30)
+        Button('自动')
+          .height(26)
+          .fontSize(11)
+          .backgroundColor(this.streamAdaptive ? '#334155' : '#0B1120')
+          .fontColor(this.streamAdaptive ? '#4ADE80' : '#CBD5E1')
+          .borderRadius(6)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => this.applyCustomStreamSettings(
+            this.streamWidth, AUTO_BASE_FPS, this.streamQuality, true))
         ForEach(STREAM_FPS_OPTIONS, (f: number) => {
           Button(`${f}`)
             .height(26)
             .fontSize(11)
-            .backgroundColor(this.streamFps === f ? '#334155' : '#0B1120')
-            .fontColor(this.streamFps === f ? '#4ADE80' : '#CBD5E1')
+            .backgroundColor(!this.streamAdaptive && this.streamFps === f ? '#334155' : '#0B1120')
+            .fontColor(!this.streamAdaptive && this.streamFps === f ? '#4ADE80' : '#CBD5E1')
             .borderRadius(6)
             .padding({ left: 10, right: 10 })
-            .onClick(() => this.applyCustomStreamSettings(this.streamWidth, f, this.streamQuality))
+            .onClick(() => this.applyCustomStreamSettings(this.streamWidth, f, this.streamQuality, false))
         }, (f: number) => `f_${f}`)
       }
       .width('100%')
@@ -210,7 +230,8 @@ export struct StreamSettings {
             .fontColor(Math.abs(this.streamQuality - q) < 0.03 ? '#FBBF24' : '#CBD5E1')
             .borderRadius(6)
             .padding({ left: 8, right: 8 })
-            .onClick(() => this.applyCustomStreamSettings(this.streamWidth, this.streamFps, q))
+            .onClick(() => this.applyCustomStreamSettings(
+              this.streamWidth, this.streamFps, q, this.streamAdaptive))
         }, (q: number) => `q_${q}`)
       }
       .width('100%')

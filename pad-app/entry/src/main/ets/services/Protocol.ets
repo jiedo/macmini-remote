@@ -125,6 +125,12 @@ export interface StreamConfigMessage {
   quality: number;
   width: number;
   showsCursor?: boolean;
+  /** Let the server raise the frame rate above `fps` while input is arriving. */
+  adaptiveFps?: boolean;
+}
+
+export interface PingMessage {
+  type: string;
 }
 
 export interface RequestKeyFrameMessage {

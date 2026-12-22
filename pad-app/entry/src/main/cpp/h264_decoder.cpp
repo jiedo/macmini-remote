@@ -1,3 +1,4 @@
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -23,60 +24,86 @@
 
 namespace {
 
+// Undecoded frames tolerated before the queue is dropped (covers decoder start-up at 30 fps).
+constexpr size_t kMaxPendingFrames = 8;
 constexpr int32_t kMaxSlots = 6; // 0..3 = display 0..3 base full-screen, 4 = ROI buffer A, 5 = ROI buffer B
 
-struct RenderedEvent {
+struct SlotEvent {
     int32_t slot;
     int32_t generation;
 };
 
-std::mutex g_cbMutex;
-napi_threadsafe_function g_frameRenderedTsfn = nullptr;
-
-void CallJsFrameRendered(napi_env env, napi_value jsCb, void *context, void *data) {
-    (void)context;
-    auto *ev = static_cast<RenderedEvent *>(data);
-    if (ev == nullptr) {
-        return;
+// One JS callback invoked as cb(slot, generation) from any decoder thread.
+class SlotCallback {
+public:
+    void Set(napi_env env, napi_value jsFunction, const char *name) {
+        Release();
+        napi_valuetype type = napi_undefined;
+        if (napi_typeof(env, jsFunction, &type) != napi_ok || type != napi_function) {
+            return;
+        }
+        napi_value resourceName = nullptr;
+        napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resourceName);
+        napi_threadsafe_function tsfn = nullptr;
+        if (napi_create_threadsafe_function(
+                env, jsFunction, nullptr, resourceName, 0, 1, nullptr, nullptr, nullptr,
+                CallJs, &tsfn) == napi_ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tsfn_ = tsfn;
+        }
     }
-    int32_t slot = ev->slot;
-    int32_t gen = ev->generation;
-    delete ev;
 
-    if (env == nullptr || jsCb == nullptr) {
-        return;
+    void Notify(int32_t slot, int32_t generation) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (tsfn_ == nullptr) {
+            return;
+        }
+        auto *ev = new SlotEvent{slot, generation};
+        if (napi_call_threadsafe_function(tsfn_, ev, napi_tsfn_nonblocking) != napi_ok) {
+            delete ev;
+        }
     }
-    napi_value argv[2] = {nullptr, nullptr};
-    napi_create_int32(env, slot, &argv[0]);
-    napi_create_int32(env, gen, &argv[1]);
-    napi_value undef = nullptr;
-    napi_get_undefined(env, &undef);
-    napi_call_function(env, undef, jsCb, 2, argv, nullptr);
-}
 
-void NotifyFrameRendered(int32_t slot, int32_t generation) {
-    std::lock_guard<std::mutex> lock(g_cbMutex);
-    if (g_frameRenderedTsfn == nullptr) {
-        return;
+    void Release() {
+        napi_threadsafe_function oldTsfn = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            oldTsfn = tsfn_;
+            tsfn_ = nullptr;
+        }
+        if (oldTsfn != nullptr) {
+            napi_release_threadsafe_function(oldTsfn, napi_tsfn_abort);
+        }
     }
-    auto *ev = new RenderedEvent{slot, generation};
-    napi_status st = napi_call_threadsafe_function(g_frameRenderedTsfn, ev, napi_tsfn_nonblocking);
-    if (st != napi_ok) {
+
+private:
+    static void CallJs(napi_env env, napi_value jsCb, void *context, void *data) {
+        (void)context;
+        auto *ev = static_cast<SlotEvent *>(data);
+        if (ev == nullptr) {
+            return;
+        }
+        int32_t slot = ev->slot;
+        int32_t gen = ev->generation;
         delete ev;
-    }
-}
 
-void ReleaseCallback() {
-    napi_threadsafe_function oldTsfn = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_cbMutex);
-        oldTsfn = g_frameRenderedTsfn;
-        g_frameRenderedTsfn = nullptr;
+        if (env == nullptr || jsCb == nullptr) {
+            return;
+        }
+        napi_value argv[2] = {nullptr, nullptr};
+        napi_create_int32(env, slot, &argv[0]);
+        napi_create_int32(env, gen, &argv[1]);
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        napi_call_function(env, undef, jsCb, 2, argv, nullptr);
     }
-    if (oldTsfn != nullptr) {
-        napi_release_threadsafe_function(oldTsfn, napi_tsfn_abort);
-    }
-}
+
+    std::mutex mutex_;
+    napi_threadsafe_function tsfn_ = nullptr;
+};
+
+SlotCallback g_frameRendered;
+SlotCallback g_keyFrameNeeded;
 
 struct InputSlot {
     uint32_t index;
@@ -99,8 +126,8 @@ public:
     }
 
     bool AttachSurface(uint64_t surfaceId) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        DestroyDecoderLocked();
+        std::unique_lock<std::mutex> lock(mutex_);
+        DestroyDecoder(lock);
         DestroyWindowLocked();
 
         OHNativeWindow *win = nullptr;
@@ -117,8 +144,8 @@ public:
     }
 
     void DetachSurface() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        DestroyDecoderLocked();
+        std::unique_lock<std::mutex> lock(mutex_);
+        DestroyDecoder(lock);
         DestroyWindowLocked();
     }
 
@@ -127,7 +154,7 @@ public:
             return false;
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         if (window_ == nullptr) {
             return false;
         }
@@ -137,15 +164,21 @@ public:
             if (!isKeyFrame) {
                 return false;
             }
-            if (!InitDecoderLocked(width, height)) {
+            if (!InitDecoder(lock, width, height)) {
                 return false;
             }
         }
 
-        if (isKeyFrame && !pendingFrames_.empty()) {
+        if (isKeyFrame) {
             pendingFrames_.clear();
-        } else if (pendingFrames_.size() >= 4) {
-            pendingFrames_.pop_front();
+            awaitingKeyFrame_ = false;
+        } else if (awaitingKeyFrame_) {
+            return false;
+        } else if (pendingFrames_.size() >= kMaxPendingFrames) {
+            // Every later P-frame depends on the ones being dropped, so nothing is decodable until the next IDR.
+            OH_LOG_WARN(LOG_APP, "[slot %{public}d] Decoder backlog, waiting for keyframe", slotId_);
+            WaitForKeyFrameLocked();
+            return false;
         }
 
         PendingFrame frame;
@@ -156,8 +189,7 @@ public:
         ptsCounterUs_ += 33333;
         pendingFrames_.push_back(std::move(frame));
 
-        DrainQueueLocked();
-        return true;
+        return DrainQueueLocked();
     }
 
 private:
@@ -167,10 +199,14 @@ private:
             return;
         }
         OH_LOG_ERROR(LOG_APP, "[slot %{public}d] OH_VideoDecoder error: %{public}d", self->slotId_, errorCode);
-        std::lock_guard<std::mutex> lock(self->mutex_);
-        if (self->decoder_ == codec) {
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            if (self->decoder_ != codec || self->needsReset_) {
+                return;
+            }
             self->needsReset_ = true;
         }
+        g_keyFrameNeeded.Notify(self->slotId_, 0);
     }
 
     static void OnStreamChanged(OH_AVCodec *codec, OH_AVFormat *format, void *userData) {
@@ -190,12 +226,19 @@ private:
         if (self == nullptr || buffer == nullptr) {
             return;
         }
-        std::lock_guard<std::mutex> lock(self->mutex_);
-        if (self->decoder_ != codec || self->needsReset_) {
-            return;
+        bool ok = true;
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            if (self->decoder_ != codec || self->needsReset_) {
+                return;
+            }
+            self->freeInputSlots_.push_back({index, buffer});
+            ok = self->DrainQueueLocked();
         }
-        self->freeInputSlots_.push_back({index, buffer});
-        self->DrainQueueLocked();
+        if (!ok) {
+            // No DecodeFrame() caller to report to here, and a static screen may never send another frame.
+            g_keyFrameNeeded.Notify(self->slotId_, 0);
+        }
     }
 
     static void OnNewOutputBuffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *userData) {
@@ -204,7 +247,16 @@ private:
             return;
         }
 
-        int32_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            if (self->decoder_ != codec) {
+                // Being torn down: Stop() reclaims the buffer, and the codec may no longer be touched.
+                return;
+            }
+            // Keeps the codec alive until the render call below returns (see DestroyDecoder).
+            self->activeOutputCalls_++;
+        }
+
         int64_t outPts = -1;
         if (buffer != nullptr) {
             OH_AVCodecBufferAttr attr;
@@ -212,25 +264,25 @@ private:
                 outPts = attr.pts;
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(self->mutex_);
-            if (self->decoder_ != codec) {
-                OH_VideoDecoder_FreeOutputBuffer(codec, index);
-                return;
-            }
-            gen = self->ResolveGenerationLocked(outPts);
-        }
-
         // Render directly to the bound XComponent Surface (zero-copy hardware path)
         OH_AVErrCode err = OH_VideoDecoder_RenderOutputBuffer(codec, index);
         if (err != AV_ERR_OK) {
             OH_LOG_WARN(LOG_APP, "[slot %{public}d] RenderOutputBuffer failed: %{public}d",
                         self->slotId_, static_cast<int32_t>(err));
             OH_VideoDecoder_FreeOutputBuffer(codec, index);
-            return;
         }
 
-        NotifyFrameRendered(self->slotId_, gen);
+        int32_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            gen = self->ResolveGenerationLocked(outPts);
+            self->activeOutputCalls_--;
+        }
+        self->outputIdle_.notify_all();
+
+        if (err == AV_ERR_OK) {
+            g_frameRendered.Notify(self->slotId_, gen);
+        }
     }
 
     int32_t ResolveGenerationLocked(int64_t pts) {
@@ -246,8 +298,8 @@ private:
         return lastSubmittedGen_;
     }
 
-    bool InitDecoderLocked(int32_t width, int32_t height) {
-        DestroyDecoderLocked();
+    bool InitDecoder(std::unique_lock<std::mutex> &lock, int32_t width, int32_t height) {
+        DestroyDecoder(lock);
 
         OH_AVCodec *codec = OH_VideoDecoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
         if (codec == nullptr) {
@@ -310,7 +362,7 @@ private:
         if (ret != AV_ERR_OK) {
             OH_LOG_ERROR(LOG_APP, "[slot %{public}d] Start failed: %{public}d",
                          slotId_, static_cast<int32_t>(ret));
-            DestroyDecoderLocked();
+            DestroyDecoder(lock);
             return false;
         }
 
@@ -319,9 +371,15 @@ private:
         return true;
     }
 
-    void DrainQueueLocked() {
+    void WaitForKeyFrameLocked() {
+        pendingFrames_.clear();
+        awaitingKeyFrame_ = true;
+    }
+
+    // Returns false when queued frames were lost and decoding can only resume from a new IDR.
+    bool DrainQueueLocked() {
         if (decoder_ == nullptr || needsReset_) {
-            return;
+            return false;
         }
         while (!freeInputSlots_.empty() && !pendingFrames_.empty()) {
             InputSlot slot = freeInputSlots_.front();
@@ -335,7 +393,8 @@ private:
                 OH_LOG_WARN(LOG_APP, "[slot %{public}d] Input buffer too small: cap=%{public}d, frame=%{public}zu",
                             slotId_, cap, frame.data.size());
                 freeInputSlots_.push_front(slot);
-                continue;
+                WaitForKeyFrameLocked();
+                return false;
             }
 
             std::memcpy(dst, frame.data.data(), frame.data.size());
@@ -357,21 +416,29 @@ private:
                 OH_LOG_ERROR(LOG_APP, "[slot %{public}d] PushInputBuffer failed: %{public}d",
                              slotId_, static_cast<int32_t>(err));
                 needsReset_ = true;
-                break;
+                return false;
             }
         }
+        return true;
     }
 
-    void DestroyDecoderLocked() {
+    // Detaches the codec first so new callbacks bail out, then waits for a render call already in progress.
+    // Stop() runs unlocked: whether it waits for running callbacks is undocumented, and those need mutex_.
+    // Only the JS thread attaches/decodes/detaches, so no other caller can slip in while unlocked.
+    void DestroyDecoder(std::unique_lock<std::mutex> &lock) {
+        OH_AVCodec *codec = decoder_;
+        decoder_ = nullptr;
+        if (codec != nullptr) {
+            outputIdle_.wait(lock, [this]() { return activeOutputCalls_ == 0; });
+            lock.unlock();
+            OH_VideoDecoder_Stop(codec);
+            OH_VideoDecoder_Destroy(codec);
+            lock.lock();
+        }
         freeInputSlots_.clear();
         pendingFrames_.clear();
         ptsGenerations_.clear();
-        if (decoder_ != nullptr) {
-            OH_AVCodec *codec = decoder_;
-            decoder_ = nullptr;
-            OH_VideoDecoder_Stop(codec);
-            OH_VideoDecoder_Destroy(codec);
-        }
+        awaitingKeyFrame_ = false;
         width_ = 0;
         height_ = 0;
         needsReset_ = false;
@@ -393,6 +460,9 @@ private:
     int32_t width_ = 0;
     int32_t height_ = 0;
     bool needsReset_ = false;
+    bool awaitingKeyFrame_ = false;
+    int32_t activeOutputCalls_ = 0;
+    std::condition_variable outputIdle_;
     int64_t ptsCounterUs_ = 0;
     int32_t lastSubmittedGen_ = 0;
     std::deque<std::pair<int64_t, int32_t>> ptsGenerations_;
@@ -476,25 +546,14 @@ napi_value DecodeFrame(napi_env env, napi_callback_info info) {
     return result;
 }
 
-napi_value SetFrameRenderedCallback(napi_env env, napi_callback_info info) {
+napi_value SetSlotCallback(napi_env env, napi_callback_info info, SlotCallback &callback, const char *name) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-
-    ReleaseCallback();
     if (argc >= 1) {
-        napi_valuetype type = napi_undefined;
-        if (napi_typeof(env, args[0], &type) == napi_ok && type == napi_function) {
-            napi_value resourceName = nullptr;
-            napi_create_string_utf8(env, "H264FrameRendered", NAPI_AUTO_LENGTH, &resourceName);
-            napi_threadsafe_function tsfn = nullptr;
-            if (napi_create_threadsafe_function(
-                    env, args[0], nullptr, resourceName, 0, 1, nullptr, nullptr, nullptr,
-                    CallJsFrameRendered, &tsfn) == napi_ok) {
-                std::lock_guard<std::mutex> lock(g_cbMutex);
-                g_frameRenderedTsfn = tsfn;
-            }
-        }
+        callback.Set(env, args[0], name);
+    } else {
+        callback.Release();
     }
 
     napi_value undef = nullptr;
@@ -502,9 +561,18 @@ napi_value SetFrameRenderedCallback(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+napi_value SetFrameRenderedCallback(napi_env env, napi_callback_info info) {
+    return SetSlotCallback(env, info, g_frameRendered, "H264FrameRendered");
+}
+
+napi_value SetKeyFrameNeededCallback(napi_env env, napi_callback_info info) {
+    return SetSlotCallback(env, info, g_keyFrameNeeded, "H264KeyFrameNeeded");
+}
+
 napi_value ReleaseAll(napi_env env, napi_callback_info info) {
     (void)info;
-    ReleaseCallback();
+    g_frameRendered.Release();
+    g_keyFrameNeeded.Release();
     for (int32_t i = 0; i < kMaxSlots; ++i) {
         g_decoders[i].DetachSurface();
     }
@@ -519,6 +587,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"detachSurface", nullptr, DetachSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"decodeFrame", nullptr, DecodeFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setFrameRenderedCallback", nullptr, SetFrameRenderedCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setKeyFrameNeededCallback", nullptr, SetKeyFrameNeededCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"release", nullptr, ReleaseAll, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

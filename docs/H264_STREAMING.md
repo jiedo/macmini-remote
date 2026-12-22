@@ -72,10 +72,12 @@ RemoteServer (WebSocket 0x07/0x08 + 背压 IDR 恢复) ────────�
 
 ### 3.2 核心 JSON 控制消息
 - **`hello` / `client_hello`**：校验 `protocolMajor = 2`，下发显示器列表、当前活跃屏幕与权限状态。
-- **`stream_config`**：控制 `screen`、`downlinkAudio`、`width`、`fps`、`quality`、`showsCursor`。
+- **`stream_config`**：控制 `screen`、`downlinkAudio`、`width`、`fps`、`quality`、`showsCursor`、`adaptiveFps`（有键鼠输入时临时升到 30fps，停手 1 秒后回落到 `fps`；不触发重配与 IDR）。
 - **`set_roi`**：双指放大/拖动结束后下发可见区域 `(active, x, y, w, h)`，服务端切换 `sourceRect` 并维持 H.264 编码。
 - **`select_display`**：切换多显示器（服务端持久化追踪 `appliedDisplayID`，避免重配任务取消导致漏切）。
-- **`request_keyframe`**：客户端在 `XComponent` 就绪或解码器恢复时主动请求 IDR 关键帧。
+- **`request_keyframe`**：客户端在 `XComponent` 就绪或解码器恢复时主动请求 IDR 关键帧。屏幕静止时服务端用保留的最后一帧重新编码 IDR。
+- **`ping` / `pong`**：客户端应用层心跳，用于发现假死链路。
+- **`session_replaced`**：新客户端接管时通知旧客户端，旧客户端不应自动重连。
 
 ---
 
@@ -94,11 +96,11 @@ RemoteServer (WebSocket 0x07/0x08 + 背压 IDR 恢复) ────────�
   - 持久化追踪 `appliedDisplayID`，确保多屏切换（`updateContentFilter`）在连续 `stream_config` 重配时永不丢失。
   - 检查 `SCStreamFrameInfo.status`，跳过 `.idle` / `.blank` / `.suspended` 帧，实现屏幕静止 0 带宽占用。
 - **`mac-server/Sources/MacMiniRemote/RemoteServer.swift`**
-  - 统一通过 `0x07`（全屏）与 `0x08`（局部 ROI）发送 H.264 帧，并共用背压丢帧 + IDR 恢复策略，彻底避免弱网丢 P 帧导致的花屏/绿屏。
+  - 统一通过 `0x07`（全屏）与 `0x08`（局部 ROI）发送 H.264 帧，并共用背压丢帧 + IDR 恢复策略（发送队列排空后才请求一次 IDR），彻底避免弱网丢 P 帧导致的花屏/绿屏。
 
 ### 4.2 MatePad 客户端（`pad-app`）
 - **`pad-app/entry/src/main/cpp/h264_decoder.cpp`** & **`CMakeLists.txt`**
-  - 构建原生共享库 `libh264decoder.so`，支持 **3 槽位独立硬件解码器**（Slot 0 全屏底图、Slot 1 ROI 缓冲 A、Slot 2 ROI 缓冲 B），暴露 `attachSurface(slot, surfaceId)`、`detachSurface(slot)`、`decodeFrame(slot, data, isKeyFrame, width, height, generation)`、`setFrameRenderedCallback(cb)`、`release()`。
+  - 构建原生共享库 `libh264decoder.so`，支持 **3 槽位独立硬件解码器**（Slot 0 全屏底图、Slot 1 ROI 缓冲 A、Slot 2 ROI 缓冲 B），暴露 `attachSurface(slot, surfaceId)`、`detachSurface(slot)`、`decodeFrame(slot, data, isKeyFrame, width, height, generation)`、`setFrameRenderedCallback(cb)`、`setKeyFrameNeededCallback(cb)`、`release()`。
   - 开启 `OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY = 1`；输出回调执行 `OH_VideoDecoder_RenderOutputBuffer` 真正上屏后，通过 `napi_threadsafe_function` 回传 `(slot, generation)` 通知 ArkTS。
 - **`pad-app/entry/src/main/ets/pages/Index.ets`**
   - 所有视频层使用 **`XComponentType.TEXTURE`**（零拷贝 GPU 纹理并由 ArkUI 同帧合成，彻底消除独立 `SURFACE` 图层在缩放/拖动时的抖动与打架）。
@@ -134,6 +136,5 @@ make ai
 
 ## 7. 后续可继续演进的方向
 
-1. **操作驱动自适应帧率**：空闲/Agent 吐字时自动降到 3–5 fps，检测到触摸/滚轮/键鼠输入后 1 秒内瞬时拉高到 15–30 fps。
-2. **HEVC (H.265) 硬件流**：同架构仅需将编解码 MIME/Codec 切换为 HEVC，可在同等清晰度下再省约 25%–35% 带宽。
-3. **单帧快照模式**：在遥控器模式下增加“点一下刷新一帧”按钮，面向极省流 4G 场景。
+1. **HEVC (H.265) 硬件流**：同架构仅需将编解码 MIME/Codec 切换为 HEVC，可在同等清晰度下再省约 25%–35% 带宽。
+2. **单帧快照模式**：在遥控器模式下增加“点一下刷新一帧”按钮，面向极省流 4G 场景。

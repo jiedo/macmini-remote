@@ -13,6 +13,7 @@ import {
   MouseClickMessage,
   MouseMoveMessage,
   packBinaryMessage,
+  PingMessage,
   PROTOCOL_MAJOR,
   ReleaseAllMessage,
   RequestKeyFrameMessage,
@@ -31,6 +32,9 @@ import {
 
 const DOMAIN = 0x0001;
 const LOG_TAG = 'RemoteClient';
+const CONNECT_TIMEOUT_MS: number = 10000;
+const HEARTBEAT_INTERVAL_MS: number = 4000;
+const HEARTBEAT_TIMEOUT_MS: number = 10000;
 
 export interface TrafficStats {
   rxBytesPerSec: number;
@@ -48,6 +52,8 @@ export interface RemoteClientCallbacks {
   onPrivacyCurtainChange?: (enabled: boolean) => void;
   onDisplayProfileState?: (ok: boolean, message: string) => void;
   onVersionMismatch?: (message: string) => void;
+  /** Another client took over the server; reconnecting would only steal the session back. */
+  onSessionReplaced?: (message: string) => void;
   onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
   onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
   onScreenH264RoiFrame: (
@@ -74,6 +80,12 @@ export class RemoteClient {
   private intervalTxBytes: number = 0;
   private lastStatsTime: number = 0;
   private statsTimer: number = -1;
+  private connectTimer: number = -1;
+  private heartbeatTimer: number = -1;
+  private probeTimer: number = -1;
+  private lastHeartbeatMs: number = 0;
+  // Any inbound message proves the link is alive; a pong may be queued behind a large video frame.
+  private lastRxMs: number = 0;
 
   constructor(callbacks: RemoteClientCallbacks) {
     this.callbacks = callbacks;
@@ -103,7 +115,9 @@ export class RemoteClient {
       }
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket opened: %{public}s', url);
       this.connected = true;
+      this.clearConnectTimer();
       this.startStatsTimer();
+      this.startHeartbeat(socket);
       const clientHello: ClientHelloMessage = {
         type: 'client_hello',
         clientVersion: APP_VERSION,
@@ -121,6 +135,7 @@ export class RemoteClient {
         hilog.error(DOMAIN, LOG_TAG, 'Receive error: %{public}s', JSON.stringify(err));
         return;
       }
+      this.lastRxMs = Date.now();
       if (typeof value === 'string') {
         this.recordRx(this.utf8ByteLength(value));
         this.handleText(value);
@@ -135,10 +150,7 @@ export class RemoteClient {
         return;
       }
       hilog.info(DOMAIN, LOG_TAG, 'WebSocket closed: %{public}d %{public}s', result.code, result.reason);
-      this.connected = false;
-      this.ws = null;
-      this.stopStatsTimer();
-      this.callbacks.onDisconnected(result.reason.length > 0 ? result.reason : '连接已断开');
+      this.fail(socket, result.reason.length > 0 ? result.reason : '连接已断开');
     });
 
     socket.on('error', (err: BusinessError) => {
@@ -146,9 +158,7 @@ export class RemoteClient {
         return;
       }
       hilog.error(DOMAIN, LOG_TAG, 'WebSocket error: %{public}s', JSON.stringify(err));
-      this.connected = false;
-      this.stopStatsTimer();
-      this.callbacks.onDisconnected(`连接失败 (${err.code})`);
+      this.fail(socket, `连接失败 (${err.code})`);
     });
 
     socket.connect(url, (err: BusinessError, _ok: boolean) => {
@@ -157,19 +167,94 @@ export class RemoteClient {
       }
       if (err) {
         hilog.error(DOMAIN, LOG_TAG, 'Connect failed: %{public}s', JSON.stringify(err));
-        this.connected = false;
-        this.stopStatsTimer();
-        this.callbacks.onDisconnected(`无法连接: ${err.message}`);
+        this.fail(socket, `无法连接: ${err.message}`);
       }
     });
+
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = -1;
+      this.fail(socket, '连接超时');
+    }, CONNECT_TIMEOUT_MS);
+  }
+
+  /** Reports a dead link exactly once, whichever of close / error / timeout notices it first. */
+  private fail(socket: webSocket.WebSocket, reason: string): void {
+    if (this.ws !== socket) {
+      return;
+    }
+    this.disconnect();
+    this.callbacks.onDisconnected(reason);
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer >= 0) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = -1;
+    }
+  }
+
+  private sendPing(): void {
+    const msg: PingMessage = { type: 'ping' };
+    this.sendJson(msg);
+  }
+
+  private startHeartbeat(socket: webSocket.WebSocket): void {
+    this.stopHeartbeat();
+    this.lastRxMs = Date.now();
+    this.lastHeartbeatMs = this.lastRxMs;
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      if (now - this.lastHeartbeatMs > HEARTBEAT_INTERVAL_MS * 2) {
+        // Timers were frozen (app suspended), so the silence says nothing about the link yet.
+        this.lastRxMs = now;
+      }
+      this.lastHeartbeatMs = now;
+      if (now - this.lastRxMs > HEARTBEAT_TIMEOUT_MS) {
+        this.fail(socket, '连接超时，网络可能已中断');
+        return;
+      }
+      this.sendPing();
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer >= 0) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+    if (this.probeTimer >= 0) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = -1;
+    }
+  }
+
+  /** Fails the link unless the server answers within `timeoutMs` (e.g. after returning to the foreground). */
+  public probe(timeoutMs: number): void {
+    const socket = this.ws;
+    if (!this.connected || socket === null || this.probeTimer >= 0) {
+      return;
+    }
+    const startMs = Date.now();
+    this.lastRxMs = startMs - 1;
+    this.sendPing();
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = -1;
+      if (this.lastRxMs < startMs) {
+        this.fail(socket, '连接已失效');
+      }
+    }, timeoutMs);
   }
 
   public disconnect(): void {
     this.connected = false;
+    this.clearConnectTimer();
+    this.stopHeartbeat();
     this.stopStatsTimer();
     if (this.ws !== null) {
       try {
-        this.ws.close();
+        this.ws.close((_err: BusinessError) => {
+          // A socket that never opened reports an error here; there is nothing left to clean up.
+        });
       } catch (_e) {
         // ignore
       }
@@ -278,6 +363,10 @@ export class RemoteClient {
       } else if (msg.type === 'display_profile_state') {
         if (this.callbacks.onDisplayProfileState !== undefined) {
           this.callbacks.onDisplayProfileState(msg.ok === true, msg.message ?? '');
+        }
+      } else if (msg.type === 'session_replaced') {
+        if (this.callbacks.onSessionReplaced !== undefined) {
+          this.callbacks.onSessionReplaced(msg.message ?? '已被其他设备接管');
         }
       } else if (msg.type === 'version_mismatch') {
         const reason = msg.message ?? `版本不兼容（Server v${msg.serverVersion ?? '?'}）`;
@@ -416,7 +505,8 @@ export class RemoteClient {
     fps: number = 15,
     quality: number = 0.50,
     width: number = 1280,
-    showsCursor: boolean = false
+    showsCursor: boolean = false,
+    adaptiveFps: boolean = false
   ): void {
     const msg: StreamConfigMessage = {
       type: 'stream_config',
@@ -425,7 +515,8 @@ export class RemoteClient {
       fps,
       quality,
       width,
-      showsCursor
+      showsCursor,
+      adaptiveFps
     };
     this.sendJson(msg);
   }
