@@ -128,6 +128,14 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        client.onSessionReplaced = { [weak self] msg in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.lastError = msg
+                self.endSession(reason: msg)
+            }
+        }
+
         client.onVideoPacket = { [weak self] packet in
             self?.rendererHub.enqueue(packet)
         }

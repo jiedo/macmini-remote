@@ -37,6 +37,8 @@ final class RemoteClient {
     var onPrivacyCurtainState: ((Bool) -> Void)?
     var onDisplayProfileState: ((Bool, String) -> Void)?
     var onVersionMismatch: ((String) -> Void)?
+    /// Another client took over the server; reconnecting would only steal the session back.
+    var onSessionReplaced: ((String) -> Void)?
     var onVideoPacket: ((H264VideoPacket) -> Void)?
     var onDownlinkAudio: ((Data) -> Void)?
     var onStatsUpdate: ((_ bandwidthKBps: Double, _ fps: Int, _ rttMs: Int?) -> Void)?
@@ -415,6 +417,9 @@ final class RemoteClient {
         case "version_mismatch":
             let message = json["message"] as? String ?? "客户端与服务端协议大版本不兼容"
             onVersionMismatch?(message)
+
+        case "session_replaced":
+            onSessionReplaced?(json["message"] as? String ?? "已被其他设备接管")
 
         case "pong":
             if lastPingSentAt > 0 {

@@ -201,6 +201,12 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        client.onSessionReplaced = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.showBanner(msg)
+            }
+        }
+
         client.onVideoPacket = { [weak self] packet in
             self?.rendererHub.enqueue(packet)
         }
