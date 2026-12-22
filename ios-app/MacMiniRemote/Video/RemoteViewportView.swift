@@ -1,5 +1,6 @@
 import UIKit
 import SwiftUI
+import GameController
 
 enum HapticKind {
     case tap
@@ -14,11 +15,15 @@ enum HapticKind {
 /// - Tap: left click at finger                - Tap: left click at cursor
 /// - Double tap: double click                 - Double tap: double click
 /// - Double tap + hold-drag: left drag        - Double tap + hold-drag: left drag
-/// - Long press: right click                  - Long press: right click
+/// - Long press, release: right click         - Long press, release: right click
+/// - Long press, move: left drag              - Long press, move: left drag
 /// - One finger drag: pan (zoomed) / scroll   - One finger drag: move cursor
 /// - Two finger drag: scroll                  - Two finger drag: scroll
 /// - Two finger tap: right click              - Two finger tap: right click
 /// - Pinch: zoom (ROI streamed at 1:1)        - Pinch: zoom
+/// - Three finger swipe: Spaces / Mission Control in both modes
+///
+/// A mouse or trackpad attached to the device controls the Mac pointer directly in either mode.
 final class RemoteViewportView: UIView {
     weak var client: RemoteClient?
     weak var rendererHub: VideoRendererHub?
@@ -26,7 +31,13 @@ final class RemoteViewportView: UIView {
     weak var keyboardForwarder: KeyboardForwarder? {
         didSet { keyInputView.forwarder = keyboardForwarder }
     }
-    var preferences = UserPreferences()
+    var preferences = UserPreferences() {
+        didSet {
+            if preferences.hdZoomEnabled != oldValue.hdZoomEnabled {
+                scheduleRoiUpdate(delay: 0)
+            }
+        }
+    }
     var onHaptic: ((HapticKind) -> Void)?
 
     var displays: [RemoteDisplayInfo] = [
@@ -48,6 +59,7 @@ final class RemoteViewportView: UIView {
     private var isRoiSentActive = false
     private var lastRoiDisplayIndex: Int?
     private var lastRoiRect: CGRect = .zero
+    private var lastLayoutSize: CGSize = .zero
 
     // Touch tracking
     private enum SingleMode { case none, pan, scroll, vscroll, hscroll, drag, pointer }
@@ -63,7 +75,9 @@ final class RemoteViewportView: UIView {
     private var touchDownTime: CFAbsoluteTime = 0
     private var touchMoved = false
     private var longPressTimer: Timer?
-    private var longPressTriggered = false
+    /// Long press recognized: releasing right-clicks, moving starts a left drag.
+    private var longPressArmed = false
+    private let longPressRing = CAShapeLayer()
     private var pendingDoubleTapDrag = false
     private var lastTapTime: CFAbsoluteTime = 0
     private var lastTapPoint: CGPoint = .zero
@@ -78,6 +92,24 @@ final class RemoteViewportView: UIView {
     private var pinchStartScale: CGFloat = 1
     private var pinchStartOffset: CGPoint = .zero
 
+    // Three-finger swipe
+    private var isThreeFinger = false
+    private var threeFingerFired = false
+    private var threeStartMid: CGPoint = .zero
+
+    // Momentum after a pan or scroll flick
+    private var momentumLink: CADisplayLink?
+    private var momentumVelocity: CGPoint = .zero
+    private var momentumMode: SingleMode = .none
+    private var momentumTimestamp: CFTimeInterval = 0
+    private var trackedVelocity: CGPoint = .zero
+    private var trackedVelocityAt: TimeInterval = 0
+
+    // Attached mouse / trackpad
+    private var pointerButton: String?
+    private var pointerTouch: UITouch?
+    private var pendingMouseAbs: DispatchWorkItem?
+
     private var lastMouseAbsSentAt: CFAbsoluteTime = 0
 
     override init(frame: CGRect) {
@@ -88,6 +120,11 @@ final class RemoteViewportView: UIView {
         keyInputView.alpha = 0.01
         keyInputView.isUserInteractionEnabled = false
         addSubview(keyInputView)
+        setUpLongPressRing()
+        setUpPointerRecognizers()
+        for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+            NotificationCenter.default.addObserver(self, selector: #selector(hardwareKeyboardChanged), name: name, object: nil)
+        }
         registerForTraitChanges([UITraitDisplayScale.self]) { (view: RemoteViewportView, _: UITraitCollection) in
             view.rendererHub?.updateBackingScale(view.traitCollection.displayScale)
         }
@@ -99,16 +136,35 @@ final class RemoteViewportView: UIView {
 
     deinit {
         roiDebounceWorkItem?.cancel()
+        pendingMouseAbs?.cancel()
         longPressTimer?.invalidate()
+        momentumLink?.invalidate()
     }
 
     // MARK: - Responder (hardware keyboard)
 
-    override var canBecomeFirstResponder: Bool { true }
+    /// Focus only serves hardware keys. Holding it without a keyboard makes system menus bring up the
+    /// software keyboard.
+    override var canBecomeFirstResponder: Bool { GCKeyboard.coalesced != nil }
+
+    @objc private func hardwareKeyboardChanged() {
+        if canBecomeFirstResponder {
+            reclaimKeyboardFocusIfIdle()
+        } else if isFirstResponder {
+            _ = resignFirstResponder()
+        }
+    }
+
+    // The system three-finger undo/copy gestures would swallow the Spaces swipes.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil else { return }
+        guard window != nil else {
+            // CADisplayLink retains its target; never leave it running off screen.
+            stopMomentum()
+            return
+        }
         rendererHub?.updateBackingScale(traitCollection.displayScale)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.window != nil, !self.keyInputView.isFirstResponder else { return }
@@ -168,6 +224,11 @@ final class RemoteViewportView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutVideoLayers()
+        if bounds.size != lastLayoutSize {
+            lastLayoutSize = bounds.size
+            // Rotation or the software keyboard changed what is visible.
+            if zoomScale > 1.08 { scheduleRoiUpdate() }
+        }
     }
 
     // MARK: - Geometry
@@ -251,6 +312,7 @@ final class RemoteViewportView: UIView {
     // MARK: - Zoom & ROI
 
     func resetZoom(sendRoiOff: Bool = true) {
+        stopMomentum()
         roiDebounceWorkItem?.cancel()
         zoomScale = 1.0
         panOffset = .zero
@@ -279,9 +341,20 @@ final class RemoteViewportView: UIView {
         client?.sendSetRoi(active: false, displayIndex: prevIdx, rect: CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
+    /// A new link starts without any ROI on the server: request the visible area again.
+    func resyncRoi() {
+        isRoiSentActive = false
+        lastRoiDisplayIndex = nil
+        lastRoiRect = .zero
+        if transformState?.roiActive == true, zoomScale <= 1.08 {
+            transformState?.roiActive = false
+        }
+        scheduleRoiUpdate(delay: 0)
+    }
+
     private func scheduleRoiUpdate(delay: TimeInterval = 0.16) {
         roiDebounceWorkItem?.cancel()
-        if zoomScale <= 1.08 {
+        if zoomScale <= 1.08 || !preferences.hdZoomEnabled {
             if isRoiSentActive { disableRoi() }
             return
         }
@@ -390,8 +463,19 @@ final class RemoteViewportView: UIView {
     @discardableResult
     private func sendMouseAbs(at pt: CGPoint, force: Bool) -> Bool {
         guard isPointInRemoteDisplay(pt), let (nx, ny) = normalizedDesktopPoint(pt) else { return false }
+        pendingMouseAbs?.cancel()
+        pendingMouseAbs = nil
         let now = CFAbsoluteTimeGetCurrent()
-        if !force && now - lastMouseAbsSentAt < 0.008 { return true }
+        if !force && now - lastMouseAbsSentAt < 0.008 {
+            // Deliver the last position even if no further move follows.
+            let work = DispatchWorkItem { [weak self] in
+                self?.pendingMouseAbs = nil
+                self?.sendMouseAbs(at: pt, force: true)
+            }
+            pendingMouseAbs = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.008, execute: work)
+            return true
+        }
         lastMouseAbsSentAt = now
         client?.sendMouseAbs(nx: nx, ny: ny)
         return true
@@ -428,6 +512,168 @@ final class RemoteViewportView: UIView {
     private func clearLongPress() {
         longPressTimer?.invalidate()
         longPressTimer = nil
+        hideLongPressRing()
+    }
+
+    private func setUpLongPressRing() {
+        let radius: CGFloat = 34
+        longPressRing.path = UIBezierPath(ovalIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)).cgPath
+        longPressRing.fillColor = UIColor.white.withAlphaComponent(0.08).cgColor
+        longPressRing.strokeColor = UIColor.white.withAlphaComponent(0.9).cgColor
+        longPressRing.lineWidth = 2.5
+        longPressRing.shadowOpacity = 0.5
+        longPressRing.shadowRadius = 3
+        longPressRing.shadowOffset = .zero
+        longPressRing.zPosition = 10
+        longPressRing.isHidden = true
+        layer.addSublayer(longPressRing)
+    }
+
+    private func showLongPressRing(at point: CGPoint) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        longPressRing.position = point
+        longPressRing.isHidden = false
+        CATransaction.commit()
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let pop = CABasicAnimation(keyPath: "transform.scale")
+        pop.fromValue = 0.6
+        pop.toValue = 1
+        pop.duration = 0.15
+        pop.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        longPressRing.add(pop, forKey: "pop")
+    }
+
+    private func hideLongPressRing() {
+        guard !longPressRing.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        longPressRing.isHidden = true
+        CATransaction.commit()
+    }
+
+    // MARK: - Momentum
+
+    private func trackVelocity(dx: CGFloat, dy: CGFloat, timestamp: TimeInterval, since previous: TimeInterval) {
+        let dt = CGFloat(max(timestamp - previous, 1.0 / 240.0))
+        let sample = CGPoint(x: dx / dt, y: dy / dt)
+        trackedVelocity = CGPoint(
+            x: trackedVelocity.x * 0.4 + sample.x * 0.6,
+            y: trackedVelocity.y * 0.4 + sample.y * 0.6
+        )
+        trackedVelocityAt = timestamp
+    }
+
+    private func startMomentum(mode: SingleMode, releasedAt timestamp: TimeInterval) {
+        // Fingers that rested before lifting mean "stop here".
+        guard timestamp - trackedVelocityAt < 0.05 else { return }
+        var velocity = trackedVelocity
+        if mode == .vscroll { velocity.x = 0 }
+        if mode == .hscroll { velocity.y = 0 }
+        guard hypot(velocity.x, velocity.y) > 180 else { return }
+        momentumMode = mode
+        momentumVelocity = velocity
+        momentumTimestamp = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(stepMomentum(_:)))
+        link.add(to: .main, forMode: .common)
+        momentumLink = link
+    }
+
+    @objc private func stepMomentum(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(now - momentumTimestamp, 0.05))
+        momentumTimestamp = now
+        let dx = momentumVelocity.x * dt
+        let dy = momentumVelocity.y * dt
+        let decay = CGFloat(exp(-3.2 * Double(dt)))
+        momentumVelocity = CGPoint(x: momentumVelocity.x * decay, y: momentumVelocity.y * decay)
+
+        if momentumMode == .pan {
+            let before = panOffset
+            panOffset.x += dx
+            panOffset.y += dy
+            layoutVideoLayers()
+            if panOffset == before {
+                stopMomentum()
+                return
+            }
+        } else {
+            sendScrollDelta(dx, dy)
+        }
+        if hypot(momentumVelocity.x, momentumVelocity.y) < 24 {
+            stopMomentum()
+        }
+    }
+
+    /// Returns true when a glide was in progress.
+    @discardableResult
+    private func stopMomentum() -> Bool {
+        guard let link = momentumLink else { return false }
+        link.invalidate()
+        momentumLink = nil
+        if momentumMode == .pan {
+            scheduleRoiUpdate(delay: 0.08)
+        }
+        momentumMode = .none
+        return true
+    }
+
+    // MARK: - Attached mouse / trackpad
+
+    private func setUpPointerRecognizers() {
+        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:))))
+        let wheel = UIPanGestureRecognizer(target: self, action: #selector(handleWheel(_:)))
+        wheel.allowedScrollTypesMask = .all
+        // Scroll events only; finger touches keep going through touchesBegan and friends.
+        wheel.allowedTouchTypes = []
+        addGestureRecognizer(wheel)
+    }
+
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard pointerButton == nil, trackedTouches.isEmpty else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            sendMouseAbs(at: recognizer.location(in: self), force: false)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleWheel(_ recognizer: UIPanGestureRecognizer) {
+        guard recognizer.state == .began || recognizer.state == .changed else { return }
+        let delta = recognizer.translation(in: self)
+        recognizer.setTranslation(.zero, in: self)
+        guard delta != .zero else { return }
+        let dir: Double = preferences.invertScroll ? -1 : 1
+        // The system already accelerated and smoothed these deltas, so the Mac must not do it again.
+        client?.sendScroll(dx: Double(delta.x) * dir, dy: Double(delta.y) * dir, precise: true)
+    }
+
+    private func pointerBegan(_ touch: UITouch, event: UIEvent?) {
+        guard pointerButton == nil, sendMouseAbs(at: touch.location(in: self), force: true) else { return }
+        stopMomentum()
+        let mask = event?.buttonMask ?? .primary
+        let button = mask.contains(.secondary) ? "right" : (mask.contains(.button(3)) ? "middle" : "left")
+        pointerTouch = touch
+        pointerButton = button
+        client?.sendMouseDown(button: button)
+    }
+
+    private func pointerFinished(at point: CGPoint?) {
+        guard let button = pointerButton else { return }
+        if let point {
+            sendMouseAbs(at: point, force: true)
+        }
+        client?.sendMouseUp(button: button)
+        pointerButton = nil
+        pointerTouch = nil
+    }
+
+    /// Routes attached-pointer presses away from the finger gestures; returns the remaining finger touches.
+    private func consumePointerTouches(_ touches: Set<UITouch>, handler: (UITouch) -> Void) -> Set<UITouch> {
+        let pointers = touches.filter { $0.type == .indirectPointer }
+        pointers.forEach(handler)
+        return touches.subtracting(pointers)
     }
 
     // MARK: - Touches
@@ -436,23 +682,38 @@ final class RemoteViewportView: UIView {
         if !isFirstResponder && !keyInputView.isFirstResponder {
             _ = becomeFirstResponder()
         }
+        let touches = consumePointerTouches(touches) { pointerBegan($0, event: event) }
+        guard !touches.isEmpty else { return }
+        let stoppedGlide = stopMomentum()
         for t in touches where !trackedTouches.contains(t) {
             trackedTouches.append(t)
         }
         guard !ignoreUntilAllUp, client != nil else { return }
 
-        if trackedTouches.count >= 2 {
+        if trackedTouches.count >= 3 {
+            beginThreeFingerIfPossible()
+        } else if trackedTouches.count == 2 {
             if !isTwoFinger {
                 beginTwoFinger()
             }
         } else if let t = trackedTouches.first {
             singleBegan(t)
+            if stoppedGlide {
+                // This touch only catches the moving content; a tap must not click the Mac.
+                clearLongPress()
+                touchMoved = true
+            }
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard !ignoreUntilAllUp, client != nil else { return }
-        if isTwoFinger {
+        let touches = consumePointerTouches(touches) {
+            if $0 === pointerTouch { sendMouseAbs(at: $0.location(in: self), force: false) }
+        }
+        guard !touches.isEmpty, !ignoreUntilAllUp, client != nil else { return }
+        if isThreeFinger {
+            threeFingerMoved()
+        } else if isTwoFinger {
             if trackedTouches.count >= 2 {
                 twoFingerMoved(trackedTouches[0], trackedTouches[1])
             }
@@ -470,6 +731,10 @@ final class RemoteViewportView: UIView {
     }
 
     private func handleTouchesFinished(_ touches: Set<UITouch>, cancelled: Bool) {
+        let touches = consumePointerTouches(touches) {
+            if $0 === pointerTouch { pointerFinished(at: cancelled ? nil : $0.location(in: self)) }
+        }
+        guard !touches.isEmpty else { return }
         let wasSingle = !isTwoFinger && trackedTouches.count == 1
         let singleTouch = trackedTouches.first
         trackedTouches.removeAll { touches.contains($0) }
@@ -480,6 +745,13 @@ final class RemoteViewportView: UIView {
             }
         }
         guard !ignoreUntilAllUp, client != nil else { return }
+
+        if isThreeFinger {
+            // The remaining fingers must not turn into a scroll or click while they lift.
+            isThreeFinger = false
+            ignoreUntilAllUp = !trackedTouches.isEmpty
+            return
+        }
 
         if isTwoFinger {
             // Leave two-finger mode only once at most one finger remains, and ignore the survivor so
@@ -510,35 +782,35 @@ final class RemoteViewportView: UIView {
         touchDownTime = CFAbsoluteTimeGetCurrent()
         touchMoved = false
         singleMode = .none
-        longPressTriggered = false
+        longPressArmed = false
         pointerRemainder = .zero
+        trackedVelocity = .zero
 
         let now = CFAbsoluteTimeGetCurrent()
         pendingDoubleTapDrag = (now - lastTapTime < 0.3) && hypot(pt.x - lastTapPoint.x, pt.y - lastTapPoint.y) < 36
         guard !pendingDoubleTapDrag else { return }
 
         let pressPoint = pt
-        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.longPressTimer = nil
             guard !self.touchMoved, !self.isTwoFinger else { return }
             if self.preferences.inputMode == .direct {
                 guard self.sendMouseAbs(at: pressPoint, force: true) else { return }
             }
-            self.longPressTriggered = true
-            self.client?.sendMouseClick(button: "right", count: 1)
+            self.longPressArmed = true
+            self.showLongPressRing(at: pressPoint)
             self.haptic(.strong)
         }
     }
 
     private func singleMoved(_ t: UITouch) {
-        if longPressTriggered { return }
         let pt = t.location(in: self)
         let dx = pt.x - lastTouchPoint.x
         let dy = pt.y - lastTouchPoint.y
         let totalDx = pt.x - touchDownPoint.x
         let totalDy = pt.y - touchDownPoint.y
-        let movedPastSlop = hypot(totalDx, totalDy) > 6
+        let movedPastSlop = hypot(totalDx, totalDy) > (longPressArmed ? 8 : 6)
         defer {
             lastTouchPoint = pt
             lastTouchTimestamp = t.timestamp
@@ -550,8 +822,9 @@ final class RemoteViewportView: UIView {
         }
 
         if singleMode == .none && movedPastSlop {
-            if pendingDoubleTapDrag {
-                // Double-tap-and-hold: press the left button and drag.
+            if pendingDoubleTapDrag || longPressArmed {
+                // Press the left button where the finger went down, then drag.
+                longPressArmed = false
                 let canStart: Bool
                 if preferences.inputMode == .direct {
                     canStart = sendMouseAbs(at: touchDownPoint, force: true)
@@ -585,6 +858,7 @@ final class RemoteViewportView: UIView {
             }
         }
 
+        trackVelocity(dx: dx, dy: dy, timestamp: t.timestamp, since: lastTouchTimestamp)
         switch singleMode {
         case .none:
             break
@@ -611,22 +885,36 @@ final class RemoteViewportView: UIView {
 
     private func singleEnded(_ t: UITouch, cancelled: Bool) {
         clearLongPress()
+        // Touching down paused the ROI update; the glide, if any, requests it when it settles.
+        defer {
+            if momentumLink == nil { scheduleRoiUpdate(delay: 0.08) }
+        }
         let mode = singleMode
         singleMode = .none
         let wasDoubleTap = pendingDoubleTapDrag
         pendingDoubleTapDrag = false
 
+        let wasLongPress = longPressArmed
+        longPressArmed = false
+
         if mode == .drag {
+            if preferences.inputMode == .direct, !cancelled {
+                sendMouseAbs(at: t.location(in: self), force: true)
+            }
             client?.sendMouseUp(button: "left")
             return
         }
-        if longPressTriggered || cancelled {
-            longPressTriggered = false
+        if cancelled { return }
+        if wasLongPress {
+            client?.sendMouseClick(button: "right", count: 1)
             return
         }
         if touchMoved {
-            if mode == .pan && zoomScale > 1.08 {
-                scheduleRoiUpdate(delay: 0.08)
+            switch mode {
+            case .pan, .scroll, .vscroll, .hscroll:
+                startMomentum(mode: mode, releasedAt: t.timestamp)
+            default:
+                break
             }
             return
         }
@@ -660,8 +948,9 @@ final class RemoteViewportView: UIView {
         }
         singleMode = .none
         pendingDoubleTapDrag = false
-        longPressTriggered = false
+        longPressArmed = false
         touchMoved = true
+        trackedVelocity = .zero
 
         guard trackedTouches.count >= 2 else { return }
         let p0 = trackedTouches[0].location(in: self)
@@ -713,7 +1002,15 @@ final class RemoteViewportView: UIView {
             layoutVideoLayers()
             publishZoom()
         case .scroll:
-            sendScrollDelta(mid.x - twoPrevMid.x, mid.y - twoPrevMid.y)
+            let dx = mid.x - twoPrevMid.x
+            let dy = mid.y - twoPrevMid.y
+            // Both fingers are reported in one event; a repeated timestamp would inflate the velocity.
+            let timestamp = max(t0.timestamp, t1.timestamp)
+            if timestamp > lastTouchTimestamp {
+                trackVelocity(dx: dx, dy: dy, timestamp: timestamp, since: lastTouchTimestamp)
+                lastTouchTimestamp = timestamp
+            }
+            sendScrollDelta(dx, dy)
         case .undecided, .none:
             break
         }
@@ -733,6 +1030,8 @@ final class RemoteViewportView: UIView {
             } else {
                 scheduleRoiUpdate(delay: 0.08)
             }
+        case .scroll where !cancelled:
+            startMomentum(mode: .scroll, releasedAt: ProcessInfo.processInfo.systemUptime)
         case .undecided where !cancelled && elapsed < 0.3:
             // Two-finger tap -> right click
             if preferences.inputMode == .direct {
@@ -745,17 +1044,67 @@ final class RemoteViewportView: UIView {
         }
     }
 
+    // MARK: Three fingers
+
+    private func beginThreeFingerIfPossible() {
+        // A third finger landing during an established pinch or scroll is accidental.
+        guard preferences.threeFingerGestures, !isThreeFinger, isTwoFinger ? twoMode == .undecided : singleMode == .none else {
+            if !isTwoFinger && !isThreeFinger { beginTwoFinger() }
+            return
+        }
+        clearLongPress()
+        longPressArmed = false
+        pendingDoubleTapDrag = false
+        singleMode = .none
+        isTwoFinger = false
+        twoMode = .none
+        isThreeFinger = true
+        threeFingerFired = false
+        threeStartMid = threeFingerMid()
+    }
+
+    private func threeFingerMid() -> CGPoint {
+        let points = trackedTouches.prefix(3).map { $0.location(in: self) }
+        let count = CGFloat(max(points.count, 1))
+        return CGPoint(x: points.reduce(0) { $0 + $1.x } / count, y: points.reduce(0) { $0 + $1.y } / count)
+    }
+
+    private func threeFingerMoved() {
+        guard !threeFingerFired, trackedTouches.count >= 3 else { return }
+        let mid = threeFingerMid()
+        let dx = mid.x - threeStartMid.x
+        let dy = mid.y - threeStartMid.y
+        let threshold: CGFloat = 56
+        let code: String
+        if abs(dx) >= threshold && abs(dx) > abs(dy) * 1.5 {
+            code = dx < 0 ? "right" : "left"
+        } else if dy <= -threshold && abs(dy) > abs(dx) * 1.5 {
+            code = "up"
+        } else {
+            return
+        }
+        threeFingerFired = true
+        client?.sendKey(code: code, modifiers: ["ctrl"])
+        haptic(.selection)
+    }
+
     /// Cancels in-flight gestures (e.g. app backgrounded) and releases any pressed mouse button.
     func cancelActiveGestures() {
         clearLongPress()
+        longPressArmed = false
+        stopMomentum()
+        pendingMouseAbs?.cancel()
+        pendingMouseAbs = nil
+        pointerFinished(at: nil)
+        isThreeFinger = false
         if singleMode == .drag {
             client?.sendMouseUp(button: "left")
         }
         singleMode = .none
         isTwoFinger = false
         twoMode = .none
-        trackedTouches.removeAll()
-        ignoreUntilAllUp = false
+        // Fingers still down must lift before the next gesture; their pending events are ignored.
+        ignoreUntilAllUp = !trackedTouches.isEmpty
     }
 }
 
@@ -803,6 +1152,7 @@ struct RemoteViewportRepresentable: UIViewRepresentable {
         model.viewportCommands = ViewportCommands(
             resetZoom: { [weak view] in view?.resetZoom(sendRoiOff: true) },
             cancelGestures: { [weak view] in view?.cancelActiveGestures() },
+            resyncRoi: { [weak view] in view?.resyncRoi() },
             reclaimKeyboardFocus: { [weak view] in view?.reclaimKeyboardFocusIfIdle() }
         )
         coordinator.lastDisplays = model.renderDisplays
@@ -829,7 +1179,11 @@ struct RemoteViewportRepresentable: UIViewRepresentable {
         }
         if coordinator.lastKeyboardVisible != model.softKeyboardRequested {
             coordinator.lastKeyboardVisible = model.softKeyboardRequested
-            view.setSoftKeyboardVisible(model.softKeyboardRequested)
+            // Changing the first responder inside a SwiftUI update re-enters its focus system and hangs the app.
+            DispatchQueue.main.async { [weak view, weak model] in
+                guard let view, let model else { return }
+                view.setSoftKeyboardVisible(model.softKeyboardRequested)
+            }
         }
     }
 }
@@ -838,5 +1192,6 @@ struct RemoteViewportRepresentable: UIViewRepresentable {
 struct ViewportCommands {
     var resetZoom: () -> Void
     var cancelGestures: () -> Void
+    var resyncRoi: () -> Void
     var reclaimKeyboardFocus: () -> Void
 }

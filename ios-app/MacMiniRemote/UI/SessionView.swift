@@ -8,35 +8,30 @@ struct SessionView: View {
     @State private var showingSettings = false
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            Color.black.ignoresSafeArea()
 
-                // The viewport ignores the container safe area but respects the keyboard, so the remote
-                // desktop re-fits above the software keyboard instead of hiding behind it.
-                RemoteViewportRepresentable(model: model)
-                    .ignoresSafeArea(.container)
+            // The viewport ignores the container safe area but respects the keyboard, so the remote
+            // desktop re-fits above the software keyboard instead of hiding behind it.
+            RemoteViewportRepresentable(model: model)
+                .ignoresSafeArea(.container)
 
-                connectionOverlay
+            connectionOverlay
 
-                VStack(spacing: 8) {
-                    topBar
-                    Spacer(minLength: 0)
-                    bottomControls
-                }
-                .padding(.bottom, 6)
+            VStack(spacing: 8) {
+                topBar
+                Spacer(minLength: 0)
+                bottomControls
             }
-            .onAppear { model.interfaceIsPortrait = geo.size.height > geo.size.width }
-            .onChange(of: geo.size) { _, size in
-                model.interfaceIsPortrait = size.height > size.width
-            }
+            .padding(.bottom, 6)
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)
-        .animation(.spring(duration: 0.28), value: showKeyBar)
-        .animation(.spring(duration: 0.28), value: showCompose)
-        .animation(.spring(duration: 0.28), value: toolbarCollapsed)
+        .animation(Theme.panelSpring, value: showKeyBar)
+        .animation(Theme.panelSpring, value: showCompose)
+        .animation(Theme.panelSpring, value: toolbarCollapsed)
+        .animation(Theme.panelSpring, value: model.voiceKeyState)
         .animation(.spring(duration: 0.3), value: model.statusBanner)
         .sheet(isPresented: $showingSettings, onDismiss: { model.reclaimKeyboardFocus() }) {
             SettingsView()
@@ -47,8 +42,19 @@ struct SessionView: View {
 
     private var topBar: some View {
         VStack(spacing: 6) {
-            if model.preferences.showStatsOverlay && model.connectionState.isConnected {
-                LiveStatsPill(stats: model.liveStats, transform: model.transformState)
+            if model.isReconnecting && model.transformState.hasRenderedFrame {
+                reconnectPill
+            } else if model.connectionState.isConnected {
+                HStack(spacing: 6) {
+                    if model.preferences.showStatsOverlay {
+                        LiveStatsPill(stats: model.liveStats, transform: model.transformState)
+                    }
+                    activeFeatureIcons
+                }
+            }
+            if model.voiceKeyState != .idle {
+                VoicePill(stats: model.liveStats, latched: model.voiceKeyState == .latched)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
             if let banner = model.statusBanner {
                 BannerView(message: banner)
@@ -57,10 +63,57 @@ struct SessionView: View {
         .padding(.top, 4)
     }
 
+    /// The picture below is the last one received, so say so without covering it.
+    private var reconnectPill: some View {
+        HStack(spacing: 10) {
+            ProgressView().tint(.white)
+            Text(model.reconnectAttempt > 1 ? "重连中 · 第 \(model.reconnectAttempt) 次" : "重连中")
+                .font(.footnote.weight(.semibold).monospacedDigit())
+            Button("立即重试") { model.retryNow() }
+            Button("断开", role: .destructive) { model.disconnect() }
+        }
+        .font(.footnote.weight(.semibold))
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .floatingCapsule()
+    }
+
+    /// Keeps microphone, sound and curtain state visible while their switches live in the More menu.
+    @ViewBuilder
+    private var activeFeatureIcons: some View {
+        if model.micAlwaysOn || model.downlinkAudioEnabled || model.privacyCurtainEnabled {
+            HStack(spacing: 8) {
+                if model.micAlwaysOn {
+                    Image(systemName: "mic.fill").foregroundStyle(Theme.recording).accessibilityLabel("麦克风常开")
+                }
+                if model.downlinkAudioEnabled {
+                    Image(systemName: "speaker.wave.2.fill").accessibilityLabel("正在播放 Mac 声音")
+                }
+                if model.privacyCurtainEnabled {
+                    Image(systemName: "eye.slash.fill").accessibilityLabel("隐私幕布已开启")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.black.opacity(0.45), in: Capsule())
+            .allowsHitTesting(false)
+        }
+    }
+
     // MARK: - Bottom
 
     private var bottomControls: some View {
         VStack(spacing: 8) {
+            HStack {
+                Spacer(minLength: 0)
+                ZoomResetChip(transform: model.transformState) { model.resetZoom() }
+            }
+            .frame(maxWidth: Theme.barMaxWidth)
             if showCompose {
                 ComposeBar {
                     showCompose = false
@@ -78,9 +131,10 @@ struct SessionView: View {
                 } label: {
                     Image(systemName: "chevron.compact.up")
                         .font(.system(size: 22, weight: .bold))
-                        .frame(width: 64, height: 26)
+                        .frame(width: 72, height: 28)
                         .foregroundStyle(.white.opacity(0.85))
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .floatingCapsule()
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("展开工具栏")
@@ -92,149 +146,125 @@ struct SessionView: View {
         .padding(.horizontal, 10)
     }
 
+    /// Fixed set of controls: nothing appears or disappears here, so positions can be learned.
     private var toolbar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ToolbarIconButton(systemName: "keyboard", active: model.softKeyboardVisible, label: "键盘") {
-                    showCompose = false
-                    model.toggleSoftKeyboard()
-                }
-                ToolbarIconButton(systemName: "character.cursor.ibeam", active: showCompose, label: "文本输入（支持中文/听写）") {
-                    if !showCompose { model.softKeyboardRequested = false }
-                    showCompose.toggle()
-                }
-                ToolbarIconButton(systemName: "command", active: showKeyBar, label: "快捷键") {
-                    showKeyBar.toggle()
-                }
-                ToolbarIconButton(
-                    systemName: model.preferences.inputMode.symbol,
-                    active: model.preferences.inputMode == .trackpad,
-                    label: "切换为\(model.preferences.inputMode == .direct ? TouchInputMode.trackpad.title : TouchInputMode.direct.title)"
-                ) {
-                    model.preferences.inputMode = model.preferences.inputMode == .direct ? .trackpad : .direct
-                    model.showBanner("输入模式：\(model.preferences.inputMode.title)")
-                }
-
-                PushToTalkButton()
-
-                audioMenu
-
-                ZoomResetButton(transform: model.transformState) {
-                    model.resetZoom()
-                }
-
-                moreMenu
-
-                ToolbarIconButton(systemName: "chevron.compact.down", label: "收起工具栏") {
-                    toolbarCollapsed = true
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+        ViewThatFits(in: .horizontal) {
+            toolbarButtons
+            ScrollView(.horizontal, showsIndicators: false) { toolbarButtons }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: 640)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.1)))
-        .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+        .floatingCapsule()
     }
 
-    private var audioMenu: some View {
-        Menu {
-            Toggle(isOn: Binding(get: { model.downlinkAudioEnabled }, set: { _ in model.toggleDownlinkAudio() })) {
-                Label("播放 Mac 声音", systemImage: "speaker.wave.2")
+    private var toolbarButtons: some View {
+        HStack(spacing: 5) {
+            ToolbarIconButton(systemName: "keyboard", active: model.softKeyboardVisible, label: "键盘") {
+                showCompose = false
+                model.toggleSoftKeyboard()
             }
-            Toggle(isOn: Binding(get: { model.micAlwaysOn }, set: { _ in model.toggleMicAlwaysOn() })) {
-                Label("麦克风常开", systemImage: "mic")
+            ToolbarIconButton(systemName: "character.cursor.ibeam", active: showCompose, label: "文本输入（支持中文和听写）") {
+                if !showCompose { model.softKeyboardRequested = false }
+                showCompose.toggle()
             }
-            if let info = model.serverInfo {
-                Divider()
-                Text(info.blackholeFound ? "Mac 语音输入设备：\(info.blackholeName)" : "Mac 未检测到 BlackHole 2ch")
+            ToolbarIconButton(systemName: "command", active: showKeyBar, label: "快捷键") {
+                showKeyBar.toggle()
             }
-        } label: {
-            Image(systemName: model.downlinkAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
-                .font(.system(size: 17, weight: .semibold))
-                .frame(width: 42, height: 42)
-                .foregroundStyle(model.downlinkAudioEnabled || model.micAlwaysOn ? Color.black : Color.white)
-                .background(
-                    model.downlinkAudioEnabled || model.micAlwaysOn ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.white.opacity(0.12)),
-                    in: Circle()
-                )
+
+            VoiceKeyButton()
+
+            ToolbarIconButton(
+                systemName: model.preferences.inputMode.symbol,
+                active: model.preferences.inputMode == .trackpad,
+                label: "切换为\(model.preferences.inputMode == .direct ? TouchInputMode.trackpad.title : TouchInputMode.direct.title)"
+            ) {
+                model.preferences.inputMode = model.preferences.inputMode == .direct ? .trackpad : .direct
+                model.showBanner("输入模式：\(model.preferences.inputMode.title)")
+            }
+
+            moreMenu
+
+            ToolbarIconButton(systemName: "chevron.compact.down", label: "收起工具栏") {
+                toolbarCollapsed = true
+            }
         }
-        .accessibilityLabel("音频")
+        .padding(5)
     }
 
     private var moreMenu: some View {
         Menu {
-            Section("Mac 显示") {
-                ForEach(RemoteDisplayProfile.allCases) { profile in
-                    Button {
-                        model.applyDisplayProfile(profile)
-                    } label: {
-                        if model.activeDisplayProfile == profile {
-                            Label(profile.title, systemImage: "checkmark")
-                        } else {
-                            Label(profile.title, systemImage: profile.symbol)
-                        }
-                    }
+            Section("声音") {
+                Toggle(isOn: Binding(get: { model.downlinkAudioEnabled }, set: { _ in model.toggleDownlinkAudio() })) {
+                    Label("播放 Mac 声音", systemImage: "speaker.wave.2")
+                }
+                Toggle(isOn: Binding(get: { model.micAlwaysOn }, set: { _ in model.toggleMicAlwaysOn() })) {
+                    Label("麦克风常开", systemImage: "mic")
                 }
             }
-            Menu {
-                ForEach(StreamPreset.allCases) { preset in
-                    Button {
-                        model.applyPreset(preset)
-                    } label: {
-                        if StreamPreset.matching(model.streamSettings) == preset {
-                            Label("\(preset.title)  \(preset.detail)", systemImage: "checkmark")
-                        } else {
-                            Text("\(preset.title)  \(preset.detail)")
-                        }
+            Section("显示") {
+                Picker(selection: Binding(
+                    get: { model.activeDisplayProfile },
+                    set: { if let profile = $0 { model.applyDisplayProfile(profile) } }
+                )) {
+                    ForEach(RemoteDisplayProfile.allCases) { profile in
+                        Label(profile.title, systemImage: profile.symbol).tag(Optional(profile))
                     }
+                } label: {
+                    Label("Mac 分辨率", systemImage: "display")
                 }
-            } label: {
-                Label("画质", systemImage: "sparkles.tv")
+                .pickerStyle(.menu)
+                Picker(selection: Binding(
+                    get: { StreamPreset.matching(model.streamSettings) },
+                    set: { if let preset = $0 { model.applyPreset(preset) } }
+                )) {
+                    ForEach(StreamPreset.allCases) { preset in
+                        Text(preset.title).tag(Optional(preset))
+                    }
+                } label: {
+                    Label("画质", systemImage: "sparkles.tv")
+                }
+                .pickerStyle(.menu)
+                Toggle(isOn: Binding(get: { model.privacyCurtainEnabled }, set: { _ in model.togglePrivacyCurtain() })) {
+                    Label("隐私幕布", systemImage: "eye.slash")
+                }
             }
-            Toggle(isOn: Binding(get: { model.privacyCurtainEnabled }, set: { _ in model.togglePrivacyCurtain() })) {
-                Label("隐私幕布（Mac 本地黑屏）", systemImage: "eye.slash")
+            Section {
+                Button {
+                    model.requestKeyFrame()
+                } label: {
+                    Label("刷新画面", systemImage: "arrow.clockwise")
+                }
+                Button {
+                    model.releaseAllInputs()
+                } label: {
+                    Label("重置卡住的按键", systemImage: "keyboard.badge.ellipsis")
+                }
+                Button {
+                    model.lockRemoteScreen()
+                } label: {
+                    Label("锁定 Mac", systemImage: "lock")
+                }
             }
-            Toggle(isOn: Binding(get: { model.streamSettings.showsCursor }, set: { model.setShowsCursor($0) })) {
-                Label("显示 Mac 光标", systemImage: "cursorarrow")
-            }
-            Divider()
-            Button {
-                model.requestKeyFrame()
-            } label: {
-                Label("刷新画面", systemImage: "arrow.clockwise")
-            }
-            Button {
-                model.releaseAllInputs()
-            } label: {
-                Label("重置卡住的按键", systemImage: "keyboard.badge.ellipsis")
-            }
-            Button {
-                model.lockRemoteScreen()
-            } label: {
-                Label("锁定 Mac", systemImage: "lock")
-            }
-            Button {
-                model.softKeyboardRequested = false
-                showingSettings = true
-            } label: {
-                Label("设置", systemImage: "gearshape")
-            }
-            Divider()
-            Button(role: .destructive) {
-                model.disconnect()
-            } label: {
-                Label("断开连接", systemImage: "xmark.circle")
+            Section {
+                Button {
+                    model.softKeyboardRequested = false
+                    showingSettings = true
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+                Button(role: .destructive) {
+                    model.disconnect()
+                } label: {
+                    Label("断开连接", systemImage: "xmark.circle")
+                }
             }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 17, weight: .semibold))
-                .frame(width: 42, height: 42)
+                .frame(width: Theme.controlSize, height: Theme.controlSize)
                 .foregroundStyle(.white)
-                .background(Color.white.opacity(0.12), in: Circle())
+                .background(Theme.controlFill, in: Circle())
         }
+        .menuOrder(.fixed)
         .accessibilityLabel("更多")
     }
 
@@ -243,18 +273,24 @@ struct SessionView: View {
     @ViewBuilder
     private var connectionOverlay: some View {
         if model.isReconnecting {
-            overlayCard {
-                ProgressView().controlSize(.large).tint(.white)
-                Text("连接中断，正在重连…")
-                    .font(.headline)
-                Text("第 \(model.reconnectAttempt) 次尝试 · \(model.activeProfile?.addressSummary ?? "")")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 12) {
-                    Button("断开") { model.disconnect() }
-                        .buttonStyle(.bordered)
-                    Button("立即重试") { model.retryNow() }
-                        .buttonStyle(.borderedProminent)
+            if model.transformState.hasRenderedFrame {
+                Color.black.opacity(0.35)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            } else {
+                overlayCard {
+                    ProgressView().controlSize(.large).tint(.white)
+                    Text("连接中断，正在重连…")
+                        .font(.headline)
+                    Text(model.activeProfile?.addressSummary ?? "")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Button("断开") { model.disconnect() }
+                            .buttonStyle(.bordered)
+                        Button("立即重试") { model.retryNow() }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
             }
         } else if !model.connectionState.isConnected {
@@ -295,52 +331,53 @@ struct SessionView: View {
         VStack(spacing: 12, content: content)
             .padding(24)
             .frame(maxWidth: 320)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .floatingPanel()
             .padding()
     }
 }
 
-/// Hold-to-talk microphone button with live voice-activity glow.
-private struct PushToTalkButton: View {
+/// Hold to talk, or tap to latch and tap again to finish.
+private struct VoiceKeyButton: View {
     @EnvironmentObject private var model: AppViewModel
-
-    var body: some View {
-        PushToTalkContent(stats: model.liveStats)
-    }
-}
-
-private struct PushToTalkContent: View {
-    @EnvironmentObject private var model: AppViewModel
-    @ObservedObject var stats: SessionLiveStats
     @GestureState private var isPressing = false
 
     var body: some View {
-        let active = model.isMicActive
-        Image(systemName: active ? "mic.fill" : "mic")
-            .font(.system(size: 17, weight: .semibold))
-            .frame(width: 42, height: 42)
-            .foregroundStyle(active ? Color.black : Color.white)
-            .background(active ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.white.opacity(0.12)), in: Circle())
-            .overlay(
-                Circle()
-                    .stroke(Color.red.opacity(stats.micSpeaking ? 0.9 : 0), lineWidth: 3)
-                    .scaleEffect(stats.micSpeaking ? 1.25 : 1)
-                    .animation(.easeOut(duration: 0.2), value: stats.micSpeaking)
-            )
-            .scaleEffect(isPressing ? 1.12 : 1)
+        let state = model.voiceKeyState
+        let active = state != .idle
+        Image(systemName: state == .latched ? "stop.fill" : (active ? "mic.fill" : "mic"))
+            .font(.system(size: 19, weight: .semibold))
+            .frame(width: 56, height: Theme.controlSize)
+            .foregroundStyle(active ? Color.white : Color.black)
+            .background(active ? Theme.recording : Color.accentColor, in: Capsule())
+            .contentShape(Capsule())
+            .scaleEffect(isPressing ? 1.08 : 1)
             .animation(.spring(duration: 0.2), value: isPressing)
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .updating($isPressing) { _, state, _ in state = true }
+                    .updating($isPressing) { _, pressing, _ in pressing = true }
             )
             .onChange(of: isPressing) { _, pressing in
-                model.setPushToTalk(pressed: pressing)
                 if pressing {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    if model.preferences.hapticsEnabled {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+                    model.voiceKey.press()
+                } else {
+                    model.voiceKey.release()
                 }
             }
-            .accessibilityLabel("按住说话")
-            .accessibilityHint("按住时把手机麦克风语音发送到 Mac 的 BlackHole 2ch")
+            .onDisappear {
+                // Removed mid-press (toolbar collapsed): no release event will follow.
+                if model.voiceKeyState == .holding { model.voiceKey.abort() }
+            }
+            .accessibilityLabel(active ? "结束语音" : "语音")
+            .accessibilityHint("按住说话，轻点可锁定")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                // A press and release in the same instant latches or finishes.
+                model.voiceKey.press()
+                model.voiceKey.release()
+            }
     }
 }
 
@@ -358,18 +395,51 @@ private struct LiveStatsPill: View {
             fps: stats.currentFPS,
             kbps: stats.bandwidthKBps,
             resolution: transform.activeResolutionText,
-            roiActive: transform.roiActive
+            hdActive: transform.roiActive
         )
     }
 }
 
-private struct ZoomResetButton: View {
+/// Shows that voice is live and whether the microphone actually hears something.
+private struct VoicePill: View {
+    @ObservedObject var stats: SessionLiveStats
+    let latched: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Theme.recording)
+                .frame(width: 9, height: 9)
+                .scaleEffect(stats.micSpeaking ? 1.4 : 1)
+                .opacity(stats.micSpeaking ? 1 : 0.5)
+                .animation(.easeOut(duration: 0.2), value: stats.micSpeaking)
+            Text(latched ? "正在听 · 再点语音键结束" : "正在听 · 松开结束")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .floatingCapsule()
+        .allowsHitTesting(false)
+    }
+}
+
+private struct ZoomResetChip: View {
     @ObservedObject var transform: ViewportTransformState
     let action: () -> Void
 
     var body: some View {
         if transform.zoomScale > 1.05 {
-            ToolbarIconButton(systemName: "arrow.down.right.and.arrow.up.left", label: "还原缩放", action: action)
+            Button(action: action) {
+                Label("\(transform.zoomScale, specifier: "%.1f")×", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.footnote.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .floatingCapsule()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("还原缩放")
         }
     }
 }

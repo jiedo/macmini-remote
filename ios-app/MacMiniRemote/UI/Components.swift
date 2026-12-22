@@ -16,9 +16,7 @@ struct BannerView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.12)))
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .floatingCapsule()
         .padding(.horizontal, 16)
         .transition(.move(edge: .top).combined(with: .opacity))
         .accessibilityAddTraits(.isStaticText)
@@ -31,7 +29,7 @@ struct StatsPill: View {
     let fps: Int
     let kbps: Double
     let resolution: String
-    let roiActive: Bool
+    let hdActive: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -44,7 +42,7 @@ struct StatsPill: View {
             Text(formattedBandwidth)
             if !resolution.isEmpty {
                 Text(resolution)
-                    .foregroundStyle(roiActive ? .green : .white.opacity(0.75))
+                    .foregroundStyle(hdActive ? .green : .white.opacity(0.75))
             }
         }
         .font(.caption2.monospacedDigit().weight(.medium))
@@ -53,6 +51,7 @@ struct StatsPill: View {
         .padding(.vertical, 5)
         .background(.black.opacity(0.45), in: Capsule())
         .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 
     private var latencyColor: Color {
@@ -79,9 +78,10 @@ struct ToolbarIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .semibold))
-                .frame(width: 42, height: 42)
+                .frame(width: Theme.controlSize, height: Theme.controlSize)
                 .foregroundStyle(active ? Color.black : Color.white)
-                .background(active ? AnyShapeStyle(tint) : AnyShapeStyle(Color.white.opacity(0.12)), in: Circle())
+                .background(active ? tint : Theme.controlFill, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

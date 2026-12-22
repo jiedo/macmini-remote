@@ -39,6 +39,9 @@ struct UserPreferences: Codable, Equatable {
     var keepScreenAwake: Bool = true
     var pauseVideoInBackground: Bool = true
     var sendEnterAfterCompose: Bool = false
+    var hdZoomEnabled: Bool = true
+    var threeFingerGestures: Bool = true
+    var voiceKeyHoldsFn: Bool = true
 
     init() {}
 
@@ -58,9 +61,26 @@ struct UserPreferences: Codable, Equatable {
         keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? d.keepScreenAwake
         pauseVideoInBackground = (try? c.decode(Bool.self, forKey: .pauseVideoInBackground)) ?? d.pauseVideoInBackground
         sendEnterAfterCompose = (try? c.decode(Bool.self, forKey: .sendEnterAfterCompose)) ?? d.sendEnterAfterCompose
+        hdZoomEnabled = (try? c.decode(Bool.self, forKey: .hdZoomEnabled)) ?? d.hdZoomEnabled
+        threeFingerGestures = (try? c.decode(Bool.self, forKey: .threeFingerGestures)) ?? d.threeFingerGestures
+        voiceKeyHoldsFn = (try? c.decode(Bool.self, forKey: .voiceKeyHoldsFn)) ?? d.voiceKeyHoldsFn
     }
 
     static let defaults = UserPreferences()
+}
+
+extension StreamSettings {
+    /// Idle rate of the automatic frame rate; the server raises it to 30 while the user is operating.
+    static let adaptiveBaseFps = 4
+    static let widthOptions = [1280, 1600, 1920, 2560, 2940]
+    static let fpsOptions = [2, 4, 8, 15, 30]
+    static let qualityOptions = [0.2, 0.25, 0.3, 0.45, 0.6, 0.75, 0.9]
+
+    var isAdaptive: Bool { adaptiveFps == true }
+
+    var summary: String {
+        "\(width)px · \(isAdaptive ? "自动帧率" : "\(fps)fps") · 质量 \(Int((quality * 100).rounded()))%"
+    }
 }
 
 /// Stream quality presets tuned for phone screens (server clamps fps to 1...30, quality to 0.15...0.9).
@@ -81,24 +101,29 @@ enum StreamPreset: String, CaseIterable, Identifiable {
         }
     }
 
-    var detail: String {
-        let s = settings
-        return "\(s.width)px · \(s.fps)fps · Q\(Int((s.quality * 100).rounded()))"
+    var purpose: String {
+        switch self {
+        case .dataSaver: return "蜂窝网络，流量最低"
+        case .balanced: return "网络一般时使用"
+        case .sharp: return "文字最清楚，操作时自动提帧"
+        case .smooth: return "看视频、动画，流量较高"
+        }
     }
 
     var settings: StreamSettings {
         switch self {
-        case .dataSaver: return StreamSettings(width: 1280, fps: 5, quality: 0.2, showsCursor: true)
-        case .balanced: return StreamSettings(width: 1920, fps: 10, quality: 0.25, showsCursor: true)
-        case .sharp: return StreamSettings(width: 2560, fps: 5, quality: 0.25, showsCursor: true)
-        case .smooth: return StreamSettings(width: 1920, fps: 30, quality: 0.3, showsCursor: true)
+        case .dataSaver: return StreamSettings(width: 1280, fps: 4, quality: 0.2, adaptiveFps: false)
+        case .balanced: return StreamSettings(width: 1920, fps: StreamSettings.adaptiveBaseFps, quality: 0.25, adaptiveFps: true)
+        case .sharp: return StreamSettings(width: 2560, fps: StreamSettings.adaptiveBaseFps, quality: 0.25, adaptiveFps: true)
+        case .smooth: return StreamSettings(width: 1920, fps: 30, quality: 0.3, adaptiveFps: false)
         }
     }
 
     static func matching(_ settings: StreamSettings) -> StreamPreset? {
         allCases.first { p in
             let s = p.settings
-            return s.width == settings.width && s.fps == settings.fps && abs(s.quality - settings.quality) < 0.001
+            return s.width == settings.width && s.fps == settings.fps && s.isAdaptive == settings.isAdaptive
+                && abs(s.quality - settings.quality) < 0.001
         }
     }
 }
@@ -116,6 +141,15 @@ enum RemoteDisplayProfile: String, CaseIterable, Identifiable {
         case .landscape720p: return "横屏 720p 镜像"
         case .portrait720p: return "竖屏 720p 镜像"
         case .portrait1080p: return "竖屏 1080p 镜像"
+        }
+    }
+
+    func matches(_ hello: ServerHelloInfo) -> Bool {
+        guard hello.displays.count <= 1 else { return false }
+        switch self {
+        case .landscape720p: return hello.desktopWidth == 1280 && hello.desktopHeight == 720
+        case .portrait720p: return hello.desktopWidth == 720 && hello.desktopHeight == 1280
+        case .portrait1080p: return hello.desktopWidth == 1080 && hello.desktopHeight == 1920
         }
     }
 

@@ -8,8 +8,10 @@ import Combine
 final class KeyboardForwarder: ObservableObject {
     weak var client: RemoteClient?
 
-    /// One-shot modifiers armed from the on-screen key bar (⌘ ⌃ ⌥ ⇧).
+    /// Modifiers armed from the on-screen key bar (⌘ ⌃ ⌥ ⇧): one-shot unless also locked.
     @Published private(set) var stickyModifiers: Set<String> = []
+    /// Subset of `stickyModifiers` that stays armed until switched off.
+    @Published private(set) var lockedModifiers: Set<String> = []
 
     private var heldModifiers: Set<String> = []
     private var heldKeys: Set<String> = []
@@ -18,25 +20,36 @@ final class KeyboardForwarder: ObservableObject {
 
     // MARK: - Sticky modifiers
 
-    func toggleSticky(_ modifier: String) {
-        if stickyModifiers.contains(modifier) {
+    /// Cycles off -> next key only -> locked -> off.
+    func cycleSticky(_ modifier: String) {
+        if lockedModifiers.contains(modifier) {
+            lockedModifiers.remove(modifier)
             stickyModifiers.remove(modifier)
+        } else if stickyModifiers.contains(modifier) {
+            lockedModifiers.insert(modifier)
         } else {
             stickyModifiers.insert(modifier)
         }
     }
 
     func clearSticky() {
-        if !stickyModifiers.isEmpty {
-            stickyModifiers.removeAll()
+        if !lockedModifiers.isEmpty {
+            lockedModifiers.removeAll()
+        }
+        disarmOneShot()
+    }
+
+    private func disarmOneShot() {
+        if stickyModifiers != lockedModifiers {
+            stickyModifiers = lockedModifiers
         }
     }
 
-    /// Returns `extra` merged with the armed sticky modifiers and disarms them.
+    /// Returns `extra` merged with the armed sticky modifiers and disarms the one-shot ones.
     func consumeModifiers(merging extra: [String] = []) -> [String] {
         var merged = Set(extra)
         merged.formUnion(stickyModifiers)
-        clearSticky()
+        disarmOneShot()
         return Self.modifierOrder.filter { merged.contains($0) }
     }
 
@@ -57,7 +70,7 @@ final class KeyboardForwarder: ObservableObject {
             client.sendKey(code: name, modifiers: mods)
             return
         }
-        clearSticky()
+        disarmOneShot()
         client.sendText(text)
     }
 
@@ -145,6 +158,9 @@ final class RemoteKeyInputView: UIView, UIKeyInput {
     var enablesReturnKeyAutomatically: Bool = false
 
     override var canBecomeFirstResponder: Bool { true }
+
+    // The system three-finger undo/copy gestures would swallow the Spaces swipes on the viewport.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
     // Always report text so backspace keeps firing on an "empty" field.
     var hasText: Bool { true }

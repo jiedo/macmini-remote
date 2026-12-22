@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Horizontally scrolling special-key bar: sticky modifiers (⌘ ⌃ ⌥ ⇧), navigation/editing keys,
-/// function keys and the Vibe Coding shortcuts used on pad-app.
+/// function keys and the Vibe Coding shortcuts used on pad-app. Tap a modifier once for the next key only,
+/// twice to lock it; hold a repeatable key to repeat it.
 struct KeyBarView: View {
     @EnvironmentObject private var model: AppViewModel
     @ObservedObject var keyboard: KeyboardForwarder
@@ -10,7 +11,7 @@ struct KeyBarView: View {
     private enum Page: String, CaseIterable {
         case keys = "按键"
         case shortcuts = "快捷"
-        case function = "F1–F12"
+        case function = "F 键"
     }
 
     var body: some View {
@@ -22,8 +23,8 @@ struct KeyBarView: View {
             } label: {
                 Text(page.rawValue)
                     .font(.caption.weight(.bold))
-                    .frame(width: 52, height: 36)
-                    .background(Color.accentColor.opacity(0.25), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(width: 52, height: Theme.keyHeight)
+                    .background(Color.accentColor.opacity(0.25), in: RoundedRectangle(cornerRadius: Theme.keyRadius, style: .continuous))
                     .foregroundStyle(.white)
             }
 
@@ -41,26 +42,35 @@ struct KeyBarView: View {
             }
         }
         .padding(6)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .frame(maxWidth: 820)
+        .floatingPanel()
+        .frame(maxWidth: Theme.barMaxWidth)
     }
 
     private var modifierKeys: some View {
-        ForEach([("cmd", "⌘"), ("ctrl", "⌃"), ("opt", "⌥"), ("shift", "⇧")], id: \.0) { mod, symbol in
+        ForEach([("cmd", "⌘", "Command"), ("ctrl", "⌃", "Control"), ("opt", "⌥", "Option"), ("shift", "⇧", "Shift")], id: \.0) { mod, symbol, name in
             let armed = keyboard.stickyModifiers.contains(mod)
+            let locked = keyboard.lockedModifiers.contains(mod)
             Button {
-                keyboard.toggleSticky(mod)
-                UISelectionFeedbackGenerator().selectionChanged()
+                keyboard.cycleSticky(mod)
+                if model.preferences.hapticsEnabled {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
             } label: {
                 Text(symbol)
                     .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 38, height: 36)
+                    .frame(width: 40, height: Theme.keyHeight)
                     .foregroundStyle(armed ? Color.black : Color.white)
-                    .background(armed ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.white.opacity(0.14)),
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(armed ? Color.accentColor : Theme.controlFill,
+                                in: RoundedRectangle(cornerRadius: Theme.keyRadius, style: .continuous))
+                    .overlay(alignment: .bottom) {
+                        if locked {
+                            Capsule().fill(.black).frame(width: 16, height: 2.5).padding(.bottom, 4)
+                        }
+                    }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(mod) 修饰键")
+            .accessibilityLabel(name)
+            .accessibilityValue(locked ? "已锁定" : (armed ? "作用于下一个按键" : "未按下"))
             .accessibilityAddTraits(armed ? .isSelected : [])
         }
     }
@@ -69,13 +79,13 @@ struct KeyBarView: View {
     private var navigationKeys: some View {
         key("esc", "escape")
         key("tab", "tab")
-        key("⌫", "backspace")
+        key("⌫", "backspace", repeats: true)
         key("⏎", "enter")
-        key("←", "left")
-        key("↑", "up")
-        key("↓", "down")
-        key("→", "right")
-        key("⌦", "forwarddelete")
+        key("←", "left", repeats: true)
+        key("↑", "up", repeats: true)
+        key("↓", "down", repeats: true)
+        key("→", "right", repeats: true)
+        key("⌦", "forwarddelete", repeats: true)
         key("home", "home")
         key("end", "end")
         key("pgup", "pageup")
@@ -85,6 +95,9 @@ struct KeyBarView: View {
 
     @ViewBuilder
     private var shortcutKeys: some View {
+        key("⌃↑", "up", ["ctrl"])
+        key("⌃←", "left", ["ctrl"])
+        key("⌃→", "right", ["ctrl"])
         key("⌘C", "c", ["cmd"])
         key("⌘V", "v", ["cmd"])
         key("⌘X", "x", ["cmd"])
@@ -96,10 +109,12 @@ struct KeyBarView: View {
         key("⌘K", "k", ["cmd"])
         key("⌘L", "l", ["cmd"])
         key("⌃C", "c", ["ctrl"])
+        key("⌃D", "d", ["ctrl"])
         key("⌘W", "w", ["cmd"])
         key("⌘T", "t", ["cmd"])
         key("⌘Tab", "tab", ["cmd"])
         key("⌘Space", "space", ["cmd"])
+        key("⇧⌘4", "4", ["cmd", "shift"])
         key("⌘⌫", "backspace", ["cmd"])
         key("⌥←", "left", ["opt"])
         key("⌥→", "right", ["opt"])
@@ -107,14 +122,15 @@ struct KeyBarView: View {
 
     @ViewBuilder
     private var functionKeys: some View {
-        ForEach(1...12, id: \.self) { i in
+        ForEach(1...15, id: \.self) { i in
             key("F\(i)", "f\(i)")
         }
     }
 
-    private func key(_ title: String, _ code: String, _ modifiers: [String] = []) -> some View {
-        Button {
+    private func key(_ title: String, _ code: String, _ modifiers: [String] = [], repeats: Bool = false) -> some View {
+        KeyButton(repeats: repeats) {
             model.sendRemoteKey(code, modifiers: modifiers)
+        } onPress: {
             if model.preferences.hapticsEnabled {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
@@ -122,11 +138,63 @@ struct KeyBarView: View {
             Text(title)
                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                 .padding(.horizontal, 10)
-                .frame(minWidth: 40, minHeight: 36)
+                .frame(minWidth: 42, minHeight: Theme.keyHeight)
                 .foregroundStyle(.white)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.controlFill, in: RoundedRectangle(cornerRadius: Theme.keyRadius, style: .continuous))
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(title)
+    }
+}
+
+/// Button that optionally repeats while held, at the pace of a real keyboard. A tap acts on release, so
+/// scrolling the bar never types.
+private struct KeyButton<Label: View>: View {
+    let repeats: Bool
+    let action: () -> Void
+    let onPress: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var repeatTask: Task<Void, Never>?
+    @State private var didRepeat = false
+
+    var body: some View {
+        Button {
+            if !didRepeat {
+                onPress()
+                action()
+            }
+        } label: {
+            label()
+        }
+        .buttonStyle(PressTrackingStyle(onPressChange: pressChanged))
+        .onDisappear { repeatTask?.cancel() }
+    }
+
+    private func pressChanged(_ pressed: Bool) {
+        repeatTask?.cancel()
+        repeatTask = nil
+        guard pressed else { return }
+        didRepeat = false
+        guard repeats else { return }
+        repeatTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            didRepeat = true
+            onPress()
+            while !Task.isCancelled {
+                action()
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+        }
+    }
+}
+
+private struct PressTrackingStyle: ButtonStyle {
+    let onPressChange: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.55 : 1)
+            .onChange(of: configuration.isPressed) { _, pressed in onPressChange(pressed) }
     }
 }

@@ -56,11 +56,11 @@ final class VideoRendererHub {
             let ctrl = self.controller(for: packet.displayIndex)
             ctrl.enqueue(packet)
             if packet.isRoi {
-                self.onResolutionSummaryChange?("\(packet.width)×\(packet.height) ROI")
+                self.onResolutionSummaryChange?("\(packet.width)×\(packet.height) 高清")
             } else {
                 self.displayResolutions[packet.displayIndex] = (packet.width, packet.height)
                 self.publishResolutionSummary()
-                if !self.deliveredFirstFrame {
+                if !self.deliveredFirstFrame, ctrl.hasFrame {
                     self.deliveredFirstFrame = true
                     self.onFirstFrame?()
                 }
@@ -92,6 +92,13 @@ final class VideoRendererHub {
             self.displayResolutions.removeAll()
             self.publishResolutionSummary()
             self.controllers.values.forEach { $0.reset() }
+        }
+    }
+
+    /// Prepares for a new link while the last picture stays on screen.
+    func resetDecoders() {
+        DispatchQueue.main.async { [weak self] in
+            self?.controllers.values.forEach { $0.resetDecoders() }
         }
     }
 

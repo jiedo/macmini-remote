@@ -28,7 +28,18 @@ final class RemoteClient {
     /// Seconds to wait for the WebSocket handshake before failing the attempt.
     var connectTimeout: TimeInterval = 8
 
+    private static let heartbeatInterval: TimeInterval = 4
+    private static let heartbeatTimeout: TimeInterval = 10
+
     private var lastPingSentAt: CFAbsoluteTime = 0
+    /// Uptime of the last inbound message; any traffic proves the link is alive.
+    private var lastReceivedAt: TimeInterval = 0
+    private var lastHeartbeatAt: TimeInterval = 0
+    private var probeTimer: DispatchSourceTimer?
+    /// True once the handshake finished. NWConnection queues earlier sends and would replay them
+    /// (stale clicks and keys) after a reconnect, so nothing is sent before this.
+    private var isReady = false
+    private var lastWaitingReason: String?
     private var bytesReceivedSinceLastTick: Int = 0
     private var framesReceivedSinceLastTick: Int = 0
 
@@ -76,7 +87,10 @@ final class RemoteClient {
 
         let endpoint = NWEndpoint.url(url)
         let conn = NWConnection(to: endpoint, using: parameters)
-        connection = conn
+        queue.sync {
+            connection = conn
+            lastWaitingReason = nil
+        }
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, self.connection === conn else { return }
@@ -84,19 +98,22 @@ final class RemoteClient {
             case .ready:
                 self.cancelConnectTimeout()
                 self.currentRttMs = nil
+                self.startTimers()
+                self.isReady = true
                 self.onStateChange?(.connected)
                 self.sendClientHello()
-                self.startTimers()
                 self.receiveLoop(on: conn)
             case .waiting(let err):
-                self.onStateChange?(.waiting(Self.describe(err)))
+                let reason = Self.describe(err)
+                self.lastWaitingReason = reason
+                self.onStateChange?(.waiting(reason))
             case .failed(let err):
                 self.cancelConnectTimeout()
-                self.stopTimers()
+                self.stopTimersLocked()
                 self.connection = nil
                 self.onStateChange?(.failed("连接失败：\(Self.describe(err))"))
             case .cancelled:
-                self.stopTimers()
+                self.stopTimersLocked()
                 self.connection = nil
                 self.onStateChange?(.disconnected)
             default:
@@ -121,7 +138,7 @@ final class RemoteClient {
                 self.connection = nil
                 conn.stateUpdateHandler = nil
                 conn.cancel()
-                self.onStateChange?(.failed("连接超时：请确认 Mac 端已启动且与手机处于同一局域网"))
+                self.onStateChange?(.failed(self.lastWaitingReason ?? "连接超时：请确认 Mac 端已启动且网络可达"))
             }
             timer.resume()
             self.connectTimeoutTimer = timer
@@ -179,7 +196,8 @@ final class RemoteClient {
             "width": settings.width,
             "fps": settings.fps,
             "quality": settings.quality,
-            "showsCursor": settings.showsCursor
+            "showsCursor": settings.showsCursor,
+            "adaptiveFps": settings.adaptiveFps ?? false
         ])
     }
 
@@ -303,7 +321,7 @@ final class RemoteClient {
     func sendUplinkAudio(adpcmPayload: Data) {
         guard !adpcmPayload.isEmpty else { return }
         queue.async { [weak self] in
-            guard let self, let conn = self.connection else { return }
+            guard let self, self.isReady, let conn = self.connection else { return }
             var packet = Data(capacity: adpcmPayload.count + 1)
             packet.append(BinaryPacketTag.uplinkAudioAdpcm.rawValue)
             packet.append(adpcmPayload)
@@ -326,7 +344,7 @@ final class RemoteClient {
     private func sendJSON(_ dict: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
         queue.async { [weak self] in
-            guard let self, let conn = self.connection else { return }
+            guard let self, self.isReady, let conn = self.connection else { return }
             let meta = NWProtocolWebSocket.Metadata(opcode: .text)
             let context = NWConnection.ContentContext(identifier: "json", metadata: [meta])
             conn.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
@@ -337,12 +355,11 @@ final class RemoteClient {
         conn.receiveMessage { [weak self] content, context, _, error in
             guard let self, self.connection === conn else { return }
             if let error {
-                self.stopTimersLocked()
-                self.connection = nil
-                conn.cancel()
-                self.onStateChange?(.failed("连接断开：\(Self.describe(error))"))
+                self.dropLink(conn, state: .failed("连接断开：\(Self.describe(error))"))
                 return
             }
+            self.lastReceivedAt = Self.uptime
+            self.cancelProbe()
 
             if let data = content, !data.isEmpty,
                let wsMeta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
@@ -353,10 +370,7 @@ final class RemoteClient {
                 case .binary:
                     self.handleBinaryMessage(data)
                 case .close:
-                    self.stopTimersLocked()
-                    self.connection = nil
-                    conn.cancel()
-                    self.onStateChange?(.disconnected)
+                    self.dropLink(conn, state: .disconnected)
                     return
                 default:
                     break
@@ -506,12 +520,23 @@ final class RemoteClient {
     private func startTimers() {
         stopTimersLocked()
 
+        lastReceivedAt = Self.uptime
+        lastHeartbeatAt = lastReceivedAt
         let ping = DispatchSource.makeTimerSource(queue: queue)
-        ping.schedule(deadline: .now() + 1.0, repeating: 4.0)
+        ping.schedule(deadline: .now() + 1.0, repeating: Self.heartbeatInterval)
         ping.setEventHandler { [weak self] in
-            guard let self, self.connection != nil else { return }
-            self.lastPingSentAt = CFAbsoluteTimeGetCurrent()
-            self.sendJSON(["type": "ping"])
+            guard let self, let conn = self.connection else { return }
+            let now = Self.uptime
+            if now - self.lastHeartbeatAt > Self.heartbeatInterval * 2 {
+                // The app was suspended, not the link: silence during that time proves nothing.
+                self.lastReceivedAt = now
+            }
+            self.lastHeartbeatAt = now
+            if now - self.lastReceivedAt > Self.heartbeatTimeout {
+                self.dropLink(conn, state: .failed("连接已断开：Mac 端无响应"))
+                return
+            }
+            self.sendPing()
         }
         ping.resume()
         pingTimer = ping
@@ -530,13 +555,46 @@ final class RemoteClient {
         statsTimer = stats
     }
 
-    private func stopTimers() {
+    /// Checks a link that may have died while the app was suspended, without waiting for the heartbeat timeout.
+    func probe(timeout: TimeInterval) {
         queue.async { [weak self] in
-            self?.stopTimersLocked()
+            guard let self, self.isReady, self.probeTimer == nil, let conn = self.connection else { return }
+            self.sendPing()
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler { [weak self] in
+                guard let self, self.connection === conn else { return }
+                self.dropLink(conn, state: .failed("连接已断开：Mac 端无响应"))
+            }
+            timer.resume()
+            self.probeTimer = timer
         }
     }
 
+    private func sendPing() {
+        lastPingSentAt = CFAbsoluteTimeGetCurrent()
+        sendJSON(["type": "ping"])
+    }
+
+    private func cancelProbe() {
+        probeTimer?.cancel()
+        probeTimer = nil
+    }
+
+    /// Closes a dead link and reports why. Runs on `queue`.
+    private func dropLink(_ conn: NWConnection, state: ConnectionState) {
+        stopTimersLocked()
+        connection = nil
+        conn.cancel()
+        onStateChange?(state)
+    }
+
+    private static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Stops everything tied to the current link. Runs on `queue`.
     private func stopTimersLocked() {
+        isReady = false
+        cancelProbe()
         pingTimer?.cancel()
         pingTimer = nil
         statsTimer?.cancel()

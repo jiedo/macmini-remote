@@ -58,8 +58,8 @@ struct ComposeBar: View {
             .accessibilityLabel("发送")
         }
         .padding(8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .frame(maxWidth: 820)
+        .floatingPanel()
+        .frame(maxWidth: Theme.barMaxWidth)
         .onAppear { focused = true }
     }
 
