@@ -170,6 +170,7 @@ void SshTunnelSession::Start(const SshTunnelProfile& profile) {
     Stop();
     ClearEvents();
     stopRequested_ = false;
+    onEvent_ = profile.onEvent;
     PushState("connecting");
     worker_ = std::thread([this, profile]() {
         Run(profile);
@@ -178,7 +179,8 @@ void SshTunnelSession::Start(const SshTunnelProfile& profile) {
 
 void SshTunnelSession::Stop() {
     stopRequested_ = true;
-    CloseSocket();
+    // Only the worker closes the descriptor: it may still be using the number, which could be reused.
+    ShutdownSocket();
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
         worker_.join();
     }
@@ -223,7 +225,12 @@ void SshTunnelSession::Run(const SshTunnelProfile& profile) {
         }
         PushEvent({ "host-fingerprint", fingerprint, "" });
 
+        const SshAuthenticator authenticator = profile.makeAuthenticator
+            ? profile.makeAuthenticator(session, profile, privateKey) : nullptr;
         LoopLibssh2(session, "SSH 私钥认证", [&]() {
+            if (authenticator) {
+                return authenticator();
+            }
             return libssh2_userauth_publickey_frommemory(
                 session,
                 profile.username.c_str(),
@@ -437,8 +444,9 @@ void SshTunnelSession::RunLocalForward(LIBSSH2_SESSION* session, const SshTunnel
                             return channel != nullptr ? 0 : libssh2_session_last_errno(session);
                         });
                     } catch (const std::exception& error) {
-                        close(localFd);
+                        // Report first: closing makes the local client fail and look for the reason.
                         PushError(error.what());
+                        close(localFd);
                         continue;
                     }
                     ForwardConnection connection;
@@ -734,6 +742,13 @@ void SshTunnelSession::SetSocket(int fd) {
     socketFd_ = fd;
 }
 
+void SshTunnelSession::ShutdownSocket() {
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    if (socketFd_ >= 0) {
+        shutdown(socketFd_, SHUT_RDWR);
+    }
+}
+
 void SshTunnelSession::CloseSocket() {
     int fd = -1;
     {
@@ -762,6 +777,10 @@ void SshTunnelSession::PushState(const std::string& state) {
 }
 
 void SshTunnelSession::PushEvent(const SshTunnelEvent& event) {
+    if (onEvent_) {
+        onEvent_(event);
+        return;
+    }
     std::lock_guard<std::mutex> lock(eventMutex_);
     events_.push(event);
 }

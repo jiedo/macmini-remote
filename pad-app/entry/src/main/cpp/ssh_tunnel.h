@@ -16,6 +16,16 @@ namespace macmini::ssh {
 constexpr int32_t kDefaultSshPort = 22;
 constexpr int32_t kDefaultRemotePort = 8765;
 
+struct SshTunnelEvent {
+    std::string type;
+    std::string message;
+    std::string state;
+};
+
+struct SshTunnelProfile;
+// Non-blocking login step, polled until it returns something other than EAGAIN.
+using SshAuthenticator = std::function<int()>;
+
 struct SshTunnelProfile {
     std::string host;
     int32_t port = kDefaultSshPort;
@@ -24,12 +34,10 @@ struct SshTunnelProfile {
     std::string passphrase;
     int32_t remotePort = kDefaultRemotePort;
     std::string expectedFingerprint;
-};
-
-struct SshTunnelEvent {
-    std::string type;
-    std::string message;
-    std::string state;
+    // Optional: handles key types libssh2's mbedTLS backend cannot; an empty result falls back to libssh2.
+    std::function<SshAuthenticator(LIBSSH2_SESSION*, const SshTunnelProfile&, const std::string& key)> makeAuthenticator;
+    // Optional: receives events on the tunnel thread instead of queueing them for DrainEvents().
+    std::function<void(const SshTunnelEvent&)> onEvent;
 };
 
 class SshTunnelSession {
@@ -85,6 +93,7 @@ private:
 
     int SocketFd();
     void SetSocket(int fd);
+    void ShutdownSocket();
     void CloseSocket();
     void ClearEvents();
     void PushError(const std::string& message);
@@ -97,6 +106,7 @@ private:
     int socketFd_ = -1;
     std::mutex eventMutex_;
     std::queue<SshTunnelEvent> events_;
+    std::function<void(const SshTunnelEvent&)> onEvent_;
 };
 
 } // namespace macmini::ssh
