@@ -19,10 +19,12 @@ final class H264HardwareEncoder {
     private final class FrameMeta {
         let isRoi: Bool
         let roiRect: CGRect
+        let forcedKeyFrame: Bool
 
-        init(isRoi: Bool, roiRect: CGRect) {
+        init(isRoi: Bool, roiRect: CGRect, forcedKeyFrame: Bool) {
             self.isRoi = isRoi
             self.roiRect = roiRect
+            self.forcedKeyFrame = forcedKeyFrame
         }
     }
 
@@ -35,7 +37,15 @@ final class H264HardwareEncoder {
     private var configuredBitrate: Int = 0
     private var configuredFPS: Int = 15
     private var forceKeyFrameNext: Bool = true
-    private var frameCounter: Int64 = 0
+    private var lastPTS: CMTime = .invalid
+
+    /// Called when a submitted frame produced no output (encoder error or rate-control drop).
+    var onFrameLost: (() -> Void)?
+
+    /// True until a frame carrying the requested IDR has been submitted.
+    var hasPendingKeyFrameRequest: Bool {
+        lock.withLock { forceKeyFrameNext }
+    }
 
     deinit {
         invalidate()
@@ -113,15 +123,21 @@ final class H264HardwareEncoder {
             frameProps = dict as CFDictionary
         }
 
-        let pts: CMTime
-        if presentationTimeStamp.isValid && presentationTimeStamp.isNumeric {
-            pts = presentationTimeStamp
-        } else {
-            frameCounter += 1
-            pts = CMTime(value: frameCounter, timescale: CMTimeScale(max(fps, 1)))
+        // Re-encoded frames are stamped "now", so a captured frame delivered right after one can carry an older PTS.
+        // Keep the encoder timeline strictly increasing regardless of the source.
+        let pts: CMTime = lock.withLock {
+            var next = presentationTimeStamp.isNumeric
+                ? presentationTimeStamp
+                : CMClockGetTime(CMClockGetHostTimeClock())
+            if lastPTS.isNumeric && next <= lastPTS {
+                next = lastPTS + CMTime(value: 1, timescale: 1_000)
+            }
+            lastPTS = next
+            return next
         }
 
-        let metaRef = Unmanaged.passRetained(FrameMeta(isRoi: isRoi, roiRect: roiRect)).toOpaque()
+        let meta = FrameMeta(isRoi: isRoi, roiRect: roiRect, forcedKeyFrame: needKey)
+        let metaRef = Unmanaged.passRetained(meta).toOpaque()
         let status = VTCompressionSessionEncodeFrame(
             activeSession,
             imageBuffer: pixelBuffer,
@@ -135,6 +151,7 @@ final class H264HardwareEncoder {
             Unmanaged<FrameMeta>.fromOpaque(metaRef).release()
             // Recreate session on next frame if encoder errored (e.g. sleep/wake)
             invalidate()
+            onFrameLost?()
         }
     }
 
@@ -225,13 +242,17 @@ final class H264HardwareEncoder {
         let frameMeta: FrameMeta? = sourceFrameRefcon.map {
             Unmanaged<FrameMeta>.fromOpaque($0).takeRetainedValue()
         }
+        guard let refcon else { return }
+        let encoder = Unmanaged<H264HardwareEncoder>.fromOpaque(refcon).takeUnretainedValue()
         guard status == noErr,
-              let refcon,
               let sampleBuffer,
               CMSampleBufferDataIsReady(sampleBuffer) else {
+            if frameMeta?.forcedKeyFrame == true {
+                encoder.requestKeyFrame()
+            }
+            encoder.onFrameLost?()
             return
         }
-        let encoder = Unmanaged<H264HardwareEncoder>.fromOpaque(refcon).takeUnretainedValue()
         encoder.handleEncodedSampleBuffer(
             sampleBuffer,
             isRoi: frameMeta?.isRoi ?? false,

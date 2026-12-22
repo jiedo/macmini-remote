@@ -16,8 +16,6 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
 
     private var appliedDisplayID: CGDirectDisplayID = 0
     private var appliedExcludeSelfApp: Bool = false
-    private var appliedWidth: Int = 1280
-    private var appliedHeight: Int = 720
     private var appliedFPS: Int = 15
     private var appliedQuality: CGFloat = 0.50
     private var appliedRoiActive = false
@@ -29,6 +27,22 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
     private var isReconfiguring = false
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 1.0 / 15.0
+    private var captureInterval: CFTimeInterval = 1.0 / 15.0
+
+    /// ScreenCaptureKit goes silent on a static screen, so the newest frame is kept (with the ROI geometry it was
+    /// captured under) to answer keyframe requests and to flush content the rate limiter held back.
+    private struct CapturedFrame {
+        let pixelBuffer: CVPixelBuffer
+        let isRoi: Bool
+        let roiRect: CGRect
+    }
+    private var lastCaptured: CapturedFrame?
+    private var lastCapturedUnsent = false
+    private var refreshDeadline: CFTimeInterval?
+    private var consecutiveLostFrames = 0
+    /// Lets a live frame carry a requested IDR before falling back to re-encoding the retained one.
+    private static let keyFrameRefreshDelay: CFTimeInterval = 0.1
+    private static let maxLostFrameRetries = 5
 
     var onH264Frame: ((_ displayIndex: Int, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
     var onH264RoiFrame: ((_ displayIndex: Int, _ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
@@ -42,27 +56,48 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         super.init()
         h264Encoder.onEncodedFrame = { [weak self] frame in
             guard let self else { return }
+            self.stateLock.withLock { self.consecutiveLostFrames = 0 }
             if frame.isRoi {
                 self.onH264RoiFrame?(self.displayIndex, frame.roiRect, frame.data, frame.isKeyFrame, frame.width, frame.height)
             } else {
                 self.onH264Frame?(self.displayIndex, frame.data, frame.isKeyFrame, frame.width, frame.height)
             }
         }
+        h264Encoder.onFrameLost = { [weak self] in
+            self?.handleLostFrame()
+        }
     }
 
     func requestKeyFrame() {
         h264Encoder.requestKeyFrame()
+        scheduleRefresh(after: Self.keyFrameRefreshDelay)
     }
 
     func setVideoPaused(_ paused: Bool) {
         stateLock.withLock {
             videoPaused = paused
         }
+        if !paused {
+            scheduleRefresh(after: 0)
+        }
+    }
+
+    /// Changes the send rate only: no capture reconfigure and no IDR, so it is cheap enough to follow user input.
+    func setFrameRate(_ fps: Int) {
+        let hasHeldFrame: Bool = stateLock.withLock {
+            appliedFPS = fps
+            minInterval = 1.0 / Double(max(fps, 1))
+            return lastCapturedUnsent
+        }
+        if hasHeldFrame {
+            scheduleRefresh(after: 0)
+        }
     }
 
     func beginReconfigure() {
         stateLock.withLock {
             isReconfiguring = true
+            discardCapturedFrameLocked()
         }
     }
 
@@ -71,7 +106,82 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         stateLock.withLock {
             appliedRoiActive = false
             appliedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            discardCapturedFrameLocked()
         }
+    }
+
+    // MARK: - Retained frame refresh
+
+    private func discardCapturedFrameLocked() {
+        lastCaptured = nil
+        lastCapturedUnsent = false
+    }
+
+    private func handleLostFrame() {
+        let shouldRetry: Bool = stateLock.withLock {
+            consecutiveLostFrames += 1
+            lastCapturedUnsent = lastCaptured != nil
+            return consecutiveLostFrames <= Self.maxLostFrameRetries
+        }
+        if shouldRetry {
+            scheduleRefresh(after: Self.keyFrameRefreshDelay)
+        }
+    }
+
+    /// Runs `refreshIfNeeded` on the video queue after `delay`, coalescing with an earlier pending run.
+    private func scheduleRefresh(after delay: CFTimeInterval) {
+        let deadline = CFAbsoluteTimeGetCurrent() + delay
+        let shouldSchedule: Bool = stateLock.withLock {
+            if let pending = refreshDeadline, pending <= deadline {
+                return false
+            }
+            refreshDeadline = deadline
+            return true
+        }
+        guard shouldSchedule else { return }
+        videoQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.refreshIfNeeded()
+        }
+    }
+
+    private func refreshIfNeeded() {
+        let needsKeyFrame = h264Encoder.hasPendingKeyFrameRequest
+        stateLock.lock()
+        refreshDeadline = nil
+        guard sendVideo, !isReconfiguring, !videoPaused,
+              let frame = lastCaptured,
+              needsKeyFrame || lastCapturedUnsent else {
+            stateLock.unlock()
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let remaining = minInterval - (now - lastFrameTime)
+        if !needsKeyFrame && remaining > 0.001 {
+            stateLock.unlock()
+            scheduleRefresh(after: remaining)
+            return
+        }
+        lastFrameTime = now
+        lastCapturedUnsent = false
+        let quality = appliedQuality
+        let fps = appliedFPS
+        stateLock.unlock()
+
+        encode(frame, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), fps: fps, quality: quality)
+    }
+
+    /// Must run on `videoQueue`.
+    private func encode(_ frame: CapturedFrame, presentationTimeStamp: CMTime, fps: Int, quality: CGFloat) {
+        h264Encoder.encode(
+            pixelBuffer: frame.pixelBuffer,
+            presentationTimeStamp: presentationTimeStamp,
+            width: CVPixelBufferGetWidth(frame.pixelBuffer),
+            height: CVPixelBufferGetHeight(frame.pixelBuffer),
+            fps: fps,
+            quality: quality,
+            isRoi: frame.isRoi,
+            roiRect: frame.roiRect
+        )
     }
 
     func configure(
@@ -80,7 +190,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         excludeSelfApp: Bool,
         captureVideo: Bool,
         captureAudio: Bool,
-        fps: Int,
+        captureFPS: Int,
         targetWidth: Int,
         wantRoi: Bool,
         roiRect: CGRect,
@@ -91,7 +201,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         stateLock.withLock {
             sendVideo = captureVideo
             sendAudio = captureAudio
-            minInterval = 1.0 / Double(max(fps, 1))
+            captureInterval = 1.0 / Double(max(captureFPS, 1))
         }
 
         let displayW = Double(max(display.width, 1))
@@ -154,8 +264,9 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         if #available(macOS 14.0, *) {
             config.captureResolution = .best
         }
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(captureFPS))
+        // One surface of the pool is permanently held by `lastCaptured`.
+        config.queueDepth = 4
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.colorSpaceName = CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
@@ -171,9 +282,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         if Task.isCancelled { return }
 
         if let existing = stream, isRunning {
-            stateLock.withLock {
-                isReconfiguring = true
-            }
+            beginReconfigure()
             do {
                 if display.displayID != appliedDisplayID || excludeSelfApp != appliedExcludeSelfApp {
                     try await existing.updateContentFilter(filter)
@@ -186,9 +295,6 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                     appliedRoiActive = nextAppliedRoiActive
                     appliedRoiRect = nextAppliedRoiRect
                     appliedQuality = baseQuality
-                    appliedWidth = scaledW
-                    appliedHeight = scaledH
-                    appliedFPS = fps
                     lastFrameTime = 0
                     self.videoPaused = videoPaused
                     isReconfiguring = false
@@ -215,12 +321,10 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
             appliedRoiActive = nextAppliedRoiActive
             appliedRoiRect = nextAppliedRoiRect
             appliedQuality = baseQuality
-            appliedWidth = scaledW
-            appliedHeight = scaledH
-            appliedFPS = fps
             lastFrameTime = 0
             self.videoPaused = videoPaused
             isReconfiguring = false
+            discardCapturedFrameLocked()
         }
 
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -237,6 +341,10 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
 
     func stop() async {
         h264Encoder.invalidate()
+        stateLock.withLock {
+            sendVideo = false
+            discardCapturedFrameLocked()
+        }
         guard let existing = stream else { return }
         stream = nil
         appliedDisplayID = 0
@@ -265,38 +373,39 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                status != .complete {
                 return
             }
+            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             stateLock.lock()
-            if !sendVideo || isReconfiguring || videoPaused {
+            if !sendVideo || isReconfiguring {
+                stateLock.unlock()
+                return
+            }
+            let frame = CapturedFrame(pixelBuffer: imageBuffer, isRoi: appliedRoiActive, roiRect: appliedRoiRect)
+            lastCaptured = frame
+            lastCapturedUnsent = true
+            if videoPaused {
                 stateLock.unlock()
                 return
             }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastFrameTime < minInterval * 0.85 {
+            let elapsed = now - lastFrameTime
+            // Tolerate capture jitter, but never lose the last frame of a burst: flush it once the interval is over.
+            if elapsed < minInterval - captureInterval * 0.15 {
+                let remaining = minInterval - elapsed
                 stateLock.unlock()
+                scheduleRefresh(after: remaining)
                 return
             }
             lastFrameTime = now
-            let isRoi = appliedRoiActive
-            let roiRect = appliedRoiRect
+            lastCapturedUnsent = false
             let quality = appliedQuality
-            let targetW = appliedWidth
-            let targetH = appliedHeight
             let targetFPS = appliedFPS
             stateLock.unlock()
 
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            let bufW = CVPixelBufferGetWidth(imageBuffer)
-            let bufH = CVPixelBufferGetHeight(imageBuffer)
-            h264Encoder.encode(
-                pixelBuffer: imageBuffer,
-                presentationTimeStamp: pts,
-                width: bufW > 0 ? bufW : targetW,
-                height: bufH > 0 ? bufH : targetH,
+            encode(
+                frame,
+                presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
                 fps: targetFPS,
-                quality: quality,
-                isRoi: isRoi,
-                roiRect: roiRect
+                quality: quality
             )
         case .audio:
             let shouldSendAudio = stateLock.withLock { sendAudio }
@@ -321,7 +430,22 @@ final class ScreenAudioStreamer {
     static let maxStreamWidth = 2940
 
     private let audioQueue = DispatchQueue(label: "com.macminiremote.audio", qos: .userInteractive)
-    private var sessions: [Int: DisplayCaptureSession] = [:]
+    // Mutated by the reconfigure task while the server queue and encoder callbacks read it.
+    private let sessionsLock = NSLock()
+    private var sessionsByIndex: [Int: DisplayCaptureSession] = [:]
+    private var activeSessions: [DisplayCaptureSession] {
+        sessionsLock.withLock { Array(sessionsByIndex.values) }
+    }
+    private func session(at index: Int) -> DisplayCaptureSession? {
+        sessionsLock.withLock { sessionsByIndex[index] }
+    }
+
+    /// Send rate while the user is interacting, when adaptive frame rate is enabled.
+    static let interactiveFPS = 30
+    private let rateLock = NSLock()
+    private var baseFPS: Int = 15
+    private var adaptiveFPS = false
+    private var isInteracting = false
 
     var onH264Frame: ((_ displayIndex: Int, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
     var onH264RoiFrame: ((_ displayIndex: Int, _ rect: CGRect, _ data: Data, _ isKeyFrame: Bool, _ width: Int, _ height: Int) -> Void)?
@@ -337,7 +461,6 @@ final class ScreenAudioStreamer {
     private var sendVideo = false
     private var sendAudio = false
     private var videoPaused = false
-    private var lastFPS: Int = 15
     private var lastWidth: Int = 1280
     private var showsCursor: Bool = false
     private var roiActive = false
@@ -348,17 +471,42 @@ final class ScreenAudioStreamer {
 
     func requestKeyFrame(displayIndex: Int? = nil) {
         if let idx = displayIndex {
-            sessions[idx]?.requestKeyFrame()
+            session(at: idx)?.requestKeyFrame()
         } else {
-            for session in sessions.values {
+            for session in activeSessions {
                 session.requestKeyFrame()
             }
         }
     }
 
+    /// Raises the send rate to `interactiveFPS` while the user is operating the Mac; a no-op unless adaptive.
+    func setInteracting(_ interacting: Bool) {
+        rateLock.withLock { isInteracting = interacting }
+        applyFrameRate()
+    }
+
+    private func applyFrameRate() {
+        for session in activeSessions {
+            session.setFrameRate(effectiveFPS)
+        }
+    }
+
+    private var effectiveFPS: Int {
+        rateLock.withLock {
+            adaptiveFPS && isInteracting ? max(baseFPS, Self.interactiveFPS) : baseFPS
+        }
+    }
+
+    /// Capture always runs at the interactive rate when adaptive, so boosting never has to touch the SCStream.
+    private var captureFPS: Int {
+        rateLock.withLock {
+            adaptiveFPS ? max(baseFPS, Self.interactiveFPS) : baseFPS
+        }
+    }
+
     func setVideoPaused(_ paused: Bool) {
         videoPaused = paused
-        for session in sessions.values {
+        for session in activeSessions {
             session.setVideoPaused(paused)
         }
     }
@@ -371,13 +519,13 @@ final class ScreenAudioStreamer {
         }
         guard sendVideo || sendAudio else {
             if unpauseVideo {
-                for session in sessions.values {
+                for session in activeSessions {
                     session.setVideoPaused(false)
                 }
             }
             return
         }
-        for session in sessions.values {
+        for session in activeSessions {
             session.beginReconfigure()
             session.resetEncoderState()
         }
@@ -424,7 +572,10 @@ final class ScreenAudioStreamer {
         roiDisplayIndex = 0
         normalizedRoiRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         showsCursor = false
-        for session in sessions.values {
+        rateLock.withLock { isInteracting = false }
+        for session in activeSessions {
+            // The stream may still be cropped to the old client's ROI: hold frames until it is configured again.
+            session.beginReconfigure()
             session.resetEncoderState()
         }
         audioQueue.async { [weak self] in
@@ -433,9 +584,18 @@ final class ScreenAudioStreamer {
         }
     }
 
-    func updateConfig(screen: Bool, downlinkAudio: Bool, fps: Int, quality: Double, width: Int, showsCursor: Bool? = nil, unpauseVideo: Bool = false) {
+    func updateConfig(
+        screen: Bool,
+        downlinkAudio: Bool,
+        fps: Int,
+        adaptiveFPS: Bool,
+        quality: Double,
+        width: Int,
+        showsCursor: Bool? = nil,
+        unpauseVideo: Bool = false
+    ) {
         if unpauseVideo {
-            for session in sessions.values {
+            for session in activeSessions {
                 session.beginReconfigure()
                 session.resetEncoderState()
             }
@@ -444,7 +604,10 @@ final class ScreenAudioStreamer {
         sendVideo = screen
         sendAudio = downlinkAudio
         streamQuality = CGFloat(min(max(quality, 0.15), 0.9))
-        lastFPS = min(max(fps, 1), 30)
+        rateLock.withLock {
+            baseFPS = min(max(fps, 1), 30)
+            self.adaptiveFPS = adaptiveFPS
+        }
         lastWidth = min(max(width, 320), Self.maxStreamWidth)
         if let showsCursor {
             self.showsCursor = showsCursor
@@ -474,7 +637,7 @@ final class ScreenAudioStreamer {
         reconfigureTask?.cancel()
         let captureVideo = sendVideo
         let captureAudio = sendAudio
-        let fps = lastFPS
+        let captureFPS = captureFPS
         let targetWidth = lastWidth
         let wantRoi = roiActive
         let targetRoiDisplay = roiDisplayIndex
@@ -491,7 +654,7 @@ final class ScreenAudioStreamer {
             await self.startOrReconfigure(
                 captureVideo: captureVideo,
                 captureAudio: captureAudio,
-                fps: fps,
+                captureFPS: captureFPS,
                 targetWidth: targetWidth,
                 wantRoi: wantRoi,
                 roiDisplayIndex: targetRoiDisplay,
@@ -508,7 +671,7 @@ final class ScreenAudioStreamer {
     private func startOrReconfigure(
         captureVideo: Bool,
         captureAudio: Bool,
-        fps: Int,
+        captureFPS: Int,
         targetWidth: Int,
         wantRoi: Bool,
         roiDisplayIndex: Int,
@@ -544,9 +707,12 @@ final class ScreenAudioStreamer {
             let activeIndices = Set(activeTargets.map { $0.index })
 
             // Stop any stale display sessions
-            for (idx, session) in sessions where !activeIndices.contains(idx) {
+            let staleSessions: [DisplayCaptureSession] = sessionsLock.withLock {
+                let staleIndices = sessionsByIndex.keys.filter { !activeIndices.contains($0) }
+                return staleIndices.compactMap { sessionsByIndex.removeValue(forKey: $0) }
+            }
+            for session in staleSessions {
                 await session.stop()
-                sessions.removeValue(forKey: idx)
             }
 
             let myPID = ProcessInfo.processInfo.processIdentifier
@@ -563,7 +729,7 @@ final class ScreenAudioStreamer {
             for target in activeTargets {
                 if Task.isCancelled { return }
                 let session: DisplayCaptureSession
-                if let existing = sessions[target.index] {
+                if let existing = self.session(at: target.index) {
                     session = existing
                 } else {
                     let created = DisplayCaptureSession(displayIndex: target.index, audioQueue: audioQueue)
@@ -579,9 +745,10 @@ final class ScreenAudioStreamer {
                     created.onError = { [weak self] msg in
                         self?.onError?(msg)
                     }
-                    sessions[target.index] = created
+                    sessionsLock.withLock { sessionsByIndex[target.index] = created }
                     session = created
                 }
+                session.setFrameRate(effectiveFPS)
 
                 let isPrimaryAudioHost = (target.index == activeTargets[0].index)
                 let sessionWantRoi = captureVideo && wantRoi && (target.index == roiDisplayIndex)
@@ -606,7 +773,7 @@ final class ScreenAudioStreamer {
                         excludeSelfApp: appliedExclude,
                         captureVideo: captureVideo,
                         captureAudio: isPrimaryAudioHost && captureAudio,
-                        fps: fps,
+                        captureFPS: captureFPS,
                         targetWidth: targetWidth,
                         wantRoi: sessionWantRoi,
                         roiRect: sessionWantRoi ? roiRect : CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -630,9 +797,11 @@ final class ScreenAudioStreamer {
     func stop() async {
         reconfigureTask?.cancel()
         reconfigureTask = nil
-        let existing = sessions
-        sessions.removeAll()
-        for session in existing.values {
+        let existing: [DisplayCaptureSession] = sessionsLock.withLock {
+            defer { sessionsByIndex.removeAll() }
+            return Array(sessionsByIndex.values)
+        }
+        for session in existing {
             await session.stop()
         }
     }

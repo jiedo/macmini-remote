@@ -33,7 +33,19 @@ final class RemoteServer {
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
     private var waitingForH264KeyFrame: [Int: Bool] = [:]
+    /// Displays that lost a frame to backpressure and need an IDR once the socket drains.
+    private var congestedDisplays: Set<Int> = []
+    /// Identifies the client session a frame was sent under, so late completions never touch a newer session.
+    private var sendEpoch = 0
     private let sendLock = NSLock()
+
+    // Adaptive frame rate: raised while input arrives, restored after a short pause.
+    private static let interactionHoldSeconds: TimeInterval = 1.0
+    private static let congestionBoostPauseSeconds: TimeInterval = 3.0
+    private var clientAdaptiveFPS = false
+    private var isInteracting = false
+    private var lastInputAt = DispatchTime(uptimeNanoseconds: 0)
+    private var boostBlockedUntil = DispatchTime(uptimeNanoseconds: 0)
 
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
     var onUplinkActivity: (() -> Void)?
@@ -147,6 +159,7 @@ final class RemoteServer {
                         screen: self.clientWantsScreen,
                         downlinkAudio: self.clientWantsDownlinkAudio,
                         fps: self.streamFPS,
+                        adaptiveFPS: self.clientAdaptiveFPS,
                         quality: self.streamQuality,
                         width: self.streamWidth,
                         showsCursor: self.clientShowsCursor,
@@ -173,7 +186,9 @@ final class RemoteServer {
         self.port = port
         _ = audioRouter.configure(device: audioDevice)
 
-        let parameters = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.allowLocalEndpointReuse = true
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
@@ -233,7 +248,17 @@ final class RemoteServer {
 
     private func acceptConnection(_ conn: NWConnection) {
         // Single active MatePad controller at a time
-        activeConnection?.cancel()
+        if let previous = activeConnection {
+            // Tell a live client it was taken over so it does not auto-reconnect and steal the session back.
+            sendJSON(["type": "session_replaced", "message": "已被其他设备接管"], to: previous)
+            queue.asyncAfter(deadline: .now() + 0.15) {
+                previous.cancel()
+            }
+            // The previous link may be half-dead (client reconnecting after a network drop). Drop its session state
+            // so the new client's first stream_config is never mistaken for a redundant one.
+            isClientConnected = false
+            resetClientSession()
+        }
         activeConnection = conn
 
         conn.stateUpdateHandler = { [weak self] state in
@@ -251,23 +276,13 @@ final class RemoteServer {
                 if self.activeConnection === conn {
                     self.activeConnection = nil
                     self.isClientConnected = false
-                    self.lastSentDisplaySignature = ""
                     self.connectedClientVersion = nil
-                    self.clientWantsScreen = false
-                    self.clientWantsDownlinkAudio = false
-                    self.clientShowsCursor = false
                     self.wakeRecoveryWorkItem?.cancel()
                     self.wakeRecoveryWorkItem = nil
                     self.activeDisplayProfileTransitions = 0
-                    self.pendingStreamConfigSync = false
                     self.displayWakeController.release()
-                    self.sendLock.withLock {
-                        self.videoInFlightCount = 0
-                        self.waitingForH264KeyFrame.removeAll()
-                    }
-                    self.inputController.releaseAllInputs()
+                    self.resetClientSession()
                     self.privacyCurtain.setEnabled(false)
-                    self.streamer.resetState()
                     Task { await self.streamer.stop() }
                     self.notifyState(status: "等待 MatePad 连接")
                 }
@@ -278,9 +293,59 @@ final class RemoteServer {
         conn.start(queue: queue)
     }
 
+    /// Clears everything negotiated by or held for the current client. Runs on `queue`.
+    private func resetClientSession() {
+        lastSentDisplaySignature = ""
+        clientWantsScreen = false
+        clientWantsDownlinkAudio = false
+        clientShowsCursor = false
+        clientAdaptiveFPS = false
+        isInteracting = false
+        pendingStreamConfigSync = false
+        sendLock.withLock {
+            sendEpoch += 1
+            videoInFlightCount = 0
+            waitingForH264KeyFrame.removeAll()
+            congestedDisplays.removeAll()
+        }
+        inputController.releaseAllInputs()
+        streamer.resetState()
+    }
+
+    /// Called for every pointer/keyboard message; raises the frame rate until input pauses. Runs on `queue`.
+    private func noteUserInput() {
+        displayWakeController.declareUserActivity()
+        guard clientAdaptiveFPS else { return }
+        let now = DispatchTime.now()
+        lastInputAt = now
+        guard !isInteracting, now >= boostBlockedUntil else { return }
+        isInteracting = true
+        streamer.setInteracting(true)
+        scheduleInteractionEnd(after: Self.interactionHoldSeconds)
+    }
+
+    private func scheduleInteractionEnd(after delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.isInteracting else { return }
+            let idle = Double(DispatchTime.now().uptimeNanoseconds - self.lastInputAt.uptimeNanoseconds) / 1e9
+            if idle < Self.interactionHoldSeconds {
+                self.scheduleInteractionEnd(after: Self.interactionHoldSeconds - idle)
+            } else {
+                self.endInteraction()
+            }
+        }
+    }
+
+    private func endInteraction() {
+        isInteracting = false
+        streamer.setInteracting(false)
+    }
+
     private func receiveLoop(on conn: NWConnection) {
         conn.receiveMessage { [weak self] content, context, _, error in
             guard let self else { return }
+            // A replaced connection lingers briefly to flush its goodbye; it must no longer control the Mac.
+            guard self.activeConnection === conn else { return }
             if let error {
                 print("[RemoteServer] receive error: \(error)")
                 conn.cancel()
@@ -312,55 +377,55 @@ final class RemoteServer {
 
         switch type {
         case "mouse_move":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let dx = json["dx"] as? Double ?? 0
             let dy = json["dy"] as? Double ?? 0
             inputController.moveMouseRelative(dx: dx, dy: dy)
 
         case "mouse_abs":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let nx = json["nx"] as? Double ?? 0
             let ny = json["ny"] as? Double ?? 0
             inputController.moveMouseNormalized(nx: nx, ny: ny)
 
         case "mouse_click":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let button = json["button"] as? String ?? "left"
             let count = json["count"] as? Int ?? 1
             inputController.click(button: button, count: count)
 
         case "mouse_down":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let button = json["button"] as? String ?? "left"
             inputController.mouseDown(button: button)
 
         case "mouse_up":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let button = json["button"] as? String ?? "left"
             inputController.mouseUp(button: button)
 
         case "scroll":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             let dx = json["dx"] as? Double ?? 0
             let dy = json["dy"] as? Double ?? 0
             let precise = json["precise"] as? Bool ?? false
             inputController.scroll(dx: dx, dy: dy, precise: precise)
 
         case "text":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             if let value = json["value"] as? String {
                 inputController.typeText(value)
             }
 
         case "key":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             if let code = json["code"] as? String {
                 let modifiers = json["modifiers"] as? [String] ?? []
                 inputController.pressKey(code: code, modifiers: modifiers)
             }
 
         case "key_event":
-            displayWakeController.declareUserActivity()
+            noteUserInput()
             if let code = json["code"] as? String {
                 let down = json["down"] as? Bool ?? true
                 let modifiers = json["modifiers"] as? [String]
@@ -390,17 +455,23 @@ final class RemoteServer {
                 nextQuality = min(max(reqQuality, 0.15), 0.9)
             }
             let nextShowsCursor = (json["showsCursor"] as? Bool) ?? clientShowsCursor
+            let nextAdaptiveFPS = json["adaptiveFps"] as? Bool ?? false
             let configChanged = (screen != clientWantsScreen)
                 || (downlinkAudio != clientWantsDownlinkAudio)
                 || (nextWidth != streamWidth)
                 || (nextFPS != streamFPS)
                 || (abs(nextQuality - streamQuality) > 0.001)
                 || (nextShowsCursor != clientShowsCursor)
+                || (nextAdaptiveFPS != clientAdaptiveFPS)
 
             streamWidth = nextWidth
             streamFPS = nextFPS
             streamQuality = nextQuality
             clientShowsCursor = nextShowsCursor
+            clientAdaptiveFPS = nextAdaptiveFPS
+            if !nextAdaptiveFPS && isInteracting {
+                endInteraction()
+            }
             clientWantsScreen = screen
             clientWantsDownlinkAudio = downlinkAudio
             onStreamSettingsChange?(streamWidth, streamFPS, streamQuality)
@@ -427,6 +498,7 @@ final class RemoteServer {
                 screen: screen,
                 downlinkAudio: downlinkAudio,
                 fps: streamFPS,
+                adaptiveFPS: clientAdaptiveFPS,
                 quality: streamQuality,
                 width: streamWidth,
                 showsCursor: clientShowsCursor
@@ -556,13 +628,19 @@ final class RemoteServer {
         queue.async { [weak self] in
             guard let self else { return }
             self.streamWidth = min(max(width, 320), ScreenAudioStreamer.maxStreamWidth)
-            self.streamFPS = min(max(fps, 1), 30)
+            let nextFPS = min(max(fps, 1), 30)
+            if nextFPS != self.streamFPS {
+                // An explicit rate picked on the Mac is a cap, not a baseline to boost from.
+                self.clientAdaptiveFPS = false
+            }
+            self.streamFPS = nextFPS
             self.streamQuality = min(max(quality, 0.15), 0.9)
             if self.isClientConnected && (self.clientWantsScreen || self.clientWantsDownlinkAudio) {
                 self.streamer.updateConfig(
                     screen: self.clientWantsScreen,
                     downlinkAudio: self.clientWantsDownlinkAudio,
                     fps: self.streamFPS,
+                    adaptiveFPS: self.clientAdaptiveFPS,
                     quality: self.streamQuality,
                     width: self.streamWidth,
                     showsCursor: self.clientShowsCursor
@@ -620,26 +698,58 @@ final class RemoteServer {
         conn.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
     }
 
-    private func sendH264Frame(displayIndex: Int, _ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
-        guard let conn = activeConnection, isClientConnected else { return }
+    /// Reserves an in-flight slot and returns the session epoch, or nil when the frame must be dropped.
+    private func admitVideoFrame(displayIndex: Int, isKeyFrame: Bool) -> Int? {
         sendLock.lock()
         let waiting = waitingForH264KeyFrame[displayIndex] ?? true
         if waiting && !isKeyFrame {
             sendLock.unlock()
-            return
+            return nil
         }
         if videoInFlightCount >= maxVideoInFlight {
-            // Backpressure: drop this frame and force an IDR keyframe on recovery so decoder stays artifact-free
+            // Backpressure: resume with an IDR so the decoder stays artifact-free, but only once the socket has
+            // drained (see videoSendCompleted) instead of encoding keyframes that would be dropped again.
             waitingForH264KeyFrame[displayIndex] = true
+            congestedDisplays.insert(displayIndex)
             sendLock.unlock()
-            streamer.requestKeyFrame(displayIndex: displayIndex)
-            return
+            queue.async { [weak self] in
+                self?.pauseInteractionBoost()
+            }
+            return nil
         }
         videoInFlightCount += 1
         if isKeyFrame {
             waitingForH264KeyFrame[displayIndex] = false
         }
+        let epoch = sendEpoch
         sendLock.unlock()
+        return epoch
+    }
+
+    private func videoSendCompleted(epoch: Int) {
+        let recovered: Set<Int> = sendLock.withLock {
+            guard epoch == sendEpoch else { return [] }
+            videoInFlightCount = max(0, videoInFlightCount - 1)
+            guard videoInFlightCount <= 1 else { return [] }
+            defer { congestedDisplays.removeAll() }
+            return congestedDisplays
+        }
+        for displayIndex in recovered {
+            streamer.requestKeyFrame(displayIndex: displayIndex)
+        }
+    }
+
+    /// The link cannot keep up: fall back to the user's frame rate for a while.
+    private func pauseInteractionBoost() {
+        boostBlockedUntil = .now() + Self.congestionBoostPauseSeconds
+        if isInteracting {
+            endInteraction()
+        }
+    }
+
+    private func sendH264Frame(displayIndex: Int, _ annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
+        guard let conn = activeConnection, isClientConnected else { return }
+        guard let epoch = admitVideoFrame(displayIndex: displayIndex, isKeyFrame: isKeyFrame) else { return }
 
         var packet = Data(capacity: annexBData.count + 6)
         packet.append(BinaryPacketTag.screenH264Frame.rawValue)
@@ -654,32 +764,13 @@ final class RemoteServer {
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let context = NWConnection.ContentContext(identifier: "video_h264", metadata: [meta])
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.sendLock.lock()
-            self.videoInFlightCount = max(0, self.videoInFlightCount - 1)
-            self.sendLock.unlock()
+            self?.videoSendCompleted(epoch: epoch)
         })
     }
 
     private func sendH264RoiFrame(displayIndex: Int, rect: CGRect, annexBData: Data, isKeyFrame: Bool, width: Int, height: Int) {
         guard let conn = activeConnection, isClientConnected else { return }
-        sendLock.lock()
-        let waiting = waitingForH264KeyFrame[displayIndex] ?? true
-        if waiting && !isKeyFrame {
-            sendLock.unlock()
-            return
-        }
-        if videoInFlightCount >= maxVideoInFlight {
-            waitingForH264KeyFrame[displayIndex] = true
-            sendLock.unlock()
-            streamer.requestKeyFrame(displayIndex: displayIndex)
-            return
-        }
-        videoInFlightCount += 1
-        if isKeyFrame {
-            waitingForH264KeyFrame[displayIndex] = false
-        }
-        sendLock.unlock()
+        guard let epoch = admitVideoFrame(displayIndex: displayIndex, isKeyFrame: isKeyFrame) else { return }
 
         var packet = Data(capacity: annexBData.count + 22)
         packet.append(BinaryPacketTag.screenH264RoiFrame.rawValue)
@@ -702,10 +793,7 @@ final class RemoteServer {
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let context = NWConnection.ContentContext(identifier: "video_h264_roi", metadata: [meta])
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.sendLock.lock()
-            self.videoInFlightCount = max(0, self.videoInFlightCount - 1)
-            self.sendLock.unlock()
+            self?.videoSendCompleted(epoch: epoch)
         })
     }
 
