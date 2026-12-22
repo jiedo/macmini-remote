@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		D0A1000000000000000000A3 /* SSHTunnelKit in Frameworks */ = {isa = PBXBuildFile; productRef = D0A100000000000000000201 /* SSHTunnelKit */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		D0A1000000000000000000A1 /* MacMiniRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacMiniRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D0A1000000000000000000A2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -24,6 +28,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D0A1000000000000000000A3 /* SSHTunnelKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -75,6 +80,7 @@
 			);
 			name = MacMiniRemote;
 			packageProductDependencies = (
+				D0A100000000000000000201 /* SSHTunnelKit */,
 			);
 			productName = MacMiniRemote;
 			productReference = D0A1000000000000000000A1 /* MacMiniRemote.app */;
@@ -105,6 +111,9 @@
 			);
 			mainGroup = D0A1000000000000000000D1;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				D0A100000000000000000202 /* XCLocalSwiftPackageReference "SSHTunnelKit" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = D0A1000000000000000000D2 /* Products */;
 			projectDirPath = "";
@@ -289,6 +298,20 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		D0A100000000000000000202 /* XCLocalSwiftPackageReference "SSHTunnelKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = SSHTunnelKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		D0A100000000000000000201 /* SSHTunnelKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SSHTunnelKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = D0A1000000000000000000E2 /* Project object */;
 }

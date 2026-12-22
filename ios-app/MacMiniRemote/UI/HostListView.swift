@@ -42,8 +42,8 @@ struct HostListView: View {
             }
             .animation(.spring(duration: 0.3), value: model.statusBanner)
             .sheet(item: $editingProfile) { profile in
-                HostEditorView(profile: profile) { saved in
-                    model.upsertProfile(saved)
+                HostEditorView(profile: profile) { saved, credential in
+                    model.saveProfile(saved, credential: credential)
                 }
             }
             .sheet(isPresented: $showingSettings) {
@@ -112,7 +112,7 @@ struct HostListView: View {
             } header: {
                 Text("我的 Mac")
             } footer: {
-                Text("在 Mac 菜单栏面板中复制「IP:8765」。手机与 Mac 需处于同一局域网（或通过 VPN 可达）。")
+                Text("在 Mac 菜单栏面板中复制「IP:8765」。不在同一局域网时，可编辑主机改用 SSH 连接。")
             }
         }
     }
@@ -121,7 +121,7 @@ struct HostListView: View {
         ContentUnavailableView {
             Label("还没有 Mac", systemImage: "macmini")
         } description: {
-            Text("在 Mac 上启动 MacMiniRemote 菜单栏服务，然后添加它的局域网地址。")
+            Text("在 Mac 上启动 MacMiniRemote 菜单栏服务，然后添加它的局域网地址或 SSH 登录信息。")
         } actions: {
             Button {
                 editingProfile = HostProfile(name: "", host: "", port: 8765)
@@ -148,9 +148,20 @@ private struct HostRow: View {
                 Text(profile.name.isEmpty ? profile.host : profile.name)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text(profile.addressSummary)
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    if profile.ssh != nil {
+                        Text("SSH")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    }
+                    Text(profile.addressSummary)
+                        .font(.footnote.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(.secondary)
                 if let last = profile.lastConnectedAt {
                     Text("上次连接 \(last.formatted(.relative(presentation: .named)))")
                         .font(.caption2)
@@ -164,87 +175,5 @@ private struct HostRow: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
-    }
-}
-
-struct HostEditorView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var draft: HostProfile
-    @State private var portText: String
-    @FocusState private var focusedField: Field?
-    let onSave: (HostProfile) -> Void
-
-    private enum Field { case name, host, port }
-
-    init(profile: HostProfile, onSave: @escaping (HostProfile) -> Void) {
-        _draft = State(initialValue: profile)
-        _portText = State(initialValue: String(profile.port))
-        self.onSave = onSave
-    }
-
-    private var validationError: String? {
-        AppViewModel.validate(host: draft.host, port: portText)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("名称（可选）", text: $draft.name)
-                        .focused($focusedField, equals: .name)
-                        .submitLabel(.next)
-                        .onSubmit { focusedField = .host }
-                    TextField("IP 地址或主机名，如 192.168.1.100", text: $draft.host)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($focusedField, equals: .host)
-                        .submitLabel(.next)
-                        .onSubmit { focusedField = .port }
-                        .onChange(of: draft.host) { _, newValue in
-                            // Accept pasted "ip:port" and split it automatically.
-                            let parts = AppViewModel.splitHostPort(newValue)
-                            if let port = parts.port {
-                                draft.host = parts.host
-                                portText = port
-                            }
-                        }
-                    TextField("端口", text: $portText)
-                        .keyboardType(.numberPad)
-                        .focused($focusedField, equals: .port)
-                } header: {
-                    Text("Mac 主机")
-                } footer: {
-                    if let error = validationError, !draft.host.isEmpty {
-                        Text(error).foregroundStyle(.orange)
-                    } else {
-                        Text("默认端口 8765。支持直接粘贴「IP:端口」。")
-                    }
-                }
-            }
-            .navigationTitle(draft.host.isEmpty && draft.name.isEmpty ? "添加 Mac" : "编辑 Mac")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        var saved = draft
-                        saved.host = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
-                        saved.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if saved.name.isEmpty { saved.name = saved.host }
-                        saved.port = Int(portText) ?? 8765
-                        onSave(saved)
-                        dismiss()
-                    }
-                    .disabled(validationError != nil)
-                }
-            }
-            .onAppear {
-                focusedField = draft.host.isEmpty ? .host : nil
-            }
-        }
-        .presentationDetents([.medium, .large])
     }
 }

@@ -11,6 +11,8 @@ mac-client/.swiftpm/
 
 # iOS app build artifacts & per-user Xcode state
 ios-app/build/
+ios-app/SSHTunnelKit/.build/
+ios-app/SSHTunnelKit/.swiftpm/
 ios-app/MacMiniRemote.xcodeproj/xcuserdata/
 ios-app/MacMiniRemote.xcodeproj/project.xcworkspace/xcuserdata/
 

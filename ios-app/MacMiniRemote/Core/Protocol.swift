@@ -65,10 +65,24 @@ struct HostProfile: Identifiable, Codable, Hashable {
     var host: String
     var port: Int
     var lastConnectedAt: Date?
+    /// Set when the host is reached through SSH; `port` is then the service port on the Mac itself.
+    var ssh: SSHSettings?
 
     var addressSummary: String {
-        "\(host):\(port)"
+        guard let ssh else { return "\(host):\(port)" }
+        let address = "\(ssh.username)@\(host)"
+        return ssh.port == SSHSettings.defaultPort ? address : "\(address):\(ssh.port)"
     }
+}
+
+/// The private key and passphrase live in the Keychain, see `SSHCredentialStore`.
+struct SSHSettings: Codable, Hashable {
+    static let defaultPort = 22
+
+    var port: Int = SSHSettings.defaultPort
+    var username: String = ""
+    /// Host key pinned on the first successful handshake; empty until then.
+    var hostFingerprint: String = ""
 }
 
 struct StreamSettings: Equatable, Codable {

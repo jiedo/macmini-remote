@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import Network
+import SSHTunnelKit
 
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -18,6 +19,8 @@ final class AppViewModel: ObservableObject {
     @Published var reconnectAttempt = 0
     @Published var statusBanner: String?
     @Published var lastError: String?
+    /// What the current attempt is waiting for, when there is more to say than the address.
+    @Published private(set) var connectingDetail: String?
 
     // Stream
     @Published var streamSettings = StreamPreset.sharp.settings
@@ -84,6 +87,11 @@ final class AppViewModel: ObservableObject {
     private var bannerClearWorkItem: DispatchWorkItem?
     private var hasConnectedThisSession = false
     private var isInBackground = false
+    private var tunnel: SSHTunnel?
+    /// Why the Mac refused to open the service port, reported just before the client connection fails.
+    private var tunnelForwardError: String?
+    /// True from opening a link until its loss was handled; tunnel and client both report the same loss.
+    private var linkOpen = false
 
     var renderDisplays: [RemoteDisplayInfo] {
         if let displays = serverInfo?.displays, !displays.isEmpty {
@@ -257,14 +265,15 @@ final class AppViewModel: ObservableObject {
             }
         case .connected:
             hasConnectedThisSession = true
+            connectingDetail = nil
             reconnect.linkUp()
             reconnectAttempt = 0
             lastError = nil
             updateIdleTimer()
         case .failed(let msg):
-            handleConnectionLoss(message: msg)
+            handleConnectionLoss(message: tunnelForwardError ?? msg)
         case .disconnected:
-            handleConnectionLoss(message: "连接已断开")
+            handleConnectionLoss(message: tunnelForwardError ?? "连接已断开")
         }
     }
 
@@ -386,7 +395,9 @@ final class AppViewModel: ObservableObject {
     }
 
     private func handleConnectionLoss(message: String) {
-        guard sessionActive else { return }
+        guard sessionActive, linkOpen else { return }
+        linkOpen = false
+        closeTunnel()
         guard hasConnectedThisSession, preferences.autoReconnect else {
             // Never reached the server, or retries are off: return to the host list with the reason.
             lastError = message
@@ -407,7 +418,76 @@ final class AppViewModel: ObservableObject {
     private func openLink() {
         guard sessionActive, let profile = activeProfile else { return }
         reconnectAttempt = reconnect.attempt
-        client.connect(host: profile.host, port: profile.port)
+        closeTunnel()
+        linkOpen = true
+        if let ssh = profile.ssh {
+            openTunnel(to: profile, ssh: ssh)
+        } else {
+            client.connect(host: profile.host, port: profile.port)
+        }
+    }
+
+    // MARK: - SSH tunnel
+
+    private func openTunnel(to profile: HostProfile, ssh: SSHSettings) {
+        client.abandon()
+        handleStateChange(.connecting)
+        guard let credential = SSHCredentialStore.load(for: profile.id) else {
+            failPermanently("未找到「\(profile.name)」的 SSH 私钥，请编辑主机重新导入")
+            return
+        }
+        connectingDetail = "正在建立 SSH 隧道"
+        tunnel = SSHTunnel(SSHTunnelConfiguration(
+            host: profile.host, port: ssh.port, username: ssh.username, privateKey: credential.privateKey,
+            passphrase: credential.passphrase, remotePort: profile.port, expectedFingerprint: ssh.hostFingerprint
+        )) { [weak self] event in
+            self?.handleTunnelEvent(event)
+        }
+    }
+
+    private func handleTunnelEvent(_ event: SSHTunnelEvent) {
+        guard let profile = activeProfile else { return }
+        switch event {
+        case .hostFingerprint(let fingerprint):
+            pinHostFingerprint(fingerprint, for: profile)
+        case .ready(let localPort):
+            connectingDetail = "SSH 已连接，正在连接 Mac 服务"
+            client.connect(host: "127.0.0.1", port: localPort)
+        case .forwardFailed(let detail):
+            tunnelForwardError = SSHErrorText.describeForwardFailure(detail, servicePort: profile.port)
+        case .closed(let reason, let permanent):
+            client.abandon()
+            let message = SSHErrorText.describe(reason)
+            if permanent {
+                failPermanently(message)
+            } else {
+                connectionState = .failed(message)
+                handleConnectionLoss(message: message)
+            }
+        }
+    }
+
+    /// Trust on first use: later connections must present the same host key.
+    private func pinHostFingerprint(_ fingerprint: String, for profile: HostProfile) {
+        guard var saved = profiles.first(where: { $0.id == profile.id }), saved.ssh?.hostFingerprint.isEmpty == true else {
+            return
+        }
+        saved.ssh?.hostFingerprint = fingerprint
+        upsertProfile(saved)
+        activeProfile = saved
+    }
+
+    /// For failures that retrying cannot fix.
+    private func failPermanently(_ message: String) {
+        lastError = message
+        endSession(reason: message)
+    }
+
+    private func closeTunnel(after delay: TimeInterval = 0) {
+        tunnel?.stop(after: delay)
+        tunnel = nil
+        tunnelForwardError = nil
+        connectingDetail = nil
     }
 
     // MARK: - Persistence
@@ -469,8 +549,24 @@ final class AppViewModel: ObservableObject {
         saveProfiles()
     }
 
+    /// Saves a host from the editor together with its SSH key; nil removes a stored key.
+    func saveProfile(_ profile: HostProfile, credential: SSHCredential?) {
+        if let credential {
+            do {
+                try SSHCredentialStore.save(credential, for: profile.id)
+            } catch {
+                showBanner("SSH 私钥无法存入钥匙串：\(error.localizedDescription)")
+                return
+            }
+        } else {
+            SSHCredentialStore.delete(for: profile.id)
+        }
+        upsertProfile(profile)
+    }
+
     func deleteProfile(_ profile: HostProfile) {
         profiles.removeAll { $0.id == profile.id }
+        SSHCredentialStore.delete(for: profile.id)
         saveProfiles()
     }
 
@@ -478,7 +574,7 @@ final class AppViewModel: ObservableObject {
     static func validate(host: String, port: String) -> String? {
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if h.isEmpty { return "请输入 Mac 的 IP 地址或主机名" }
-        if h.contains(" ") || h.contains("/") { return "主机地址格式不正确" }
+        if h.contains(" ") || h.contains("/") || h.contains("@") { return "主机地址格式不正确" }
         guard let p = Int(port.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(p) else {
             return "端口需为 1–65535"
         }
@@ -529,7 +625,10 @@ final class AppViewModel: ObservableObject {
             }
         }
         softKeyboardRequested = false
+        linkOpen = false
         client.disconnect()
+        // The release messages above still have to pass through the tunnel.
+        closeTunnel(after: wasConnected ? 0.3 : 0)
         serverInfo = nil
         clearSessionState()
         reconnectAttempt = 0

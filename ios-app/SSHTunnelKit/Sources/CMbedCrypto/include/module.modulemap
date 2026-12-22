@@ -1,0 +1,4 @@
+module CMbedCrypto {
+    header "mbedtls/version.h"
+    export *
+}

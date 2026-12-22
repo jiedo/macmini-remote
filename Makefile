@@ -1,4 +1,4 @@
-.PHONY: help app a install i ai devices d server run-server client run-client ios ios-sim ios-device ios-open clean
+.PHONY: help app a install i ai devices d server run-server client run-client ios ios-test ios-sim ios-device ios-open clean
 
 PAD_DIR     := pad-app
 SERVER_DIR  := mac-server
@@ -35,6 +35,7 @@ help:
 	@echo "  make client                编译并打包 macOS 客户端 (mac-client/build/MacMiniClient.app)"
 	@echo "  make run-client            编译打包并启动 macOS 客户端"
 	@echo "  make ios                   编译 iOS 端（模拟器，无需签名）"
+	@echo "  make ios-test              测试 iOS 端 SSH 隧道（在本机启动临时 sshd）"
 	@echo "  make ios-sim               编译并在模拟器中安装启动 iOS 端（IOS_SIM=\"iPhone 17 Pro\"）"
 	@echo "  make ios-device TEAM=<团队ID> DEVICE=<UDID或名称>  签名编译并安装启动到 iPhone 真机"
 	@echo "  make ios-open              用 Xcode 打开 iOS 工程"
@@ -122,10 +123,14 @@ client:
 run-client:
 	cd $(CLIENT_DIR) && ./run.sh
 
+# Keep the default ad-hoc signature: an unsigned app has no Keychain access and cannot store SSH keys.
 ios:
 	xcodebuild -project $(IOS_PROJECT) -scheme $(IOS_SCHEME) -configuration Debug \
 		-sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-		-derivedDataPath $(IOS_DERIVED) CODE_SIGNING_ALLOWED=NO build
+		-derivedDataPath $(IOS_DERIVED) build
+
+ios-test:
+	cd $(IOS_DIR)/SSHTunnelKit && swift test --scratch-path ../build/ssh-kit
 
 ios-sim: ios
 	@xcrun simctl boot "$(IOS_SIM)" 2>/dev/null || true

@@ -314,7 +314,7 @@ struct SessionView: View {
         if case .waiting(let msg) = model.connectionState {
             return msg
         }
-        return model.activeProfile?.addressSummary ?? ""
+        return model.connectingDetail ?? model.activeProfile?.addressSummary ?? ""
     }
 
     private var waitingFrameText: String {

@@ -1,0 +1,5 @@
+module CLibssh2 {
+    header "libssh2.h"
+    header "ssh_identity.h"
+    export *
+}

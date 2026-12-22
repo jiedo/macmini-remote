@@ -175,6 +175,11 @@ final class RemoteClient {
         onStateChange?(.disconnected)
     }
 
+    /// Drops the connection without reporting a state change.
+    func abandon() {
+        teardownConnection()
+    }
+
     private func teardownConnection() {
         queue.sync {
             self.stopTimersLocked()

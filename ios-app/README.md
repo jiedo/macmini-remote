@@ -23,12 +23,17 @@
 - **语音键**：按住说话、松开结束；300ms 内轻点则锁定，再点一次结束。会话期间按住 Mac 的 `Fn`（可在设置中关闭）并打开手机麦克风，结束时延迟 220ms 释放以免丢尾音。
 - **双向语音**（16kHz IMA-ADPCM + VAD）：手机麦克风 → Mac `BlackHole 2ch`，Mac 系统声音 → 手机；支持 AirPods、来电中断与路由切换后自动恢复，后台可继续播放。
 - **断线重连**：1s 起、上限 15s 退避，网络恢复时立即重试。期间保留最后一帧和缩放，恢复后还原隐私幕布、Mac 声音、分辨率和局部高清；麦克风不自动恢复。4s 一次心跳，10s 无任何数据视为断线。版本不兼容或被其他设备接管时不重试，首次连接失败直接返回列表。
-- **会话管理**：多主机配置（支持粘贴 `IP:端口`）、进入后台自动暂停视频与释放按键、会话中屏幕常亮、隐私幕布、Mac 分辨率（横屏/竖屏 720p、竖屏 1080p，连接时按手机横竖屏自动选择）、锁定 Mac。
+- **SSH 连接**：主机可选「局域网直连」或「SSH」。SSH 模式下全部数据经 SSH 端口转发到 Mac 本机的服务端口，只需 SSH 端口可达。
+  - 私钥支持 Ed25519、ECDSA、RSA（OpenSSH 或 PEM，可带口令），从剪贴板或文件导入，只存在本机钥匙串中，不同步 iCloud。
+  - 首次连接自动记录主机指纹，之后不一致则拒绝连接；可在编辑主机时清除。
+  - 断线后连同隧道一起重连；登录被拒、私钥无效或指纹不符时不重试。
+- **会话管理**：多主机配置（支持粘贴 `IP:端口`、`用户名@主机:端口`）、进入后台自动暂停视频与释放按键、会话中屏幕常亮、隐私幕布、Mac 分辨率（横屏/竖屏 720p、竖屏 1080p，连接时按手机横竖屏自动选择）、锁定 Mac。
 
 ## 构建与安装
 
 ```bash
-make ios                                   # 模拟器编译（无需签名）
+make ios                                   # 模拟器编译（无需开发者账号）
+make ios-test                              # SSH 隧道测试：在本机启动临时 sshd，不改动系统设置
 make ios-sim                               # 编译并在模拟器启动（IOS_SIM="iPhone 17 Pro"）
 make ios-device TEAM=<团队ID> DEVICE=<UDID或名称>   # 签名并安装到真机
 make ios-open                              # 在 Xcode 中打开
@@ -38,15 +43,22 @@ make ios-open                              # 在 Xcode 中打开
 
 首次连接时 iOS 会请求 **本地网络** 权限，必须允许，否则无法连接局域网内的 Mac。
 
+### 准备 SSH
+
+1. 在 Mac「系统设置 → 通用 → 共享」中开启「远程登录」。
+2. 生成专用密钥并授权：`ssh-keygen -t ed25519 -f ~/.ssh/mac_remote`，再执行 `cat ~/.ssh/mac_remote.pub >> ~/.ssh/authorized_keys`。
+3. 把私钥 `mac_remote`（不是 `.pub`）用隔空投送存到手机「文件」，在主机编辑页导入，然后删掉手机上的文件。
+
 ## 工程结构
 
 ```
 ios-app/
 ├── MacMiniRemote.xcodeproj    # Xcode 16+ 同步文件夹工程（新增文件放入 MacMiniRemote/ 即自动加入编译）
 ├── Config/Info.plist          # 仅含 UIBackgroundModes 等无法用 INFOPLIST_KEY_* 表达的键
+├── SSHTunnelKit/              # 本地 Swift 包：SSH 登录与端口转发，附测试
 └── MacMiniRemote/
     ├── App/      # 入口、AppViewModel（会话生命周期、重连、前后台）
-    ├── Core/     # Protocol / RemoteClient / ImaAdpcmCodec（与 mac-client 同源）、ReconnectScheduler、偏好与预设
+    ├── Core/     # Protocol / RemoteClient / ImaAdpcmCodec（与 mac-client 同源）、ReconnectScheduler、SSH 密钥存储、偏好与预设
     ├── Video/    # H264StreamRenderer（与 mac-client 同源）、VideoRendererHub、RemoteViewportView（手势/ROI）
     ├── Input/    # HID 键码映射、键盘转发、软键盘输入视图、语音键状态机
     ├── Audio/    # AVAudioSession + AVAudioEngine 双向语音
@@ -55,11 +67,13 @@ ios-app/
 
 `Core/Protocol.swift`、`Core/RemoteClient.swift`、`Core/ImaAdpcmCodec.swift`、`Video/H264StreamRenderer.swift` 复制自 `mac-client`，修改线协议时两端需同步。iOS 版 `RemoteClient` 额外增加了 `waiting` 状态、连接超时与本地网络权限错误提示。
 
+`SSHTunnelKit` 通过符号链接编译 `pad-app` 的 `ssh_tunnel.cpp`、libssh2 和 mbedTLS，两端共用一份实现。libssh2 的 mbedTLS 后端单独只能用 PEM 格式的 RSA 私钥登录，其余类型由 iOS 侧的 `ssh_identity.c` 补齐（Ed25519 签名用 CryptoKit），Pad 端没有启用。
+
 ## 已知限制
 
 - ⌘Tab、⌘Space、⌘H 等组合被 iOS 系统占用，外接键盘无法透传，请使用快捷键栏发送。
 - 软键盘直输模式不支持中文组字，中文请用文本输入栏。
-- 暂不支持 pad-app 的 SSH 隧道连接；跨网络使用请借助 Tailscale 等 VPN。
+- SSH 只支持私钥登录，不支持密码、跳板机和硬件密钥（`sk-*`）。macOS 的 `ssh-keygen -t ecdsa -m PEM` 生成的私钥无法读取，请用默认格式。
 
 ## 待真机验证
 
@@ -70,4 +84,5 @@ ios-app/
 - [ ] 三指手势（未做自动化测试）是否与 iPadOS 系统手势冲突
 - [ ] iPad 外接鼠标 / 触控板的移动、右键、中键、拖拽和滚动方向
 - [ ] 未接外接键盘时，打开「更多」菜单不应弹出软键盘；接上键盘后按键能直接传给 Mac
+- [ ] 经公网 / 蜂窝网络用 SSH 连接真实 `mac-server`：延迟、画面流畅度、长时间稳定性，以及从「文件」导入私钥
 - [ ] Wi-Fi 与蜂窝切换、锁屏后回到前台能否恢复
