@@ -51,6 +51,7 @@ final class RemoteServer {
     var onUplinkActivity: (() -> Void)?
     var onStreamSettingsChange: ((_ width: Int, _ fps: Int, _ quality: Double) -> Void)?
     var onPrivacyCurtainChange: ((Bool) -> Void)?
+    var onAuthorizeKeyRequest: ((_ publicKey: String, _ device: String) -> Void)?
 
     private(set) var port: UInt16 = 8765
     private(set) var isRunning = false
@@ -111,6 +112,19 @@ final class RemoteServer {
 
     func setPrivacyCurtain(enabled: Bool) {
         privacyCurtain.setEnabled(enabled)
+    }
+
+    /// Reports the state of an offered SSH key to whichever client is connected; it ignores keys that are not its own.
+    func sendAuthorizeKeyState(publicKey: String, state: String, message: String) {
+        queue.async { [weak self] in
+            guard let self, let conn = self.activeConnection, self.isClientConnected else { return }
+            self.sendJSON([
+                "type": "authorize_key_state",
+                "publicKey": publicKey,
+                "state": state,
+                "message": message
+            ], to: conn)
+        }
     }
 
     private func displayTopologySignature(_ displays: [DisplayInfo]) -> String {
@@ -579,6 +593,11 @@ final class RemoteServer {
             if !displayWakeController.lockScreen() {
                 inputController.pressKey(code: "q", modifiers: ["ctrl", "cmd"])
             }
+
+        case "authorize_key":
+            // Only queues a request; nothing is written until the user approves it on the Mac.
+            guard let publicKey = json["publicKey"] as? String else { return }
+            onAuthorizeKeyRequest?(publicKey, json["device"] as? String ?? "")
 
         case "client_hello":
             let clientVer = json["clientVersion"] as? String ?? "1.0.0"

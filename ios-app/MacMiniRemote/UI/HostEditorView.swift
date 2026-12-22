@@ -1,3 +1,4 @@
+import SSHTunnelKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -136,6 +137,7 @@ struct HostEditorView: View {
                 LabeledContent {
                     Button("移除", role: .destructive) {
                         credential = SSHCredential(privateKey: "", passphrase: "")
+                        ssh.requestsAuthorization = nil
                     }
                 } label: {
                     Label("已设置私钥", systemImage: "key.fill")
@@ -183,13 +185,22 @@ struct HostEditorView: View {
             Text(publicKey)
                 .font(.footnote.monospaced())
                 .textSelection(.enabled)
+            if let fingerprint = SSHKey.fingerprint(ofPublicKey: publicKey) {
+                LabeledContent("指纹") {
+                    Text(fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
+                }
+            }
+            Toggle("直连时请求 Mac 授权", isOn: Binding(
+                get: { ssh.requestsAuthorization == true },
+                set: { ssh.requestsAuthorization = $0 ? true : nil }
+            ))
             copyButton("复制授权命令", text: command)
             copyButton("复制公钥", text: publicKey)
             ShareLink("分享授权命令", item: command)
         } header: {
             Text("公钥")
         } footer: {
-            Text("首次使用前，在 Mac 上以登录用户的身份打开「终端」，执行一次授权命令。密钥在保存主机后才会存入本机。")
+            Text("开启后，下次用「局域网直连」的主机连接时会把公钥发给 Mac；在 Mac 菜单栏核对指纹并批准即可。也可以在 Mac 上以登录用户的身份打开「终端」，执行一次授权命令。密钥在保存主机后才会存入本机。")
         }
     }
 
@@ -249,12 +260,14 @@ struct HostEditorView: View {
 
     private func generateKey() {
         credential = .generate()
+        ssh.requestsAuthorization = true
         keyError = nil
     }
 
     private func setKey(_ raw: String) {
         do {
             credential = SSHCredential(privateKey: try SSHCredential.normalizeKey(raw), passphrase: "")
+            ssh.requestsAuthorization = nil
             keyError = nil
             if credential.isEncrypted { focusedField = .passphrase }
         } catch {

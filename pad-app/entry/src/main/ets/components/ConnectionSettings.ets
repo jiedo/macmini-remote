@@ -1,6 +1,12 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { APP_VERSION } from '../services/Protocol';
-import { generateSshKey, sshAuthorizeCommand, sshPublicKeyOf } from '../services/SshKey';
+import {
+  generateSshKey,
+  sshAuthorizeCommand,
+  sshAuthorizedKeysLine,
+  sshFingerprintOf,
+  sshPublicKeyOf
+} from '../services/SshKey';
 import { BandwidthChart, BandwidthSample } from './BandwidthChart';
 
 export interface QuickHostItem {
@@ -24,8 +30,10 @@ export struct ConnectionSettings {
   @Link @Watch('updatePublicKey') sshPrivateKey: string;
   @Link sshPassphrase: string;
   @Link sshHostFingerprint: string;
+  @Link sshRequestsAuthorization: boolean;
   @Link keyboardFocused: boolean;
   @State private sshPublicKey: string = '';
+  @State private sshKeyFingerprint: string = '';
   @Prop connectionMode: string;
   @Prop isConnected: boolean;
   /** A session is connecting, connected or retrying. */
@@ -46,6 +54,7 @@ export struct ConnectionSettings {
   @Require dismissKeyboard: () => void = () => {};
   @Require toggleConnect: () => void = () => {};
   @Require persistSshProfile: () => void = () => {};
+  @Require requestKeyAuthorization: () => void = () => {};
   @Require resetTrafficStats: () => void = () => {};
   @Require toggleAutoPrivacyCurtainOnConnect: () => void = () => {};
   @Require toggleAutoDisplayProfileOnConnect: () => void = () => {};
@@ -57,6 +66,7 @@ export struct ConnectionSettings {
 
   private updatePublicKey(): void {
     this.sshPublicKey = sshPublicKeyOf(this.sshPrivateKey);
+    this.sshKeyFingerprint = sshFingerprintOf(this.sshPublicKey);
   }
 
   private requestGenerateKey(): void {
@@ -81,9 +91,10 @@ export struct ConnectionSettings {
       return;
     }
     this.sshPassphrase = '';
+    this.sshRequestsAuthorization = true;
     // Save at once: the public key may be authorized long before the first connection.
     this.persistSshProfile();
-    this.showToast('已生成 Ed25519 密钥，请在 Mac 上执行授权命令');
+    this.showToast('已生成 Ed25519 密钥，下次直连 Mac 时会请求授权');
   }
 
   private copyText(text: string, message: string): void {
@@ -321,6 +332,10 @@ export struct ConnectionSettings {
               this.keyboardFocused = false;
             })
             .onChange((val: string) => {
+              if (val !== this.sshPrivateKey) {
+                // Only keys generated here are offered without being asked.
+                this.sshRequestsAuthorization = false;
+              }
               this.sshPrivateKey = val;
             })
 
@@ -333,19 +348,21 @@ export struct ConnectionSettings {
           }
 
           if (this.sshPublicKey.length > 0) {
-            Text(this.sshPublicKey)
+            Text(`${sshAuthorizedKeysLine(this.sshPublicKey)}\n指纹 ${this.sshKeyFingerprint}`)
               .width('100%')
               .fontSize(10)
               .fontColor('#94A3B8')
               .wordBreak(WordBreak.BREAK_ALL)
               .copyOption(CopyOptions.LocalDevice)
+            this.KeyButton(this.sshRequestsAuthorization ? '等待 Mac 授权（直连时自动请求）' : '请求 Mac 授权',
+              () => this.requestKeyAuthorization(), true)
             Row({ space: 8 }) {
               this.KeyButton('复制授权命令',
                 () => this.copyText(sshAuthorizeCommand(this.sshPublicKey), '已复制，请在 Mac 终端执行'), true)
-              this.KeyButton('复制公钥', () => this.copyText(this.sshPublicKey, '公钥已复制'), true)
+              this.KeyButton('复制公钥', () => this.copyText(sshAuthorizedKeysLine(this.sshPublicKey), '公钥已复制'), true)
             }
             .width('100%')
-            Text('首次使用前，在 Mac 上以 SSH 登录用户打开「终端」，执行一次授权命令。')
+            Text('直连 Mac 后会自动发送公钥，在 Mac 菜单栏核对指纹并批准即可；也可以在 Mac 上以 SSH 登录用户打开「终端」，执行一次授权命令。')
               .width('100%')
               .fontSize(10)
               .fontColor('#64748B')

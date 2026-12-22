@@ -18,6 +18,8 @@ export interface SshProfile {
   passphrase: string;
   remotePort: number;
   hostFingerprint: string;
+  /** Offer the public key to a Mac reached directly until it accepts or rejects it. */
+  requestsAuthorization: boolean;
 }
 
 export function createDefaultSshProfile(): SshProfile {
@@ -28,7 +30,8 @@ export function createDefaultSshProfile(): SshProfile {
     privateKey: '',
     passphrase: '',
     remotePort: DEFAULT_REMOTE_PORT,
-    hostFingerprint: ''
+    hostFingerprint: '',
+    requestsAuthorization: false
   };
 }
 
@@ -91,7 +94,8 @@ export class SshProfileStore {
       privateKey: typeof raw.privateKey === 'string' ? raw.privateKey : '',
       passphrase: typeof raw.passphrase === 'string' ? raw.passphrase : '',
       remotePort,
-      hostFingerprint: typeof raw.hostFingerprint === 'string' ? raw.hostFingerprint.trim() : ''
+      hostFingerprint: typeof raw.hostFingerprint === 'string' ? raw.hostFingerprint.trim() : '',
+      requestsAuthorization: raw.requestsAuthorization === true
     };
   }
 }

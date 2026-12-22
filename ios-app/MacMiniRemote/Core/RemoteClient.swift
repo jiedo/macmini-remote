@@ -50,6 +50,7 @@ final class RemoteClient {
     var onVersionMismatch: ((String) -> Void)?
     /// Another client took over the server; reconnecting would only steal the session back.
     var onSessionReplaced: ((String) -> Void)?
+    var onKeyAuthorizationState: ((KeyAuthorizationState) -> Void)?
     var onVideoPacket: ((H264VideoPacket) -> Void)?
     var onDownlinkAudio: ((Data) -> Void)?
     var onStatsUpdate: ((_ bandwidthKBps: Double, _ fps: Int, _ rttMs: Int?) -> Void)?
@@ -319,6 +320,10 @@ final class RemoteClient {
         ])
     }
 
+    func sendAuthorizeKey(_ publicKey: String, device: String) {
+        sendJSON(["type": "authorize_key", "publicKey": publicKey, "device": device])
+    }
+
     func sendLockScreen() {
         sendJSON(["type": "lock_screen"])
     }
@@ -439,6 +444,13 @@ final class RemoteClient {
 
         case "session_replaced":
             onSessionReplaced?(json["message"] as? String ?? "已被其他设备接管")
+
+        case "authorize_key_state":
+            onKeyAuthorizationState?(KeyAuthorizationState(
+                publicKey: json["publicKey"] as? String ?? "",
+                state: json["state"] as? String ?? "",
+                message: json["message"] as? String ?? ""
+            ))
 
         case "pong":
             if lastPingSentAt > 0 {

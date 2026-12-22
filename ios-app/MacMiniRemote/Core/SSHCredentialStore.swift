@@ -40,8 +40,11 @@ struct SSHCredential: Codable, Equatable {
 
     /// The authorized_keys line; nil when the key format does not expose its public half.
     var publicKey: String? {
-        SSHKey.publicKey(ofOpenSSH: privateKey).map { "\($0) \(Self.keyComment)" }
+        barePublicKey.map { "\($0) \(Self.keyComment)" }
     }
+
+    /// The public key without a comment, as exchanged with the Mac.
+    var barePublicKey: String? { SSHKey.publicKey(ofOpenSSH: privateKey) }
 
     /// Shell command that authorizes `publicKey` for the user running it. The leading newline protects
     /// an existing last line that lacks one.

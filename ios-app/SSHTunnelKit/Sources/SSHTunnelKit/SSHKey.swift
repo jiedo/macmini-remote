@@ -45,6 +45,13 @@ public enum SSHKey {
         return "\(String(decoding: name, as: UTF8.self)) \(blob.base64EncodedString())"
     }
 
+    /// Same text as `ssh-keygen -l`; takes the result of `publicKey(ofOpenSSH:)`.
+    public static func fingerprint(ofPublicKey publicKey: String) -> String? {
+        let fields = publicKey.split(separator: " ")
+        guard fields.count >= 2, let blob = Data(base64Encoded: String(fields[1])) else { return nil }
+        return "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().prefix { $0 != "=" }
+    }
+
     private static func isTypeCharacter(_ byte: UInt8) -> Bool {
         switch byte {
         case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "0")...UInt8(ascii: "9"),

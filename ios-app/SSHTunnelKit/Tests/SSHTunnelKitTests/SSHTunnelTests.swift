@@ -53,6 +53,7 @@ final class SSHTunnelTests: XCTestCase {
         let publicKey = try XCTUnwrap(SSHKey.publicKey(ofOpenSSH: key))
         XCTAssertEqual(try server.derivePublicKey(key), publicKey)
         XCTAssertNotEqual(key, SSHKey.generateEd25519(comment: "test"))
+        XCTAssertEqual(SSHKey.fingerprint(ofPublicKey: publicKey), try server.deriveFingerprint(publicKey))
         try server.authorize(publicKey + " test\n")
         try assertReady(server.configuration(key: key))
     }
@@ -295,6 +296,13 @@ private final class SSHServer {
         chmod(file, 0o600)
         return try Self.run("/usr/bin/ssh-keygen", ["-y", "-f", file])
             .split(whereSeparator: \.isWhitespace).prefix(2).joined(separator: " ")
+    }
+
+    func deriveFingerprint(_ publicKey: String) throws -> String {
+        keyCount += 1
+        let file = path("key\(keyCount)")
+        try publicKey.write(toFile: file, atomically: true, encoding: .utf8)
+        return try Self.run("/usr/bin/ssh-keygen", ["-lf", file]).split(separator: " ").map(String.init)[1]
     }
 
     func authorize(_ publicKey: String) throws {

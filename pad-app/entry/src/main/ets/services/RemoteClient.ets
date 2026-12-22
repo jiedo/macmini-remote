@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import {
   APP_VERSION,
   ApplyDisplayProfileMessage,
+  AuthorizeKeyMessage,
   ClientHelloMessage,
   KeyEventMessage,
   KeyMessage,
@@ -54,6 +55,8 @@ export interface RemoteClientCallbacks {
   onVersionMismatch?: (message: string) => void;
   /** Another client took over the server; reconnecting would only steal the session back. */
   onSessionReplaced?: (message: string) => void;
+  /** `state` is "pending", "authorized", "rejected" or "failed". */
+  onAuthorizeKeyState?: (publicKey: string, state: string, message: string) => void;
   onDownlinkAudioAdpcm: (adpcm: ArrayBuffer) => void;
   onScreenH264Frame: (displayIndex: number, annexB: ArrayBuffer, isKeyFrame: boolean, width: number, height: number) => void;
   onScreenH264RoiFrame: (
@@ -368,6 +371,10 @@ export class RemoteClient {
         if (this.callbacks.onSessionReplaced !== undefined) {
           this.callbacks.onSessionReplaced(msg.message ?? '已被其他设备接管');
         }
+      } else if (msg.type === 'authorize_key_state') {
+        if (this.callbacks.onAuthorizeKeyState !== undefined) {
+          this.callbacks.onAuthorizeKeyState(msg.publicKey ?? '', msg.state ?? '', msg.message ?? '');
+        }
       } else if (msg.type === 'version_mismatch') {
         const reason = msg.message ?? `版本不兼容（Server v${msg.serverVersion ?? '?'}）`;
         if (this.callbacks.onVersionMismatch !== undefined) {
@@ -561,6 +568,15 @@ export class RemoteClient {
     const msg: ApplyDisplayProfileMessage = {
       type: 'apply_display_profile',
       profile
+    };
+    this.sendJson(msg);
+  }
+
+  public sendAuthorizeKey(publicKey: string, device: string): void {
+    const msg: AuthorizeKeyMessage = {
+      type: 'authorize_key',
+      publicKey,
+      device
     };
     this.sendJson(msg);
   }

@@ -53,6 +53,8 @@ export interface ServerHelloMessage {
   ok?: boolean;
   profile?: string;
   message?: string;
+  publicKey?: string;
+  state?: string;
 }
 
 export interface ClientHelloMessage {
@@ -156,6 +158,13 @@ export interface SetPrivacyCurtainMessage {
 export interface ApplyDisplayProfileMessage {
   type: string;
   profile: string;
+}
+
+/** Asks the Mac to accept an SSH public key; the user decides there. */
+export interface AuthorizeKeyMessage {
+  type: string;
+  publicKey: string;
+  device: string;
 }
 
 export interface LockScreenMessage {

@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { inputMethod } from '@kit.IMEKit';
@@ -40,6 +41,7 @@ import {
   SshProfile,
   SshProfileStore
 } from '../services/SshProfileStore';
+import { sshPublicKeyOf } from '../services/SshKey';
 import { SshTunnelService } from '../services/SshTunnelService';
 
 import { AudioSettings } from '../components/AudioSettings';
@@ -133,6 +135,7 @@ struct Index {
   @State sshPassphrase: string = '';
   @State sshRemotePortText: string = `${DEFAULT_REMOTE_PORT}`;
   @State sshHostFingerprint: string = '';
+  @State sshRequestsAuthorization: boolean = false;
   @State sshErrorText: string = '';
   // The link is up right now
   @State isConnected: boolean = false;
@@ -406,6 +409,7 @@ struct Index {
       this.sshPassphrase = profile.passphrase;
       this.sshRemotePortText = `${profile.remotePort}`;
       this.sshHostFingerprint = profile.hostFingerprint;
+      this.sshRequestsAuthorization = profile.requestsAuthorization;
       this.autoConnectSsh();
     });
     this.sshTunnel = new SshTunnelService({
@@ -452,6 +456,21 @@ struct Index {
           this.closeOverlays();
         }
         this.syncStreamConfig();
+        if (this.activeViaSsh) {
+          // The login just worked, so there is nothing left to ask for.
+          this.finishKeyAuthorization();
+        } else {
+          this.offerSshKey();
+        }
+      },
+      onAuthorizeKeyState: (publicKey: string, state: string, message: string) => {
+        if (publicKey !== sshPublicKeyOf(this.sshPrivateKey)) {
+          return;
+        }
+        if (state === 'authorized' || state === 'rejected') {
+          this.finishKeyAuthorization();
+        }
+        this.showToast(message);
       },
       onDisconnected: (reason: string) => {
         this.handleLinkLost(reason, false);
@@ -946,12 +965,38 @@ struct Index {
       privateKey: this.sshPrivateKey,
       passphrase: this.sshPassphrase,
       remotePort: this.parsePortInput(this.sshRemotePortText, DEFAULT_REMOTE_PORT),
-      hostFingerprint: this.sshHostFingerprint.trim()
+      hostFingerprint: this.sshHostFingerprint.trim(),
+      requestsAuthorization: this.sshRequestsAuthorization
     };
   }
 
   private persistSshProfile(): void {
     this.sshProfileStore?.save(this.buildSshProfile());
+  }
+
+  /** Offers the SSH public key to a Mac reached directly; the user approves it there. */
+  private offerSshKey(): void {
+    const publicKey = this.sshRequestsAuthorization ? sshPublicKeyOf(this.sshPrivateKey) : '';
+    if (publicKey.length > 0) {
+      this.client?.sendAuthorizeKey(publicKey, deviceInfo.marketName);
+    }
+  }
+
+  private finishKeyAuthorization(): void {
+    if (this.sshRequestsAuthorization) {
+      this.sshRequestsAuthorization = false;
+      this.persistSshProfile();
+    }
+  }
+
+  private requestKeyAuthorization(): void {
+    this.sshRequestsAuthorization = true;
+    this.persistSshProfile();
+    if (this.isConnected && !this.activeViaSsh) {
+      this.offerSshKey();
+    } else {
+      this.showToast('下次直连 Mac 时会请求授权');
+    }
   }
 
   /** Ends the session for good: user action, or a failure that retrying cannot fix. */
@@ -2367,6 +2412,7 @@ struct Index {
             sshPrivateKey: $sshPrivateKey,
             sshPassphrase: $sshPassphrase,
             sshHostFingerprint: $sshHostFingerprint,
+            sshRequestsAuthorization: $sshRequestsAuthorization,
             keyboardFocused: $keyboardFocused,
             downloadRate: this.formatBandwidth(this.rxBandwidthBps),
             uploadRate: this.formatBandwidth(this.txBandwidthBps),
@@ -2387,6 +2433,7 @@ struct Index {
             dismissKeyboard: () => this.dismissKeyboard(),
             toggleConnect: () => this.toggleConnect(),
             persistSshProfile: () => this.persistSshProfile(),
+            requestKeyAuthorization: () => this.requestKeyAuthorization(),
             resetTrafficStats: () => this.resetTrafficStats(),
             toggleAutoPrivacyCurtainOnConnect: () => this.toggleAutoPrivacyCurtainOnConnect(),
             toggleAutoDisplayProfileOnConnect: () => this.toggleAutoDisplayProfileOnConnect(),

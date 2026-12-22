@@ -16,4 +16,7 @@ std::string EncodeOpenSshEd25519(
 // passphrase is needed. Returns an empty string for PEM formats and damaged files.
 std::string PublicKeyOfOpenSsh(const std::string& privateKey);
 
+// Same text as `ssh-keygen -l`; takes the result of PublicKeyOfOpenSsh. Returns an empty string for other input.
+std::string FingerprintOfPublicKey(const std::string& publicKey);
+
 } // namespace macmini::ssh

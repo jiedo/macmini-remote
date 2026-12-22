@@ -92,6 +92,8 @@ final class AppViewModel: ObservableObject {
     private var tunnelForwardError: String?
     /// True from opening a link until its loss was handled; tunnel and client both report the same loss.
     private var linkOpen = false
+    /// Hosts whose public key was offered over the current link, by that key.
+    private var offeredKeys: [String: UUID] = [:]
 
     var renderDisplays: [RemoteDisplayInfo] {
         if let displays = serverInfo?.displays, !displays.isEmpty {
@@ -206,6 +208,10 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        client.onKeyAuthorizationState = { [weak self] state in
+            DispatchQueue.main.async { self?.handleKeyAuthorization(state) }
+        }
+
         client.onVideoPacket = { [weak self] packet in
             self?.rendererHub.enqueue(packet)
         }
@@ -270,6 +276,7 @@ final class AppViewModel: ObservableObject {
             reconnectAttempt = 0
             lastError = nil
             updateIdleTimer()
+            offerSSHKeys()
         case .failed(let msg):
             handleConnectionLoss(message: tunnelForwardError ?? msg)
         case .disconnected:
@@ -475,6 +482,39 @@ final class AppViewModel: ObservableObject {
         saved.ssh?.hostFingerprint = fingerprint
         upsertProfile(saved)
         activeProfile = saved
+    }
+
+    // MARK: - SSH key authorization
+
+    /// Offers newly generated keys to a Mac reached directly; the user approves them there.
+    private func offerSSHKeys() {
+        offeredKeys = [:]
+        guard let active = activeProfile else { return }
+        if active.ssh != nil {
+            // The login just worked, so there is nothing left to ask for.
+            finishAuthorizationRequest(for: active.id)
+            return
+        }
+        for profile in profiles where profile.ssh?.requestsAuthorization == true {
+            guard let publicKey = SSHCredentialStore.load(for: profile.id)?.barePublicKey else { continue }
+            offeredKeys[publicKey] = profile.id
+            client.sendAuthorizeKey(publicKey, device: UIDevice.current.name)
+        }
+    }
+
+    private func handleKeyAuthorization(_ state: KeyAuthorizationState) {
+        guard let id = offeredKeys[state.publicKey] else { return }
+        if state.state == "authorized" || state.state == "rejected" {
+            finishAuthorizationRequest(for: id)
+        }
+        if !state.message.isEmpty { showBanner(state.message) }
+    }
+
+    private func finishAuthorizationRequest(for id: UUID) {
+        guard var saved = profiles.first(where: { $0.id == id }), saved.ssh?.requestsAuthorization == true else { return }
+        saved.ssh?.requestsAuthorization = nil
+        upsertProfile(saved)
+        if activeProfile?.id == id { activeProfile = saved }
     }
 
     /// For failures that retrying cannot fix.

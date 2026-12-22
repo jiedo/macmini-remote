@@ -209,6 +209,13 @@ napi_value PublicKeyOf(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     return CreateString(env, argc > 0 ? macmini::ssh::PublicKeyOfOpenSsh(ReadString(env, args[0])) : "");
 }
+
+napi_value FingerprintOf(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = { nullptr };
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    return CreateString(env, argc > 0 ? macmini::ssh::FingerprintOfPublicKey(ReadString(env, args[0])) : "");
+}
 } // namespace
 
 EXTERN_C_START
@@ -220,7 +227,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "readEvents", nullptr, ReadEvents, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "destroySession", nullptr, DestroySession, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "generateEd25519Key", nullptr, GenerateEd25519Key, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "publicKeyOf", nullptr, PublicKeyOf, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "publicKeyOf", nullptr, PublicKeyOf, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "fingerprintOf", nullptr, FingerprintOf, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

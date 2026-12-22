@@ -2,6 +2,7 @@
 
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
+#include "mbedtls/sha256.h"
 
 #include <algorithm>
 #include <cctype>
@@ -36,6 +37,18 @@ std::string EncodeBase64(const std::string& data) {
     size_t length = 0;
     mbedtls_base64_encode(reinterpret_cast<unsigned char*>(output.data()), output.size(), &length,
                           reinterpret_cast<const unsigned char*>(data.data()), data.size());
+    output.resize(length);
+    return output;
+}
+
+// Returns an empty string for invalid input.
+std::string DecodeBase64(const std::string& text) {
+    std::string output(text.size() / 4 * 3 + 3, '\0');
+    size_t length = 0;
+    if (mbedtls_base64_decode(reinterpret_cast<unsigned char*>(output.data()), output.size(), &length,
+                              reinterpret_cast<const unsigned char*>(text.data()), text.size()) != 0) {
+        return "";
+    }
     output.resize(length);
     return output;
 }
@@ -111,13 +124,7 @@ std::string PublicKeyOfOpenSsh(const std::string& privateKey) {
     std::string body = privateKey.substr(start, end - start);
     body.erase(std::remove_if(body.begin(), body.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
                body.end());
-    std::string file(body.size() / 4 * 3 + 3, '\0');
-    size_t length = 0;
-    if (mbedtls_base64_decode(reinterpret_cast<unsigned char*>(file.data()), file.size(), &length,
-                              reinterpret_cast<const unsigned char*>(body.data()), body.size()) != 0) {
-        return "";
-    }
-    file.resize(length);
+    std::string file = DecodeBase64(body);
 
     std::string result;
     if (file.compare(0, kMagic.size(), kMagic) == 0) {
@@ -141,6 +148,18 @@ std::string PublicKeyOfOpenSsh(const std::string& privateKey) {
     Wipe(file);
     Wipe(body);
     return result;
+}
+
+std::string FingerprintOfPublicKey(const std::string& publicKey) {
+    const size_t separator = publicKey.find(' ');
+    const std::string blob = separator == std::string::npos ? "" : DecodeBase64(publicKey.substr(separator + 1));
+    std::string digest(32, '\0');
+    if (blob.empty() || mbedtls_sha256(reinterpret_cast<const unsigned char*>(blob.data()), blob.size(),
+                                       reinterpret_cast<unsigned char*>(digest.data()), 0) != 0) {
+        return "";
+    }
+    const std::string encoded = EncodeBase64(digest);
+    return "SHA256:" + encoded.substr(0, encoded.find('='));
 }
 
 } // namespace macmini::ssh

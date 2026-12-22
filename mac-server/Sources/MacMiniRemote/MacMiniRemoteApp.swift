@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
         ("高清 (75%)", 0.75)
     ]
 
+    let keyApprovals = SSHKeyApprovals()
     private let server = RemoteServer()
     private var uplinkResetWorkItem: DispatchWorkItem?
 
@@ -67,6 +68,15 @@ final class AppModel: ObservableObject {
             Task { @MainActor in
                 self?.privacyCurtainEnabled = enabled
             }
+        }
+
+        server.onAuthorizeKeyRequest = { [weak self] publicKey, device in
+            Task { @MainActor in
+                self?.keyApprovals.submit(publicKey: publicKey, device: device)
+            }
+        }
+        keyApprovals.onStateChange = { [weak self] publicKey, state, message in
+            self?.server.sendAuthorizeKeyState(publicKey: publicKey, state: state.rawValue, message: message)
         }
 
         refreshEnvironment()
@@ -266,6 +276,8 @@ struct MacMiniRemoteApp: App {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
+                KeyApprovalSection(approvals: model.keyApprovals)
+
                 Divider()
 
                 // Address block
@@ -379,11 +391,60 @@ struct MacMiniRemoteApp: App {
             .padding(14)
             .frame(width: 340)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: model.isClientConnected ? "desktopcomputer.and.arrow.down" : "desktopcomputer")
-                Text(model.port)
-            }
+            MenuBarLabel(model: model, approvals: model.keyApprovals)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MenuBarLabel: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var approvals: SSHKeyApprovals
+
+    private var symbol: String {
+        if !approvals.requests.isEmpty { return "key.fill" }
+        return model.isClientConnected ? "desktopcomputer.and.arrow.down" : "desktopcomputer"
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+            Text(approvals.requests.isEmpty ? model.port : "待授权")
+        }
+    }
+}
+
+private struct KeyApprovalSection: View {
+    @ObservedObject var approvals: SSHKeyApprovals
+
+    var body: some View {
+        ForEach(approvals.requests) { request in
+            VStack(alignment: .leading, spacing: 6) {
+                Label("「\(request.device)」请求 SSH 登录授权", systemImage: "key.fill")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                Text(request.key.fingerprint)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("请核对设备上显示的指纹。批准后，该设备可随时以用户 \(NSUserName()) 登录这台 Mac。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("拒绝") { approvals.reject(request) }
+                    Button("批准") { approvals.approve(request) }
+                }
+                .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+        }
+        if let error = approvals.errorText {
+            Text(error)
+                .font(.caption2)
+                .foregroundColor(.red)
+        }
     }
 }

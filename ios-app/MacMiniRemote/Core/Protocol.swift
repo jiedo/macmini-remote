@@ -83,6 +83,17 @@ struct SSHSettings: Codable, Hashable {
     var username: String = ""
     /// Host key pinned on the first successful handshake; empty until then.
     var hostFingerprint: String = ""
+    /// Offer the public key to Macs reached directly until one of them accepts or rejects it.
+    /// Optional so hosts saved before this field existed still decode.
+    var requestsAuthorization: Bool?
+}
+
+/// Answer to an offered SSH public key.
+struct KeyAuthorizationState {
+    let publicKey: String
+    /// "pending", "authorized", "rejected" or "failed".
+    let state: String
+    let message: String
 }
 
 struct StreamSettings: Equatable, Codable {
