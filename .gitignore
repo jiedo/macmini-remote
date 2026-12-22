@@ -9,6 +9,11 @@ mac-client/.build/
 mac-client/build/
 mac-client/.swiftpm/
 
+# iOS app build artifacts & per-user Xcode state
+ios-app/build/
+ios-app/MacMiniRemote.xcodeproj/xcuserdata/
+ios-app/MacMiniRemote.xcodeproj/project.xcworkspace/xcuserdata/
+
 # HarmonyOS / DevEco Studio / pad-app build artifacts
 pad-app/.hvigor/
 pad-app/.idea/

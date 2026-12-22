@@ -7,7 +7,9 @@
 ```
 macmini-remote/
 ├── mac-server/    # Mac mini 原生 Swift 菜单栏常驻 App（WebSocket + CoreAudio + ScreenCaptureKit + VideoToolbox H.264 + CGEvent）
-└── pad-app/       # HarmonyOS MatePad Mini 客户端（ArkTS + C++ NAPI OH_VideoDecoder + AudioKit + NetworkKit）
+├── pad-app/       # HarmonyOS MatePad Mini 客户端（ArkTS + C++ NAPI OH_VideoDecoder + AudioKit + NetworkKit）
+├── mac-client/    # macOS 客户端（SwiftUI + VideoToolbox + Metal）
+└── ios-app/       # iPhone / iPad 客户端（SwiftUI + UIKit + VideoToolbox + Metal），详见 ios-app/README.md
 ```
 
 ## 核心功能
@@ -74,7 +76,18 @@ cd macmini-remote/mac-server
 
 ---
 
-## 三、通信协议简述（WebSocket `ws://<IP>:8765`，v2.0.0）
+## 三、iPhone / iPad 客户端
+
+```bash
+make ios-sim                                        # 模拟器运行
+make ios-device TEAM=<团队ID> DEVICE=<UDID或名称>    # 安装到真机
+```
+
+手势、键盘、语音与工程结构说明见 [ios-app/README.md](ios-app/README.md)。
+
+---
+
+## 四、通信协议简述（WebSocket `ws://<IP>:8765`，v2.0.0）
 
 - **Text 帧（JSON 控制指令）**：`mouse_move`、`mouse_abs`、`mouse_click`、`mouse_down`、`mouse_up`、`scroll`、`text`、`key`、`key_event`、`release_all`、`stream_config`、`set_roi`、`select_display`、`request_keyframe`、`hello`/`client_hello`、`ping`/`pong`。
 - **Binary 帧（1 字节 Tag + Payload）**：

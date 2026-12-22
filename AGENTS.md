@@ -38,4 +38,6 @@ description: Architecture invariants and anti-regression rules for macmini-remot
 - When debugging resolution, sharpness, or decoder issues, check live logs and display modes first instead of guessing:
   - Pad decoder logs: `hdc -t <target> shell "hilog -x -T H264Decoder | tail -n 60"`
   - Mac displays: `system_profiler SPDisplaysDataType`
+  - `make ios` / `make ios-sim` / `make ios-device TEAM=<id> DEVICE=<udid>`: build / run the iOS client (`ios-app`).
+- `ios-app` shares `Protocol.swift`, `RemoteClient.swift`, `ImaAdpcmCodec.swift`, `H264StreamRenderer.swift` with `mac-client` by copy; update both when changing the wire format.
 - Never stage or commit local signing/IDE files: `pad-app/build-profile.json5`, `pad-app/.clangd`, `pad-app/.clang-tidy`.

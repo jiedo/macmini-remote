@@ -1,4 +1,4 @@
-.PHONY: help app a install i ai devices d server run-server client run-client clean
+.PHONY: help app a install i ai devices d server run-server client run-client ios ios-sim ios-device ios-open clean
 
 PAD_DIR     := pad-app
 SERVER_DIR  := mac-server
@@ -10,6 +10,17 @@ T           ?=
 P           ?=
 HDC_SERVER  ?=
 HDC         := hdc$(if $(HDC_SERVER), -s $(HDC_SERVER),)
+
+IOS_DIR     := ios-app
+IOS_PROJECT := $(IOS_DIR)/MacMiniRemote.xcodeproj
+IOS_SCHEME  := MacMiniRemote
+IOS_BUNDLE  := com.example.macminiremote.ios
+IOS_DERIVED := $(IOS_DIR)/build/DerivedData
+IOS_SIM     ?= iPhone 17 Pro
+TEAM        ?=
+DEVICE      ?=
+IOS_SIM_APP := $(IOS_DERIVED)/Build/Products/Debug-iphonesimulator/MacMiniRemote.app
+IOS_DEV_APP := $(IOS_DERIVED)/Build/Products/Release-iphoneos/MacMiniRemote.app
 
 help:
 	@echo "可用命令（括号内为简写）:"
@@ -23,6 +34,10 @@ help:
 	@echo "  make run-server            打包并启动新的 Mac mini 菜单栏服务端（不退出旧服务；可用 PORT=xxxx 指定端口）"
 	@echo "  make client                编译并打包 macOS 客户端 (mac-client/build/MacMiniClient.app)"
 	@echo "  make run-client            编译打包并启动 macOS 客户端"
+	@echo "  make ios                   编译 iOS 端（模拟器，无需签名）"
+	@echo "  make ios-sim               编译并在模拟器中安装启动 iOS 端（IOS_SIM=\"iPhone 17 Pro\"）"
+	@echo "  make ios-device TEAM=<团队ID> DEVICE=<UDID或名称>  签名编译并安装启动到 iPhone 真机"
+	@echo "  make ios-open              用 Xcode 打开 iOS 工程"
 	@echo "  make clean                 清理全部构建产物"
 
 d: devices
@@ -107,5 +122,46 @@ client:
 run-client:
 	cd $(CLIENT_DIR) && ./run.sh
 
+ios:
+	xcodebuild -project $(IOS_PROJECT) -scheme $(IOS_SCHEME) -configuration Debug \
+		-sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+		-derivedDataPath $(IOS_DERIVED) CODE_SIGNING_ALLOWED=NO build
+
+ios-sim: ios
+	@xcrun simctl boot "$(IOS_SIM)" 2>/dev/null || true
+	@open -a Simulator
+	xcrun simctl bootstatus "$(IOS_SIM)" -b >/dev/null
+	xcrun simctl install "$(IOS_SIM)" "$(IOS_SIM_APP)"
+	xcrun simctl launch "$(IOS_SIM)" $(IOS_BUNDLE)
+
+ios-device:
+	@if [ -z "$(TEAM)" ]; then \
+		echo "请指定 Apple 开发团队 ID：make ios-device TEAM=XXXXXXXXXX DEVICE=<UDID或名称>"; \
+		echo "（Xcode → Settings → Accounts 中查看 Team ID；免费 Apple ID 也可用于个人真机调试）"; \
+		exit 1; \
+	fi
+	@if [ -z "$(DEVICE)" ]; then \
+		echo "请指定设备：make ios-device TEAM=$(TEAM) DEVICE=<UDID或名称>，当前设备列表："; \
+		xcrun devicectl list devices; \
+		exit 1; \
+	fi
+	@# Build for the concrete device so Xcode registers its UDID in the team provisioning profile
+	@# (a generic destination reuses a profile that may not contain this device -> 0xe8008012).
+	@udid=$$(xcrun devicectl device info details --device "$(DEVICE)" 2>/dev/null | awk '/• udid:/ { print $$3; exit }'); \
+	if [ -z "$$udid" ]; then \
+		echo "无法获取设备 $(DEVICE) 的 UDID，请确认已通过数据线连接、解锁并处于 available 状态："; \
+		xcrun devicectl list devices; \
+		exit 1; \
+	fi; \
+	echo "==> 目标设备 UDID: $$udid"; \
+	xcodebuild -project $(IOS_PROJECT) -scheme $(IOS_SCHEME) -configuration Release \
+		-destination "id=$$udid" -derivedDataPath $(IOS_DERIVED) \
+		-allowProvisioningUpdates -allowProvisioningDeviceRegistration DEVELOPMENT_TEAM=$(TEAM) build
+	xcrun devicectl device install app --device "$(DEVICE)" "$(IOS_DEV_APP)"
+	xcrun devicectl device process launch --device "$(DEVICE)" $(IOS_BUNDLE)
+
+ios-open:
+	open $(IOS_PROJECT)
+
 clean:
-	rm -rf $(SERVER_DIR)/.build $(SERVER_DIR)/build $(CLIENT_DIR)/.build $(CLIENT_DIR)/build $(PAD_DIR)/entry/build $(PAD_DIR)/build
+	rm -rf $(IOS_DIR)/build $(SERVER_DIR)/.build $(SERVER_DIR)/build $(CLIENT_DIR)/.build $(CLIENT_DIR)/build $(PAD_DIR)/entry/build $(PAD_DIR)/build
