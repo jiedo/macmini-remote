@@ -48,13 +48,7 @@ struct SessionView: View {
     private var topBar: some View {
         VStack(spacing: 6) {
             if model.preferences.showStatsOverlay && model.connectionState.isConnected {
-                StatsPill(
-                    rttMs: model.rttMs,
-                    fps: model.currentFPS,
-                    kbps: model.bandwidthKBps,
-                    resolution: model.transformState.activeResolutionText,
-                    roiActive: model.transformState.roiActive
-                )
+                LiveStatsPill(stats: model.liveStats, transform: model.transformState)
             }
             if let banner = model.statusBanner {
                 BannerView(message: banner)
@@ -125,10 +119,8 @@ struct SessionView: View {
 
                 audioMenu
 
-                if model.transformState.zoomScale > 1.05 {
-                    ToolbarIconButton(systemName: "arrow.down.right.and.arrow.up.left", label: "还原缩放") {
-                        model.resetZoom()
-                    }
+                ZoomResetButton(transform: model.transformState) {
+                    model.resetZoom()
                 }
 
                 moreMenu
@@ -277,16 +269,8 @@ struct SessionView: View {
                 Button("取消") { model.disconnect() }
                     .buttonStyle(.bordered)
             }
-        } else if !model.transformState.hasRenderedFrame {
-            VStack(spacing: 10) {
-                ProgressView().tint(.white)
-                Text(waitingFrameText)
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-            }
-            .padding(20)
-            .allowsHitTesting(false)
+        } else {
+            FirstFrameWaitingView(transform: model.transformState, text: waitingFrameText)
         }
     }
 
@@ -319,6 +303,15 @@ struct SessionView: View {
 /// Hold-to-talk microphone button with live voice-activity glow.
 private struct PushToTalkButton: View {
     @EnvironmentObject private var model: AppViewModel
+
+    var body: some View {
+        PushToTalkContent(stats: model.liveStats)
+    }
+}
+
+private struct PushToTalkContent: View {
+    @EnvironmentObject private var model: AppViewModel
+    @ObservedObject var stats: SessionLiveStats
     @GestureState private var isPressing = false
 
     var body: some View {
@@ -330,9 +323,9 @@ private struct PushToTalkButton: View {
             .background(active ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.white.opacity(0.12)), in: Circle())
             .overlay(
                 Circle()
-                    .stroke(Color.red.opacity(model.micSpeaking ? 0.9 : 0), lineWidth: 3)
-                    .scaleEffect(model.micSpeaking ? 1.25 : 1)
-                    .animation(.easeOut(duration: 0.2), value: model.micSpeaking)
+                    .stroke(Color.red.opacity(stats.micSpeaking ? 0.9 : 0), lineWidth: 3)
+                    .scaleEffect(stats.micSpeaking ? 1.25 : 1)
+                    .animation(.easeOut(duration: 0.2), value: stats.micSpeaking)
             )
             .scaleEffect(isPressing ? 1.12 : 1)
             .animation(.spring(duration: 0.2), value: isPressing)
@@ -348,5 +341,54 @@ private struct PushToTalkButton: View {
             }
             .accessibilityLabel("按住说话")
             .accessibilityHint("按住时把手机麦克风语音发送到 Mac 的 BlackHole 2ch")
+    }
+}
+
+// MARK: - Isolated observers
+// These subviews observe high-frequency objects directly so their updates never invalidate
+// SessionView's body (which would rebuild an open Menu and reset its scroll position).
+
+private struct LiveStatsPill: View {
+    @ObservedObject var stats: SessionLiveStats
+    @ObservedObject var transform: ViewportTransformState
+
+    var body: some View {
+        StatsPill(
+            rttMs: stats.rttMs,
+            fps: stats.currentFPS,
+            kbps: stats.bandwidthKBps,
+            resolution: transform.activeResolutionText,
+            roiActive: transform.roiActive
+        )
+    }
+}
+
+private struct ZoomResetButton: View {
+    @ObservedObject var transform: ViewportTransformState
+    let action: () -> Void
+
+    var body: some View {
+        if transform.zoomScale > 1.05 {
+            ToolbarIconButton(systemName: "arrow.down.right.and.arrow.up.left", label: "还原缩放", action: action)
+        }
+    }
+}
+
+private struct FirstFrameWaitingView: View {
+    @ObservedObject var transform: ViewportTransformState
+    let text: String
+
+    var body: some View {
+        if !transform.hasRenderedFrame {
+            VStack(spacing: 10) {
+                ProgressView().tint(.white)
+                Text(text)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+            }
+            .padding(20)
+            .allowsHitTesting(false)
+        }
     }
 }

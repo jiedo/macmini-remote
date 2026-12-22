@@ -1,7 +1,6 @@
 import Foundation
 import SwiftUI
 import UIKit
-import Combine
 
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -20,9 +19,6 @@ final class AppViewModel: ObservableObject {
 
     // Stream
     @Published var streamSettings = StreamSettings()
-    @Published var bandwidthKBps: Double = 0
-    @Published var currentFPS = 0
-    @Published var rttMs: Int?
     @Published var privacyCurtainEnabled = false
     @Published var activeDisplayProfile: RemoteDisplayProfile = .landscape720p
     @Published var displayProfileInFlight = false
@@ -31,7 +27,6 @@ final class AppViewModel: ObservableObject {
     @Published var downlinkAudioEnabled = false
     @Published var micAlwaysOn = false
     @Published var micPttPressed = false
-    @Published var micSpeaking = false
 
     // Input & UI
     @Published var preferences = UserPreferences() {
@@ -48,7 +43,9 @@ final class AppViewModel: ObservableObject {
     let client = RemoteClient()
     let rendererHub = VideoRendererHub()
     let audioEngine = AudioEngine()
+    /// Observed directly by the views that need it; never forwarded into this model's objectWillChange.
     let transformState = ViewportTransformState()
+    let liveStats = SessionLiveStats()
     let keyboard = KeyboardForwarder()
     var viewportCommands: ViewportCommands?
 
@@ -64,7 +61,6 @@ final class AppViewModel: ObservableObject {
     private var bannerClearWorkItem: DispatchWorkItem?
     private var hasConnectedThisSession = false
     private var isInBackground = false
-    private var cancellables = Set<AnyCancellable>()
 
     var renderDisplays: [RemoteDisplayInfo] {
         if let displays = serverInfo?.displays, !displays.isEmpty {
@@ -88,10 +84,6 @@ final class AppViewModel: ObservableObject {
         loadSavedState()
         keyboard.client = client
         wireCallbacks()
-        // Forward nested object changes so SwiftUI views observing the model refresh.
-        transformState.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
     }
 
     // MARK: - Wiring
@@ -146,10 +138,10 @@ final class AppViewModel: ObservableObject {
 
         client.onStatsUpdate = { [weak self] kbps, fps, rtt in
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.bandwidthKBps = kbps
-                self.currentFPS = fps
-                self.rttMs = rtt
+                guard let stats = self?.liveStats else { return }
+                stats.bandwidthKBps = kbps
+                stats.currentFPS = fps
+                stats.rttMs = rtt
             }
         }
 
@@ -173,8 +165,8 @@ final class AppViewModel: ObservableObject {
 
         audioEngine.onMicLevelChange = { [weak self] speaking in
             DispatchQueue.main.async {
-                guard let self, self.micSpeaking != speaking else { return }
-                self.micSpeaking = speaking
+                guard let stats = self?.liveStats, stats.micSpeaking != speaking else { return }
+                stats.micSpeaking = speaking
             }
         }
 
@@ -283,11 +275,8 @@ final class AppViewModel: ObservableObject {
         audioEngine.stopAll()
         micAlwaysOn = false
         micPttPressed = false
-        micSpeaking = false
         downlinkAudioEnabled = false
-        bandwidthKBps = 0
-        currentFPS = 0
-        rttMs = nil
+        liveStats.reset()
         privacyCurtainEnabled = false
         displayProfileInFlight = false
         hasAppliedAutoPrivacyCurtainForSession = false
