@@ -72,7 +72,7 @@ ios-app/
 
 `Core/Protocol.swift`、`Core/RemoteClient.swift`、`Core/ImaAdpcmCodec.swift`、`Video/H264StreamRenderer.swift` 复制自 `mac-client`，修改线协议时两端需同步。iOS 版 `RemoteClient` 额外增加了 `waiting` 状态、连接超时与本地网络权限错误提示。
 
-`SSHTunnelKit` 通过符号链接编译 `pad-app` 的 `ssh_tunnel.cpp`、libssh2 和 mbedTLS，两端共用一份实现。libssh2 的 mbedTLS 后端单独只能用 PEM 格式的 RSA 私钥登录，其余类型由 iOS 侧的 `ssh_identity.c` 补齐（Ed25519 签名用 CryptoKit），Pad 端没有启用。
+`SSHTunnelKit` 通过符号链接编译 `pad-app` 的 `ssh_tunnel.cpp`、`ssh_identity.c`、libssh2 和 mbedTLS，两端共用一份实现。libssh2 的 mbedTLS 后端单独只能用 PEM 格式的 RSA 私钥登录，其余类型由 `ssh_identity.c` 补齐（Ed25519 签名在 iOS 上用 CryptoKit，在 Pad 上用系统的 `libohcrypto`）。
 
 ## 已知限制
 

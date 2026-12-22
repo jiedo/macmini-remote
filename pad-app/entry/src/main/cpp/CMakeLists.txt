@@ -49,6 +49,15 @@ add_subdirectory(${THIRD_PARTY_ROOT_PATH}/libssh2-1.11.1
 add_library(sshtunnel SHARED
     ssh_tunnel_napi.cpp
     ssh_tunnel.cpp
+    ssh_identity.c
+    ssh_key.cpp
+    ed25519_ohos.cpp
+)
+
+# ssh_identity.c uses libssh2 internals, so it needs the private headers and the same configuration.
+set_source_files_properties(ssh_identity.c PROPERTIES
+    COMPILE_DEFINITIONS "HAVE_CONFIG_H;LIBSSH2_MBEDTLS"
+    INCLUDE_DIRECTORIES "${THIRD_PARTY_ROOT_PATH}/libssh2-1.11.1/src;${CMAKE_CURRENT_BINARY_DIR}/libssh2/src"
 )
 
 target_include_directories(sshtunnel PRIVATE
@@ -57,6 +66,7 @@ target_include_directories(sshtunnel PRIVATE
 
 target_link_libraries(sshtunnel PUBLIC
     libace_napi.z.so
+    libohcrypto.so
     libssh2_static
     mbedcrypto
     pthread

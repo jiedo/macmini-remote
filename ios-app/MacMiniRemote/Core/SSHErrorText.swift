@@ -14,8 +14,8 @@ enum SSHErrorText {
         if reason.contains("主机指纹不匹配") {
             return "Mac 的 SSH 主机密钥与首次连接时不同，已停止连接。如果你重装过系统或更换了 Mac，请编辑主机并清除已信任的指纹；否则可能有人冒充。（\(reason)）"
         }
-        // -48 and -16: the key cannot be read. -18 and -19: the server turned it down.
-        if reason.contains("rc=-48") || reason.contains("rc=-16") {
+        // -48 and -16 also mean the key cannot be read. -18 and -19: the server turned it down.
+        if reason.contains("无法读取 SSH 私钥") || reason.contains("rc=-48") || reason.contains("rc=-16") {
             return "无法读取 SSH 私钥：口令错误、文件损坏或格式不受支持（推荐用 ssh-keygen -t ed25519 生成）"
         }
         if reason.contains("认证失败"), reason.contains("rc=-18") || reason.contains("rc=-19") {

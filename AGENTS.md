@@ -40,5 +40,5 @@ description: Architecture invariants and anti-regression rules for macmini-remot
   - Mac displays: `system_profiler SPDisplaysDataType`
   - `make ios` / `make ios-sim` / `make ios-device TEAM=<id> DEVICE=<udid>`: build / run the iOS client (`ios-app`).
 - `ios-app` shares `Protocol.swift`, `RemoteClient.swift`, `ImaAdpcmCodec.swift`, `H264StreamRenderer.swift` with `mac-client` by copy; update both when changing the wire format.
-- `ios-app/SSHTunnelKit` compiles `pad-app`'s `ssh_tunnel.cpp/.h`, libssh2 and mbedTLS through symlinks. After changing them, run both `make ios-test` and `make a`.
+- `ios-app/SSHTunnelKit` compiles `pad-app`'s `ssh_tunnel.cpp/.h`, `ssh_identity.c/.h`, libssh2 and mbedTLS through symlinks. After changing them, run both `make ios-test` and `make a`.
 - Never stage or commit local signing/IDE files: `pad-app/build-profile.json5`, `pad-app/.clangd`, `pad-app/.clang-tidy`.

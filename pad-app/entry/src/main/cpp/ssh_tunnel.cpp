@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -225,21 +226,18 @@ void SshTunnelSession::Run(const SshTunnelProfile& profile) {
         }
         PushEvent({ "host-fingerprint", fingerprint, "" });
 
-        const SshAuthenticator authenticator = profile.makeAuthenticator
-            ? profile.makeAuthenticator(session, profile, privateKey) : nullptr;
-        LoopLibssh2(session, "SSH 私钥认证", [&]() {
-            if (authenticator) {
-                return authenticator();
-            }
-            return libssh2_userauth_publickey_frommemory(
+        const std::unique_ptr<ssh_identity, decltype(&ssh_identity_free)> identity(
+            ssh_identity_load(
                 session,
-                profile.username.c_str(),
-                profile.username.size(),
-                nullptr,
-                0,
                 privateKey.c_str(),
-                privateKey.size(),
-                profile.passphrase.empty() ? nullptr : profile.passphrase.c_str());
+                profile.passphrase.empty() ? nullptr : profile.passphrase.c_str(),
+                profile.signEd25519),
+            ssh_identity_free);
+        if (!identity) {
+            throw PermanentError("无法读取 SSH 私钥（格式不支持、已损坏或口令错误）");
+        }
+        LoopLibssh2(session, "SSH 私钥认证", [&]() {
+            return ssh_identity_userauth(session, profile.username.c_str(), identity.get());
         }, true);
 
         RunLocalForward(session, profile);

@@ -1,4 +1,6 @@
+import { pasteboard } from '@kit.BasicServicesKit';
 import { APP_VERSION } from '../services/Protocol';
+import { generateSshKey, sshAuthorizeCommand, sshPublicKeyOf } from '../services/SshKey';
 import { BandwidthChart, BandwidthSample } from './BandwidthChart';
 
 export interface QuickHostItem {
@@ -19,10 +21,11 @@ export struct ConnectionSettings {
   @Link sshPortText: string;
   @Link sshUsername: string;
   @Link sshRemotePortText: string;
-  @Link sshPrivateKey: string;
+  @Link @Watch('updatePublicKey') sshPrivateKey: string;
   @Link sshPassphrase: string;
   @Link sshHostFingerprint: string;
   @Link keyboardFocused: boolean;
+  @State private sshPublicKey: string = '';
   @Prop connectionMode: string;
   @Prop isConnected: boolean;
   /** A session is connecting, connected or retrying. */
@@ -47,6 +50,64 @@ export struct ConnectionSettings {
   @Require toggleAutoPrivacyCurtainOnConnect: () => void = () => {};
   @Require toggleAutoDisplayProfileOnConnect: () => void = () => {};
   @Require applyDisplayProfile: (profile: string) => void = () => {};
+
+  aboutToAppear(): void {
+    this.updatePublicKey();
+  }
+
+  private updatePublicKey(): void {
+    this.sshPublicKey = sshPublicKeyOf(this.sshPrivateKey);
+  }
+
+  private requestGenerateKey(): void {
+    this.dismissKeyboard();
+    if (this.sshPrivateKey.trim().length === 0) {
+      this.generateKey();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '替换现有私钥？',
+      message: '旧私钥无法恢复，需要在 Mac 上重新授权新公钥。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '重新生成', fontColor: '#DC2626', action: () => this.generateKey() }
+    });
+  }
+
+  private generateKey(): void {
+    try {
+      this.sshPrivateKey = generateSshKey();
+    } catch (_e) {
+      this.showToast('生成密钥失败');
+      return;
+    }
+    this.sshPassphrase = '';
+    // Save at once: the public key may be authorized long before the first connection.
+    this.persistSshProfile();
+    this.showToast('已生成 Ed25519 密钥，请在 Mac 上执行授权命令');
+  }
+
+  private copyText(text: string, message: string): void {
+    pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text))
+      .then(() => this.showToast(message))
+      .catch(() => this.showToast('复制失败'));
+  }
+
+  private showToast(message: string): void {
+    this.getUIContext().getPromptAction().showToast({ message, duration: 2200 });
+  }
+
+  @Builder
+  private KeyButton(label: string, action: () => void, enabled: boolean) {
+    Button(label)
+      .layoutWeight(1)
+      .height(30)
+      .fontSize(11)
+      .backgroundColor('#1E293B')
+      .fontColor('#F8FAFC')
+      .borderRadius(7)
+      .enabled(enabled)
+      .onClick(() => action())
+  }
 
   private formatBytes(bytes: number): string {
     if (bytes < 1024) {
@@ -262,6 +323,33 @@ export struct ConnectionSettings {
             .onChange((val: string) => {
               this.sshPrivateKey = val;
             })
+
+          // Replacing the key during a session would make the next reconnect fail.
+          if (this.sessionWanted) {
+            this.KeyButton('断开后可生成密钥', () => {}, false)
+          } else {
+            this.KeyButton(this.sshPrivateKey.trim().length === 0 ? '生成 Ed25519 密钥' : '重新生成 Ed25519 密钥',
+              () => this.requestGenerateKey(), true)
+          }
+
+          if (this.sshPublicKey.length > 0) {
+            Text(this.sshPublicKey)
+              .width('100%')
+              .fontSize(10)
+              .fontColor('#94A3B8')
+              .wordBreak(WordBreak.BREAK_ALL)
+              .copyOption(CopyOptions.LocalDevice)
+            Row({ space: 8 }) {
+              this.KeyButton('复制授权命令',
+                () => this.copyText(sshAuthorizeCommand(this.sshPublicKey), '已复制，请在 Mac 终端执行'), true)
+              this.KeyButton('复制公钥', () => this.copyText(this.sshPublicKey, '公钥已复制'), true)
+            }
+            .width('100%')
+            Text('首次使用前，在 Mac 上以 SSH 登录用户打开「终端」，执行一次授权命令。')
+              .width('100%')
+              .fontSize(10)
+              .fontColor('#64748B')
+          }
 
           Row({ space: 8 }) {
             TextInput({ text: this.sshPassphrase, placeholder: '私钥口令 (无则留空)' })

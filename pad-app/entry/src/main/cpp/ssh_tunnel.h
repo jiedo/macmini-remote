@@ -1,6 +1,7 @@
 #pragma once
 
 #include "libssh2.h"
+#include "ssh_identity.h"
 
 #include <atomic>
 #include <cstdint>
@@ -22,10 +23,6 @@ struct SshTunnelEvent {
     std::string state;
 };
 
-struct SshTunnelProfile;
-// Non-blocking login step, polled until it returns something other than EAGAIN.
-using SshAuthenticator = std::function<int()>;
-
 struct SshTunnelProfile {
     std::string host;
     int32_t port = kDefaultSshPort;
@@ -34,8 +31,8 @@ struct SshTunnelProfile {
     std::string passphrase;
     int32_t remotePort = kDefaultRemotePort;
     std::string expectedFingerprint;
-    // Optional: handles key types libssh2's mbedTLS backend cannot; an empty result falls back to libssh2.
-    std::function<SshAuthenticator(LIBSSH2_SESSION*, const SshTunnelProfile&, const std::string& key)> makeAuthenticator;
+    // Required: the platform's Ed25519, which mbedTLS lacks.
+    ed25519_sign_fn signEd25519 = nullptr;
     // Optional: receives events on the tunnel thread instead of queueing them for DrainEvents().
     std::function<void(const SshTunnelEvent&)> onEvent;
 };

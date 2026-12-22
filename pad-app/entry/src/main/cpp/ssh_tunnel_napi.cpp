@@ -1,9 +1,13 @@
+#include "ed25519_ohos.h"
+#include "ssh_key.h"
 #include "ssh_tunnel.h"
+#include "mbedtls/platform_util.h"
 #include "napi/native_api.h"
 
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,6 +77,7 @@ SshTunnelProfile ReadProfile(napi_env env, napi_value object) {
     profile.passphrase = ReadObjectString(env, object, "passphrase");
     profile.remotePort = ReadObjectInt(env, object, "remotePort", macmini::ssh::kDefaultRemotePort);
     profile.expectedFingerprint = ReadObjectString(env, object, "expectedFingerprint");
+    profile.signEd25519 = macmini::ssh::SignEd25519;
     return profile;
 }
 
@@ -180,6 +185,30 @@ napi_value DestroySession(napi_env env, napi_callback_info info) {
     }
     return Undefined(env);
 }
+
+napi_value GenerateEd25519Key(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = { nullptr };
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const std::string comment = argc > 0 ? ReadString(env, args[0]) : "";
+    macmini::ssh::Ed25519Bytes seed {};
+    macmini::ssh::Ed25519Bytes publicKey {};
+    if (!macmini::ssh::GenerateEd25519(seed, publicKey)) {
+        mbedtls_platform_zeroize(seed.data(), seed.size());
+        napi_throw_error(env, nullptr, "Ed25519 key generation failed");
+        return nullptr;
+    }
+    const std::string key = macmini::ssh::EncodeOpenSshEd25519(seed, publicKey, std::random_device()(), comment);
+    mbedtls_platform_zeroize(seed.data(), seed.size());
+    return CreateString(env, key);
+}
+
+napi_value PublicKeyOf(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = { nullptr };
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    return CreateString(env, argc > 0 ? macmini::ssh::PublicKeyOfOpenSsh(ReadString(env, args[0])) : "");
+}
 } // namespace
 
 EXTERN_C_START
@@ -189,7 +218,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "startSession", nullptr, StartSession, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "stopSession", nullptr, StopSession, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "readEvents", nullptr, ReadEvents, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "destroySession", nullptr, DestroySession, nullptr, nullptr, nullptr, napi_default, nullptr }
+        { "destroySession", nullptr, DestroySession, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "generateEd25519Key", nullptr, GenerateEd25519Key, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "publicKeyOf", nullptr, PublicKeyOf, nullptr, nullptr, nullptr, napi_default, nullptr }
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

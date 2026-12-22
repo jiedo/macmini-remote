@@ -1,9 +1,6 @@
 #include "ssh_tunnel_bridge.h"
 
-#include "ssh_identity.h"
 #include "ssh_tunnel.h"
-
-#include <memory>
 
 using macmini::ssh::SshTunnelEvent;
 using macmini::ssh::SshTunnelProfile;
@@ -23,18 +20,7 @@ SshTunnelHandle* ssh_tunnel_start(
     profile.passphrase = config->passphrase;
     profile.remotePort = config->remote_port;
     profile.expectedFingerprint = config->expected_fingerprint;
-    profile.makeAuthenticator = [sign](LIBSSH2_SESSION* session, const SshTunnelProfile& p, const std::string& key)
-        -> macmini::ssh::SshAuthenticator {
-        const char* passphrase = p.passphrase.empty() ? nullptr : p.passphrase.c_str();
-        const std::shared_ptr<ssh_identity> identity(
-            ssh_identity_load(session, key.c_str(), passphrase, sign), ssh_identity_free);
-        if (!identity) {
-            return []() { return LIBSSH2_ERROR_KEYFILE_AUTH_FAILED; };
-        }
-        return [session, identity, user = p.username]() {
-            return ssh_identity_userauth(session, user.c_str(), identity.get());
-        };
-    };
+    profile.signEd25519 = sign;
     profile.onEvent = [handler, context](const SshTunnelEvent& event) {
         handler(context, event.type.c_str(), (event.type == "state" ? event.state : event.message).c_str());
     };
