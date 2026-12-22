@@ -24,7 +24,7 @@
 - **双向语音**（16kHz IMA-ADPCM + VAD）：手机麦克风 → Mac `BlackHole 2ch`，Mac 系统声音 → 手机；支持 AirPods、来电中断与路由切换后自动恢复，后台可继续播放。
 - **断线重连**：1s 起、上限 15s 退避，网络恢复时立即重试。期间保留最后一帧和缩放，恢复后还原隐私幕布、Mac 声音、分辨率和局部高清；麦克风不自动恢复。4s 一次心跳，10s 无任何数据视为断线。版本不兼容或被其他设备接管时不重试，首次连接失败直接返回列表。
 - **SSH 连接**：主机可选「局域网直连」或「SSH」。SSH 模式下全部数据经 SSH 端口转发到 Mac 本机的服务端口，只需 SSH 端口可达。
-  - 私钥支持 Ed25519、ECDSA、RSA（OpenSSH 或 PEM，可带口令），从剪贴板或文件导入，只存在本机钥匙串中，不同步 iCloud。
+  - 私钥支持 Ed25519、ECDSA、RSA（OpenSSH 或 PEM，可带口令），可在 App 内生成 Ed25519 密钥，也可从剪贴板或文件导入，只存在本机钥匙串中，不同步 iCloud。
   - 首次连接自动记录主机指纹，之后不一致则拒绝连接；可在编辑主机时清除。
   - 断线后连同隧道一起重连；登录被拒、私钥无效或指纹不符时不重试。
 - **会话管理**：多主机配置（支持粘贴 `IP:端口`、`用户名@主机:端口`）、进入后台自动暂停视频与释放按键、会话中屏幕常亮、隐私幕布、Mac 分辨率（横屏/竖屏 720p、竖屏 1080p，连接时按手机横竖屏自动选择）、锁定 Mac。
@@ -46,8 +46,13 @@ make ios-open                              # 在 Xcode 中打开
 ### 准备 SSH
 
 1. 在 Mac「系统设置 → 通用 → 共享」中开启「远程登录」。
-2. 生成专用密钥并授权：`ssh-keygen -t ed25519 -f ~/.ssh/mac_remote`，再执行 `cat ~/.ssh/mac_remote.pub >> ~/.ssh/authorized_keys`。
-3. 把私钥 `mac_remote`（不是 `.pub`）用隔空投送存到手机「文件」，在主机编辑页导入，然后删掉手机上的文件。
+2. 在主机编辑页选择「SSH」，点「生成新密钥」，再点「复制授权命令」或「分享授权命令」发到 Mac，保存主机。
+3. 在 Mac 上以要登录的用户打开「终端」，执行该命令（把公钥追加到 `~/.ssh/authorized_keys`）。
+
+也可以导入已有密钥：
+
+1. 在 Mac 上生成并授权：`ssh-keygen -t ed25519 -f ~/.ssh/mac_remote`，再执行 `cat ~/.ssh/mac_remote.pub >> ~/.ssh/authorized_keys`。
+2. 把私钥 `mac_remote`（不是 `.pub`）用隔空投送存到手机「文件」，在主机编辑页导入，然后删掉手机上的文件。
 
 ## 工程结构
 
@@ -55,10 +60,10 @@ make ios-open                              # 在 Xcode 中打开
 ios-app/
 ├── MacMiniRemote.xcodeproj    # Xcode 16+ 同步文件夹工程（新增文件放入 MacMiniRemote/ 即自动加入编译）
 ├── Config/Info.plist          # 仅含 UIBackgroundModes 等无法用 INFOPLIST_KEY_* 表达的键
-├── SSHTunnelKit/              # 本地 Swift 包：SSH 登录与端口转发，附测试
+├── SSHTunnelKit/              # 本地 Swift 包：SSH 登录、端口转发与密钥生成，附测试
 └── MacMiniRemote/
     ├── App/      # 入口、AppViewModel（会话生命周期、重连、前后台）
-    ├── Core/     # Protocol / RemoteClient / ImaAdpcmCodec（与 mac-client 同源）、ReconnectScheduler、SSH 密钥存储、偏好与预设
+    ├── Core/     # Protocol / RemoteClient / ImaAdpcmCodec（与 mac-client 同源）、ReconnectScheduler、SSH 密钥存储与授权命令、偏好与预设
     ├── Video/    # H264StreamRenderer（与 mac-client 同源）、VideoRendererHub、RemoteViewportView（手势/ROI）
     ├── Input/    # HID 键码映射、键盘转发、软键盘输入视图、语音键状态机
     ├── Audio/    # AVAudioSession + AVAudioEngine 双向语音

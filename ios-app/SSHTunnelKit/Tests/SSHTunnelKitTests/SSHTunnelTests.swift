@@ -46,6 +46,36 @@ final class SSHTunnelTests: XCTestCase {
         try assertReady(server.configuration(key: key))
     }
 
+    // MARK: Generated keys
+
+    func testGeneratedKey() throws {
+        let key = SSHKey.generateEd25519(comment: "test")
+        let publicKey = try XCTUnwrap(SSHKey.publicKey(ofOpenSSH: key))
+        XCTAssertEqual(try server.derivePublicKey(key), publicKey)
+        XCTAssertNotEqual(key, SSHKey.generateEd25519(comment: "test"))
+        try server.authorize(publicKey + " test\n")
+        try assertReady(server.configuration(key: key))
+    }
+
+    /// The padding of the private section depends on the comment length.
+    func testGeneratedKeyPadding() throws {
+        for length in 0..<8 {
+            let key = SSHKey.generateEd25519(comment: String(repeating: "c", count: length))
+            XCTAssertEqual(try server.derivePublicKey(key), SSHKey.publicKey(ofOpenSSH: key))
+        }
+    }
+
+    func testPublicKeyOfImportedKeys() throws {
+        for type in ["ed25519", "ecdsa", "rsa"] {
+            let key = try server.makeKey(["-t", type], authorize: false)
+            XCTAssertEqual(SSHKey.publicKey(ofOpenSSH: key), try server.derivePublicKey(key))
+        }
+        XCTAssertNotNil(SSHKey.publicKey(ofOpenSSH: try server.makeKey(["-t", "ed25519"], passphrase: "s3cret")))
+        XCTAssertNil(SSHKey.publicKey(ofOpenSSH: try server.makeKey(["-t", "rsa", "-m", "PEM"])))
+        XCTAssertNil(SSHKey.publicKey(
+            ofOpenSSH: "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"))
+    }
+
     // MARK: Forwarding
 
     func testLargeTransferIsIntact() throws {
@@ -257,7 +287,17 @@ private final class SSHServer {
                                                  "-passout", "pass:\(passphrase)"])
     }
 
-    private func authorize(_ publicKey: String) throws {
+    /// "type base64" as computed by ssh-keygen, without the comment.
+    func derivePublicKey(_ privateKey: String) throws -> String {
+        keyCount += 1
+        let file = path("key\(keyCount)")
+        try privateKey.write(toFile: file, atomically: true, encoding: .utf8)
+        chmod(file, 0o600)
+        return try Self.run("/usr/bin/ssh-keygen", ["-y", "-f", file])
+            .split(whereSeparator: \.isWhitespace).prefix(2).joined(separator: " ")
+    }
+
+    func authorize(_ publicKey: String) throws {
         let handle = try FileHandle(forWritingTo: directory.appendingPathComponent("authorized"))
         handle.seekToEndOfFile()
         handle.write(Data(publicKey.utf8))

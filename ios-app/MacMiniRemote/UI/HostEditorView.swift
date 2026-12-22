@@ -11,6 +11,8 @@ struct HostEditorView: View {
     @State private var credential: SSHCredential
     @State private var keyError: String?
     @State private var showingImporter = false
+    @State private var confirmingGenerate = false
+    @State private var copiedText: String?
     @FocusState private var focusedField: Field?
     private let original: HostProfile
     private let isNew: Bool
@@ -61,6 +63,7 @@ struct HostEditorView: View {
                 if usesSSH {
                     loginSection
                     keySection
+                    if let publicKey = credential.publicKey { publicKeySection(publicKey) }
                     if !ssh.hostFingerprint.isEmpty { fingerprintSection }
                 }
             }
@@ -135,7 +138,7 @@ struct HostEditorView: View {
                         credential = SSHCredential(privateKey: "", passphrase: "")
                     }
                 } label: {
-                    Label("已导入私钥", systemImage: "key.fill")
+                    Label("已设置私钥", systemImage: "key.fill")
                 }
                 if credential.isEncrypted {
                     SecureField("私钥口令", text: $credential.passphrase)
@@ -143,6 +146,14 @@ struct HostEditorView: View {
                         .textContentType(.oneTimeCode)
                         .focused($focusedField, equals: .passphrase)
                 }
+            }
+            Button(credential.privateKey.isEmpty ? "生成新密钥" : "重新生成密钥…") {
+                if credential.privateKey.isEmpty { generateKey() } else { confirmingGenerate = true }
+            }
+            .confirmationDialog("替换现有私钥？", isPresented: $confirmingGenerate, titleVisibility: .visible) {
+                Button("重新生成", role: .destructive, action: generateKey)
+            } message: {
+                Text("保存后旧私钥无法恢复，需要在 Mac 上重新授权新公钥。")
             }
             HStack {
                 Text(credential.privateKey.isEmpty ? "从剪贴板导入" : "从剪贴板替换")
@@ -161,8 +172,33 @@ struct HostEditorView: View {
             if let keyError {
                 Text(keyError).foregroundStyle(.orange)
             } else {
-                Text("支持 Ed25519、ECDSA 和 RSA。私钥与口令只保存在本机钥匙串中。")
+                Text("可在本机生成 Ed25519 密钥，或导入已有的 Ed25519、ECDSA、RSA 私钥。私钥与口令只保存在本机钥匙串中。")
             }
+        }
+    }
+
+    private func publicKeySection(_ publicKey: String) -> some View {
+        let command = SSHCredential.authorizeCommand(for: publicKey)
+        return Section {
+            Text(publicKey)
+                .font(.footnote.monospaced())
+                .textSelection(.enabled)
+            copyButton("复制授权命令", text: command)
+            copyButton("复制公钥", text: publicKey)
+            ShareLink("分享授权命令", item: command)
+        } header: {
+            Text("公钥")
+        } footer: {
+            Text("首次使用前，在 Mac 上以登录用户的身份打开「终端」，执行一次授权命令。密钥在保存主机后才会存入本机。")
+        }
+    }
+
+    private func copyButton(_ title: String, text: String) -> some View {
+        Button {
+            UIPasteboard.general.string = text
+            copiedText = text
+        } label: {
+            Label(copiedText == text ? "已复制" : title, systemImage: copiedText == text ? "checkmark" : "doc.on.doc")
         }
     }
 
@@ -209,6 +245,11 @@ struct HostEditorView: View {
             if usesSSH { sshPortText = port } else { portText = port }
         }
         draft.host = address.host
+    }
+
+    private func generateKey() {
+        credential = .generate()
+        keyError = nil
     }
 
     private func setKey(_ raw: String) {

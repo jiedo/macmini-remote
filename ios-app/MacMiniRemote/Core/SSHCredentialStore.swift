@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import SSHTunnelKit
 
 struct SSHCredential: Codable, Equatable {
     var privateKey: String
@@ -29,6 +30,24 @@ struct SSHCredential: Codable, Equatable {
             return decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         throw KeyError.unrecognized
+    }
+
+    private static let keyComment = "mac-remote-ios"
+
+    static func generate() -> SSHCredential {
+        SSHCredential(privateKey: SSHKey.generateEd25519(comment: keyComment), passphrase: "")
+    }
+
+    /// The authorized_keys line; nil when the key format does not expose its public half.
+    var publicKey: String? {
+        SSHKey.publicKey(ofOpenSSH: privateKey).map { "\($0) \(Self.keyComment)" }
+    }
+
+    /// Shell command that authorizes `publicKey` for the user running it. The leading newline protects
+    /// an existing last line that lacks one.
+    static func authorizeCommand(for publicKey: String) -> String {
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\\n%s\\n' '\(publicKey)' >> ~/.ssh/authorized_keys"
+            + " && chmod 600 ~/.ssh/authorized_keys"
     }
 
     var isEncrypted: Bool {
