@@ -1,5 +1,5 @@
 import { audio } from '@kit.AudioKit';
-import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { analyzePcm16LeEnergy, decodeImaAdpcmToPcm16Le, ImaAdpcmEncoder } from './ImaAdpcmCodec';
 
@@ -15,6 +15,10 @@ export class AudioBridge {
   private capturer: audio.AudioCapturer | null = null;
   private renderer: audio.AudioRenderer | null = null;
   private isCapturing: boolean = false;
+  private captureStarting: boolean = false;
+  // Bumped by every start/stop so an async start that was superseded can release its own capturer.
+  private captureToken: number = 0;
+  private lastLevelEmitMs: number = 0;
   private isRendering: boolean = false;
   private downlinkQueue: Uint8Array[] = [];
   private downlinkOffset: number = 0;
@@ -27,6 +31,19 @@ export class AudioBridge {
   private readonly vadPeakThreshold: number = 360;
   private readonly vadMeanThreshold: number = 110;
   private readonly vadHangoverDurationSamples: number = 6400; // 400ms @ 16kHz
+
+  public hasMicPermission(): boolean {
+    try {
+      const bundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
+      );
+      return abilityAccessCtrl.createAtManager().checkAccessTokenSync(
+        bundleInfo.appInfo.accessTokenId, 'ohos.permission.MICROPHONE'
+      ) === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch (_e) {
+      return false;
+    }
+  }
 
   public async ensureMicPermission(context: common.UIAbilityContext): Promise<boolean> {
     const atManager = abilityAccessCtrl.createAtManager();
@@ -42,13 +59,21 @@ export class AudioBridge {
 
   public async startCapture(
     context: common.UIAbilityContext,
-    onAudioPacket: (adpcmPayload: ArrayBuffer) => void
+    onAudioPacket: (adpcmPayload: ArrayBuffer) => void,
+    onLevel?: (levelPercent: number) => void
   ): Promise<boolean> {
-    if (this.isCapturing) {
+    if (this.isCapturing || this.captureStarting) {
       return true;
     }
-    const granted = await this.ensureMicPermission(context);
+    this.captureToken += 1;
+    const token = this.captureToken;
+    this.captureStarting = true;
+    const granted = this.hasMicPermission() || await this.ensureMicPermission(context);
+    if (token !== this.captureToken) {
+      return true;
+    }
     if (!granted) {
+      this.captureStarting = false;
       return false;
     }
     this.adpcmEncoder.reset();
@@ -74,18 +99,31 @@ export class AudioBridge {
 
     try {
       const cap = await audio.createAudioCapturer(options);
+      if (token !== this.captureToken) {
+        await cap.release();
+        return true;
+      }
       this.capturer = cap;
       cap.on('readData', (buffer: ArrayBuffer) => {
         if (this.isCapturing && buffer.byteLength > 0) {
-          this.handleCapturedPcm(buffer.slice(0), onAudioPacket);
+          this.handleCapturedPcm(buffer.slice(0), onAudioPacket, onLevel);
         }
       });
       await cap.start();
+      if (token !== this.captureToken) {
+        // stopCapture() already detached this instance; make sure the mic is really closed.
+        await cap.release().catch(() => {});
+        return true;
+      }
+      this.captureStarting = false;
       this.isCapturing = true;
       hilog.info(DOMAIN, LOG_TAG, 'Mic capture started (16kHz mono IMA-ADPCM, VAD on)');
       return true;
     } catch (err) {
       hilog.error(DOMAIN, LOG_TAG, 'Failed to start AudioCapturer: %{public}s', JSON.stringify(err));
+      if (token !== this.captureToken) {
+        return true;
+      }
       await this.stopCapture();
       return false;
     }
@@ -93,11 +131,17 @@ export class AudioBridge {
 
   private handleCapturedPcm(
     pcm: ArrayBuffer,
-    onAudioPacket: (adpcmPayload: ArrayBuffer) => void
+    onAudioPacket: (adpcmPayload: ArrayBuffer) => void,
+    onLevel?: (levelPercent: number) => void
   ): void {
     const stats = analyzePcm16LeEnergy(pcm);
     if (stats.sampleCount <= 0) {
       return;
+    }
+    const now = Date.now();
+    if (onLevel !== undefined && now - this.lastLevelEmitMs >= 100) {
+      this.lastLevelEmitMs = now;
+      onLevel(Math.min(100, Math.round(Math.sqrt(stats.peakAbs / 32767) * 100)));
     }
     const isVoice = stats.peakAbs >= this.vadPeakThreshold || stats.meanAbs >= this.vadMeanThreshold;
     if (isVoice) {
@@ -129,6 +173,8 @@ export class AudioBridge {
   }
 
   public async stopCapture(): Promise<void> {
+    this.captureToken += 1;
+    this.captureStarting = false;
     this.isCapturing = false;
     this.preRollPcm = null;
     this.vadHangoverSamples = 0;

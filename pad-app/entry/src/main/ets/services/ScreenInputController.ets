@@ -1,9 +1,14 @@
 import { AnimatorResult, UIContext } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hapticFirm } from './Haptics';
 import { isModifierKeyCode, mapKeyCodeToMac } from './KeyMapper';
 import { RemoteClient } from './RemoteClient';
 
 const MAX_SCREEN_SCALE: number = 2.5;
+const LONG_PRESS_MS: number = 420;
+const LONG_PRESS_DRAG_SLOP: number = 8;
+const TWO_FINGER_TAP_MS: number = 320;
+const THREE_FINGER_SWIPE_DISTANCE: number = 56;
 
 export interface ScreenInputHost {
   client: RemoteClient | null;
@@ -28,6 +33,8 @@ export interface ScreenInputHost {
   isPointInsideVideoRect(px: number, py: number): boolean;
   mapScreenPoint(px: number, py: number): number[];
   handleRemoteKeyEvent(event: KeyEvent): boolean;
+  showTouchCue(x: number, y: number): void;
+  hideTouchCue(): void;
 }
 
 export class ScreenInputController {
@@ -37,7 +44,8 @@ export class ScreenInputController {
   private touchDownX: number = 0;
   private touchDownY: number = 0;
   private touchMoved: boolean = false;
-  private singleFingerMode: string = 'none'; // 'none' | 'pan' | 'scroll' | 'vscroll' | 'hscroll'
+  // 'none' | 'pan' | 'scroll' | 'vscroll' | 'hscroll' | 'press' (long press armed) | 'drag' | 'ignored'
+  private singleFingerMode: string = 'none';
   private horizontalDrag: boolean = false;
   private panInertia: AnimatorResult | null = null;
   private touchDownTime: number = 0;
@@ -45,9 +53,14 @@ export class ScreenInputController {
   private lastTapX: number = 0;
   private lastTapY: number = 0;
   private longPressTimer: number = -1;
-  private longPressTriggered: boolean = false;
   private isTwoFinger: boolean = false;
   private twoFingerMode: string = 'none'; // 'none' | 'undecided' | 'pinch' | 'scroll'
+  private twoFingerStartTime: number = 0;
+  private twoFingerTapEligible: boolean = false;
+  private isThreeFinger: boolean = false;
+  private threeFingerFired: boolean = false;
+  private threeFingerStartX: number = 0;
+  private threeFingerStartY: number = 0;
   private twoFingerStartDist: number = 1;
   private twoFingerStartMidX: number = 0;
   private twoFingerStartMidY: number = 0;
@@ -92,7 +105,13 @@ export class ScreenInputController {
     this.heldMacModifiers.clear();
     this.activeMouseButton = null;
     this.touchMouseDragging = false;
-    this.singleFingerMode = 'none';
+    if (this.singleFingerMode === 'press' || this.singleFingerMode === 'drag') {
+      // The finger may still be down; ignore it until the next touch.
+      this.singleFingerMode = 'ignored';
+      this.host.hideTouchCue();
+    } else {
+      this.singleFingerMode = 'none';
+    }
     this.handleMouseWheelPanEnd();
   }
 
@@ -356,6 +375,13 @@ export class ScreenInputController {
 
     if (event.touches.length >= 2) {
       this.clearLongPressTimer();
+      this.finishFingerDrag(false);
+    }
+    if (this.handleThreeFinger(event)) {
+      return;
+    }
+
+    if (event.touches.length >= 2) {
       const t0 = event.touches[0];
       const t1 = event.touches[1];
       const midX = (t0.x + t1.x) / 2;
@@ -365,6 +391,9 @@ export class ScreenInputController {
       if (!this.isTwoFinger) {
         this.isTwoFinger = true;
         this.twoFingerMode = 'undecided';
+        this.twoFingerStartTime = Date.now();
+        // A second finger that joins an ongoing drag or pan is not a two-finger tap.
+        this.twoFingerTapEligible = this.singleFingerMode === 'none' && !this.touchMoved;
         this.singleFingerMode = 'none';
         this.touchMoved = true;
         this.lastTouchX = -1;
@@ -429,12 +458,16 @@ export class ScreenInputController {
     if (this.isTwoFinger) {
       if ((event.type === TouchType.Up && event.touches.length <= 1) || event.type === TouchType.Cancel) {
         const wasPinch = this.twoFingerMode === 'pinch';
+        const wasTap = this.twoFingerTapEligible && this.twoFingerMode === 'undecided' && event.type === TouchType.Up
+          && Date.now() - this.twoFingerStartTime < TWO_FINGER_TAP_MS;
         this.isTwoFinger = false;
         this.twoFingerMode = 'none';
         this.lastTouchX = -1;
         this.lastTouchY = -1;
         if (wasPinch) {
           this.host.scheduleRoiUpdate(80);
+        } else if (wasTap) {
+          this.rightClickAt(this.twoFingerStartMidX, this.twoFingerStartMidY);
         }
       }
       return;
@@ -442,7 +475,8 @@ export class ScreenInputController {
 
     // Unified single-finger touch:
     // - Tap / Double-tap -> Mac left click / double-click
-    // - Long press (450ms) -> Mac right click
+    // - Long press, then release -> Mac right click
+    // - Long press, then move -> Mac left-button drag (select text, move windows)
     // - Drag -> Pan the overflow; axes without viewport overflow scroll remote content
     if (event.type === TouchType.Down) {
       this.clearLongPressTimer();
@@ -454,21 +488,27 @@ export class ScreenInputController {
       // A touch that brakes a fling must not click the remote desktop.
       this.touchMoved = stoppedInertia;
       this.singleFingerMode = 'none';
-      this.longPressTriggered = false;
       this.touchDownTime = Date.now();
       const pressX = t.x;
       const pressY = t.y;
       this.longPressTimer = setTimeout(() => {
         this.longPressTimer = -1;
         if (!this.touchMoved && !this.isTwoFinger && this.host.isConnected && this.host.isPointInsideVideoRect(pressX, pressY)) {
-          this.longPressTriggered = true;
+          this.singleFingerMode = 'press';
+          hapticFirm();
+          this.host.showTouchCue(pressX, pressY);
           const mapped = this.host.mapScreenPoint(pressX, pressY);
           this.host.client?.sendMouseAbs(mapped[0], mapped[1]);
-          this.host.client?.sendClick('right', 1);
         }
-      }, 450);
+      }, LONG_PRESS_MS);
     } else if (event.type === TouchType.Move) {
-      if (this.longPressTriggered) {
+      if (this.singleFingerMode === 'ignored') {
+        return;
+      }
+      if (this.singleFingerMode === 'press' || this.singleFingerMode === 'drag') {
+        this.lastTouchX = t.x;
+        this.lastTouchY = t.y;
+        this.updateFingerDrag(t.x, t.y);
         return;
       }
       if (this.lastTouchX < 0 || this.lastTouchY < 0) {
@@ -532,9 +572,16 @@ export class ScreenInputController {
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       this.clearLongPressTimer();
+      const endedMode = this.singleFingerMode;
+      if (endedMode === 'press' || endedMode === 'drag') {
+        this.lastTouchX = t.x;
+        this.lastTouchY = t.y;
+        this.finishFingerDrag(event.type === TouchType.Up);
+        this.singleFingerMode = 'none';
+        return;
+      }
       this.singleFingerMode = 'none';
-      if (this.longPressTriggered || event.type === TouchType.Cancel) {
-        this.longPressTriggered = false;
+      if (endedMode === 'ignored' || event.type === TouchType.Cancel) {
         return;
       }
       const elapsed = Date.now() - this.touchDownTime;
@@ -558,6 +605,104 @@ export class ScreenInputController {
         }
       }
     }
+  }
+
+  private rightClickAt(x: number, y: number): void {
+    if (!this.host.isPointInsideVideoRect(x, y)) {
+      return;
+    }
+    hapticFirm();
+    const mapped = this.host.mapScreenPoint(x, y);
+    this.host.client?.sendMouseAbs(mapped[0], mapped[1]);
+    this.host.client?.sendClick('right', 1);
+  }
+
+  private updateFingerDrag(x: number, y: number): void {
+    if (this.singleFingerMode === 'press') {
+      if (Math.hypot(x - this.touchDownX, y - this.touchDownY) <= LONG_PRESS_DRAG_SLOP) {
+        return;
+      }
+      // Press exactly where the finger first landed so text selection starts at the intended glyph.
+      this.singleFingerMode = 'drag';
+      this.host.hideTouchCue();
+      const start = this.host.mapScreenPoint(this.touchDownX, this.touchDownY);
+      this.host.client?.sendMouseAbs(start[0], start[1]);
+      this.host.client?.sendMouseDown('left');
+      this.lastMouseMoveSent = 0;
+    }
+    const now = Date.now();
+    if (now - this.lastMouseMoveSent >= 8) {
+      this.lastMouseMoveSent = now;
+      const mapped = this.host.mapScreenPoint(x, y);
+      this.host.client?.sendMouseAbs(mapped[0], mapped[1]);
+    }
+  }
+
+  /** End an armed long press or an active drag. A plain long press only right-clicks on a clean release. */
+  private finishFingerDrag(allowRightClick: boolean): void {
+    if (this.singleFingerMode === 'drag') {
+      const mapped = this.host.mapScreenPoint(this.lastTouchX, this.lastTouchY);
+      this.host.client?.sendMouseAbs(mapped[0], mapped[1]);
+      this.host.client?.sendMouseUp('left');
+    } else if (this.singleFingerMode === 'press') {
+      this.host.hideTouchCue();
+      if (allowRightClick) {
+        this.host.client?.sendClick('right', 1);
+      }
+    } else {
+      return;
+    }
+    this.singleFingerMode = 'ignored';
+  }
+
+  /** Three-finger swipe: left/right switches macOS spaces, up opens Mission Control. */
+  private handleThreeFinger(event: TouchEvent): boolean {
+    const count = event.touches.length;
+    if (!this.isThreeFinger) {
+      if (count < 3) {
+        return false;
+      }
+      if (this.isTwoFinger && this.twoFingerMode === 'pinch') {
+        this.host.scheduleRoiUpdate(80);
+      }
+      this.isTwoFinger = false;
+      this.twoFingerMode = 'none';
+      this.isThreeFinger = true;
+      this.threeFingerFired = false;
+      this.touchMoved = true;
+      this.lastTouchX = -1;
+      this.lastTouchY = -1;
+      this.singleFingerMode = 'ignored';
+      this.threeFingerStartX = (event.touches[0].x + event.touches[1].x + event.touches[2].x) / 3;
+      this.threeFingerStartY = (event.touches[0].y + event.touches[1].y + event.touches[2].y) / 3;
+      return true;
+    }
+    if (event.type === TouchType.Cancel || (event.type === TouchType.Up && count <= 1)) {
+      this.isThreeFinger = false;
+      return true;
+    }
+    if (event.type === TouchType.Down && count === 1) {
+      // A missed release must not swallow a fresh touch.
+      this.isThreeFinger = false;
+      return false;
+    }
+    if (event.type === TouchType.Move && count >= 3 && !this.threeFingerFired) {
+      const dx = (event.touches[0].x + event.touches[1].x + event.touches[2].x) / 3 - this.threeFingerStartX;
+      const dy = (event.touches[0].y + event.touches[1].y + event.touches[2].y) / 3 - this.threeFingerStartY;
+      let code = '';
+      if (Math.abs(dx) >= THREE_FINGER_SWIPE_DISTANCE && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        // Content follows the fingers, matching the macOS trackpad.
+        code = dx < 0 ? 'right' : 'left';
+      } else if (dy <= -THREE_FINGER_SWIPE_DISTANCE && Math.abs(dy) > Math.abs(dx) * 1.5) {
+        code = 'up';
+      }
+      if (code.length > 0) {
+        this.threeFingerFired = true;
+        hapticFirm();
+        this.host.client?.sendKey(code, ['ctrl']);
+      }
+    }
+    return true;
   }
 
   private mapMouseButton(button: MouseButton): string | null {

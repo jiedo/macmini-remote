@@ -27,18 +27,34 @@
 
 未连接时，画布中央显示「办公室」「外出」「SSH 隧道」三个快捷按钮。SSH 使用已保存的配置，缺少必填项时打开连接面板。每次连接后，远程桌面从最左侧开始显示，超出画布的部分可横向拖动查看。
 
-投屏只保留全屏布局。展开后的九宫格第一行显示连接状态与下行速率、缩放比例、设置，第二行为麦克风、收起按钮、扬声器，第三行为隐私遮罩、键盘、锁屏。
+投屏只保留全屏布局。浮窗操作条按使用频率排列：语音、退格、回车 ｜ 3 个自定义键 ｜ 更多、连接状态与下行速率、收起。
 
 ### 2.2 顶部居中设置面板
-- 点击九宫格中的速率、设置、麦克风，分别打开「连接与诊断」「画质与键鼠」「语音与音频」。面板顶部可直接切换分页。
+- 点击操作条中的速率打开「连接」，点击「更多 → 设置」打开「分辨率」，长按自定义键打开「键鼠」。面板顶部可直接切换分页。
 - 面板顶部留出 32vp，最大尺寸为 420 × 440vp。切换分页时位置和大小保持一致，超长内容在分页栏下方滚动。
 - 面板叠加在画布上，未遮挡的画面仍可操作。点击右上角的 `✕` 关闭面板。
 
-### 2.3 沉浸式全屏与九宫格浮窗（Immersive Fullscreen）
+### 2.3 沉浸式全屏与浮窗操作条（Immersive Fullscreen）
 - 配合 [EntryAbility.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/entryability/EntryAbility.ets) 已开启的 `setWindowLayoutFullScreen(true)` 与 `setWindowSystemBarEnable([])`，隐藏应用内所有顶栏、底栏、圆角与边框，纯黑 `#000000` 背景 `100% × 100%` 铺满。
-- **九宫格浮窗（Floating HUD）**：默认折叠在顶部中央，边长 48vp，只显示下行速率，未连接时显示「—」。轻点展开为 144vp 九宫格，点击中心的「−」收起。两种模式均可拖动，折叠后外圈区域可直接操作远程桌面。
-- **浮窗位置**：拖动结束后按横屏、竖屏分别保存位置。重新启动时在上次位置以折叠状态显示。为键盘或按键区临时让出的空间不会改变保存的位置。
-- **按键与文本输入**：点击 `⌨` 后，常用按键和可展开的 `⌘` 快捷键显示在九宫格下方，随浮窗拖动和收起。输入框与发送、关闭按钮保留在底部中央，发送或关闭后自动将焦点还给画布。
+- **浮窗操作条（Floating HUD）**：默认展开并停靠在黑边（横屏顶部、竖屏摄像头一侧），点击「−」收起为 48vp 方块。两种形态均可拖动；按住语音键或退格键时不会拖动浮窗。
+- **浮窗位置**：横屏、竖屏分别按窗口比例保存。拖回停靠点附近（24vp 内）会吸附并清除自定义位置。
+- **语音键**：按住说话、松开结束；300ms 内轻点则锁定，再点一次结束。会话开始时按下 Mac `Fn` 并打开平板麦克风，结束时延迟 220ms 再释放，避免丢尾音。失焦、断线或遥控器语音启动时立即中止。实现见 `PadVoiceController.ets`。
+- **自定义键**：动作取自遥控器动作库 `REMOTE_ACTION_CATALOG`，默认 `⌃D`、`F13`、`F14`，长按或在「键鼠」设置页修改。
+- **更多面板**：Mac 声音、麦克风常开、隐私遮罩、竖屏分辨率、锁屏、解锁、Fn 单击、设置。点击面板外关闭。
+
+### 2.4 触控手势
+
+| 手势 | 动作 |
+| :--- | :--- |
+| 轻点 / 双击 | 左键单击 / 双击 |
+| 长按（420ms，出现圆环）后松开 | 右键 |
+| 长按后移动超过 8vp | 左键拖拽，从手指最初落点开始 |
+| 双指轻点（320ms 内） | 右键 |
+| 双指滑动 / 捏合 | 滚动 / 缩放 |
+| 三指左滑 / 右滑 | `⌃→` / `⌃←` 切换桌面 |
+| 三指上滑 | `⌃↑` 调度中心 |
+
+滚轮方向、键位、远程光标、局部高清和画质参数会自动保存，连接、旋转或切换分辨率时不再重置画质。
 
 ---
 
@@ -168,7 +184,7 @@
 | MatePad 端 | [KeyMapper.ets](file:///Users/hk/astudy/matepad/macmini-remote/pad-app/entry/src/main/ets/services/KeyMapper.ets) | HarmonyOS `KeyCode` → Mac 键码映射（含 F13–F20、小键盘区、`Ctrl↔⌘`） |
 | MatePad 主页面 | [Index.ets](../pad-app/entry/src/main/ets/pages/Index.ets) | 连接状态、视频画布、ROI、画布事件绑定与设置面板布局 |
 | MatePad 输入处理 | [ScreenInputController.ets](../pad-app/entry/src/main/ets/services/ScreenInputController.ets) | 键鼠透传、触摸手势、惯性平移与按键释放 |
-| MatePad 九宫格浮窗 | [FloatingHud.ets](../pad-app/entry/src/main/ets/components/FloatingHud.ets) | 浮窗展开收起、拖动与位置保存、悬浮按键布局和文本输入栏 |
+| MatePad 浮窗操作条 | [FloatingHud.ets](../pad-app/entry/src/main/ets/components/FloatingHud.ets) | 操作条布局、更多面板、拖动与位置保存 |
 | MatePad 设置分页 | [ConnectionSettings.ets](../pad-app/entry/src/main/ets/components/ConnectionSettings.ets)、[StreamSettings.ets](../pad-app/entry/src/main/ets/components/StreamSettings.ets)、[AudioSettings.ets](../pad-app/entry/src/main/ets/components/AudioSettings.ets) | 连接与诊断、画质与键鼠、语音与音频 |
 | MatePad 悬浮按键 | [FloatingKeys.ets](../pad-app/entry/src/main/ets/components/FloatingKeys.ets) | 常用按键与可展开的 ⌘ 快捷键 |
 

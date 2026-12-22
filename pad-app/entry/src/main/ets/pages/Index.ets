@@ -6,9 +6,12 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import h264Decoder from 'libh264decoder.so';
 import { AudioBridge } from '../services/AudioBridge';
 import { mapCharToMacKey } from '../services/KeyMapper';
+import { PadVoiceController, PadVoiceHost, PadVoiceState } from '../services/PadVoiceController';
 import {
   buildProfileHintSummary,
   createDefaultRemoteConfig,
+  HUD_CUSTOM_KEY_DEFAULTS,
+  normalizeHudCustomKeys,
   normalizeRemoteConfig,
   RemoteControlConfig,
   RemoteControlHost,
@@ -51,6 +54,7 @@ import {
   StreamQualityPreset,
   StreamSettings
 } from '../components/StreamSettings';
+import { VoicePill } from '../components/VoicePill';
 
 interface RoiRect {
   displayIndex: number;
@@ -58,6 +62,13 @@ interface RoiRect {
   y: number;
   w: number;
   h: number;
+}
+
+interface OperationPrefs {
+  showRemoteCursor: boolean;
+  invertScroll: boolean;
+  swapCtrlCmd: boolean;
+  autoHdEnabled: boolean;
 }
 
 const MAX_DISPLAY_SLOTS: number = 4;
@@ -78,6 +89,11 @@ const UNLOCK_PASSWORD_KEY: string = 'lock_screen_unlock_password';
 const REMOTE_CONTROL_CONFIG_KEY: string = 'remote_control_config_v1';
 const REMOTE_VOICE_ENABLED_KEY: string = 'remote_voice_enabled_v1';
 const REMOTE_VOICE_GAIN_DB_KEY: string = 'remote_voice_gain_db_v1';
+const OPERATION_PREFS_KEY: string = 'operation_prefs_v1';
+const STREAM_PREFS_KEY: string = 'stream_prefs_v1';
+const HUD_CUSTOM_KEYS_KEY: string = 'hud_custom_keys_v1';
+const HUD_POSITION_KEY_PREFIX: string = 'hud_position_v1_';
+const TOUCH_CUE_SIZE: number = 64;
 
 @Entry
 @Component
@@ -114,7 +130,7 @@ struct Index {
   @State activeDisplayProfile: string = 'remote_mirrored_720p_portrait';
 
   // Screen mirroring states (multi-display unified canvas + ping-pong double-buffered ROI)
-  @State autoHdEnabled: boolean = true;
+  @State @Watch('onOperationPrefChanged') autoHdEnabled: boolean = true;
   @State roiActive: boolean = false;
   @State h264HasFrame: boolean = false;
   @State displayTransitioning: boolean = false;
@@ -144,9 +160,15 @@ struct Index {
   @State portraitCutoutSide: string = 'right'; // 'right' | 'left'
 
   // Input & cursor preferences
-  @State showRemoteCursor: boolean = false;
-  @State invertScroll: boolean = false;
-  @State swapCtrlCmd: boolean = false;
+  @State @Watch('onOperationPrefChanged') showRemoteCursor: boolean = false;
+  @State @Watch('onOperationPrefChanged') invertScroll: boolean = false;
+  @State @Watch('onOperationPrefChanged') swapCtrlCmd: boolean = false;
+  @State hudCustomKeys: string[] = HUD_CUSTOM_KEY_DEFAULTS;
+  private operationPrefsLoaded: boolean = false;
+  // Ring shown under the finger once a long press is armed (release = right click, move = drag)
+  @State touchCueVisible: boolean = false;
+  @State touchCueX: number = 0;
+  @State touchCueY: number = 0;
   @State unlockPassword: string = '';
   @State unlockingScreen: boolean = false;
   private unlockToken: number = 0;
@@ -162,6 +184,13 @@ struct Index {
   @State remoteVoiceGainDb: number = 6;
   @State remoteVoiceStatus: RemoteVoiceStatus = createInitialRemoteVoiceStatus();
   private remoteVoiceFnHeld: boolean = false;
+
+  // On-screen voice key (Fn + pad microphone)
+  @State padVoiceState: PadVoiceState = 'idle';
+  @State padVoiceLevel: number = 0;
+  @State padVoiceSeconds: number = 0;
+  private padVoiceStartMs: number = 0;
+  private padVoice: PadVoiceController = this.createPadVoice();
 
   // Pad-controlled stream quality & bandwidth states (default to office LAN HD preset)
   @State streamMode: string = HD_STREAM_PRESET.id;
@@ -260,6 +289,7 @@ struct Index {
         if (!this.isConnected) {
           return;
         }
+        this.padVoice.abort();
         this.remoteVoiceFnHeld = true;
         this.client?.sendKeyEvent('fn', true);
       },
@@ -318,6 +348,7 @@ struct Index {
     this.initRemoteControl();
     this.initRemoteVoice();
     this.loadAppPreferences();
+    this.loadOperationPrefs();
     this.remoteVoice?.setGainDb(this.remoteVoiceGainDb);
     this.remoteVoice?.setEnabled(this.remoteVoiceEnabled, this.getAbilityContext());
     this.sshProfileStore = new SshProfileStore(this.getAbilityContext());
@@ -352,7 +383,7 @@ struct Index {
         this.activeViaSsh = false;
         this.sshConnecting = false;
         if (this.isConnected) {
-          this.input.releaseAllRemoteInputs();
+          this.releaseHeldInputs();
           this.stopAllAudio();
           this.client?.disconnect();
           this.isConnected = false;
@@ -450,7 +481,6 @@ struct Index {
           this.hasAppliedAutoDisplayProfileForSession = true;
           const targetProfile = this.preferredDisplayProfileForViewport();
           this.activeDisplayProfile = targetProfile;
-          this.applyStreamPresetState(HD_STREAM_PRESET);
           this.beginDisplayTransition(true, 2500);
           this.client?.sendApplyDisplayProfile(targetProfile);
         }
@@ -646,7 +676,7 @@ struct Index {
 
   onPageHide(): void {
     this.remoteVoice?.pause();
-    this.input.releaseAllRemoteInputs();
+    this.releaseHeldInputs();
     this.remoteControl?.clearHeldState();
   }
 
@@ -658,7 +688,7 @@ struct Index {
     this.remoteVoice?.dispose();
     this.remoteVoice = null;
     this.remoteVoiceFnHeld = false;
-    this.input.releaseAllRemoteInputs();
+    this.releaseHeldInputs();
     this.input.clearLongPressTimer();
     this.remoteControl?.clearHeldState();
     this.clearRemoteHudTimer();
@@ -686,7 +716,7 @@ struct Index {
 
   private onCursorWindowEvent = (type: window.WindowEventType): void => {
     if (type === window.WindowEventType.WINDOW_INACTIVE) {
-      this.input.releaseAllRemoteInputs();
+      this.releaseHeldInputs();
     }
   };
 
@@ -882,7 +912,7 @@ struct Index {
 
   private disconnectAll(statusLabel: string): void {
     this.remoteVoiceFnHeld = false;
-    this.input.releaseAllRemoteInputs();
+    this.releaseHeldInputs();
     this.stopAllAudio();
     this.activeViaSsh = false;
     this.sshConnecting = false;
@@ -916,19 +946,11 @@ struct Index {
     this.sshPortText = `${profile.port}`;
     this.sshRemotePortText = `${profile.remotePort}`;
     this.persistSshProfile();
-    this.applyStreamPresetState(HD_STREAM_PRESET);
     this.sshErrorText = '';
     this.activeViaSsh = true;
     this.sshConnecting = true;
     this.statusText = '建立 SSH 隧道...';
     this.sshTunnel?.start(profile);
-  }
-
-  private applyStreamPresetState(preset: StreamQualityPreset): void {
-    this.streamMode = preset.id;
-    this.streamWidth = preset.width;
-    this.streamFps = preset.fps;
-    this.streamQuality = preset.quality;
   }
 
   private recordBandwidthSample(rxBps: number, txBps: number): void {
@@ -980,10 +1002,6 @@ struct Index {
     this.bandwidthHistoryVersion += 1;
   }
 
-  private applyDefaultQualityForDirectHost(_address: string): void {
-    this.applyStreamPresetState(HD_STREAM_PRESET);
-  }
-
   private toggleConnect(): void {
     this.dismissKeyboard();
     if (this.isConnected || this.sshConnecting) {
@@ -995,7 +1013,6 @@ struct Index {
     } else {
       this.activeViaSsh = false;
       this.sshTunnel?.stop();
-      this.applyDefaultQualityForDirectHost(this.serverAddress);
       this.statusText = '连接中...';
       this.client?.connect(this.serverAddress);
     }
@@ -1011,7 +1028,6 @@ struct Index {
       return;
     }
     this.serverAddress = target;
-    this.applyDefaultQualityForDirectHost(target);
     if (this.isConnected || this.sshConnecting || this.activeViaSsh) {
       this.disconnectAll('连接中...');
     }
@@ -1043,6 +1059,7 @@ struct Index {
     this.streamWidth = preset.width;
     this.streamFps = preset.fps;
     this.streamQuality = preset.quality;
+    this.saveStreamPrefs();
     this.syncStreamConfig();
   }
 
@@ -1051,6 +1068,7 @@ struct Index {
     this.streamWidth = width;
     this.streamFps = fps;
     this.streamQuality = quality;
+    this.saveStreamPrefs();
     this.syncStreamConfig();
   }
 
@@ -1067,6 +1085,11 @@ struct Index {
           return;
         }
         this.client?.sendUplinkAudio(adpcmPayload);
+      }, (levelPercent: number) => {
+        if (this.padVoiceState !== 'idle') {
+          this.padVoiceLevel = levelPercent;
+          this.padVoiceSeconds = (Date.now() - this.padVoiceStartMs) / 1000;
+        }
       });
       if (!ok) {
         this.statusText = '麦克风权限未授予';
@@ -1247,6 +1270,145 @@ struct Index {
     }
   }
 
+  /** Input held by the on-screen voice key must be dropped together with every other held input. */
+  private releaseHeldInputs(): void {
+    this.padVoice.abort();
+    this.input.releaseAllRemoteInputs();
+  }
+
+  private savePref(key: string, value: preferences.ValueType): void {
+    if (this.appPrefsStore === null) {
+      return;
+    }
+    try {
+      this.appPrefsStore.putSync(key, value);
+      this.appPrefsStore.flush().catch(() => {
+        hilog.warn(0x0001, 'Index', 'Failed to flush preference %{public}s', key);
+      });
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Failed to save preference %{public}s', key);
+    }
+  }
+
+  private loadStringPref(key: string): string {
+    try {
+      const value = this.appPrefsStore?.getSync(key, '');
+      return typeof value === 'string' ? value : '';
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  private onOperationPrefChanged(): void {
+    if (!this.operationPrefsLoaded) {
+      return;
+    }
+    const prefs: OperationPrefs = {
+      showRemoteCursor: this.showRemoteCursor,
+      invertScroll: this.invertScroll,
+      swapCtrlCmd: this.swapCtrlCmd,
+      autoHdEnabled: this.autoHdEnabled
+    };
+    this.savePref(OPERATION_PREFS_KEY, JSON.stringify(prefs));
+  }
+
+  private saveStreamPrefs(): void {
+    const prefs: StreamQualityPreset = {
+      id: this.streamMode,
+      label: '',
+      width: this.streamWidth,
+      fps: this.streamFps,
+      quality: this.streamQuality
+    };
+    this.savePref(STREAM_PREFS_KEY, JSON.stringify(prefs));
+  }
+
+  private loadOperationPrefs(): void {
+    try {
+      const raw = this.loadStringPref(OPERATION_PREFS_KEY);
+      if (raw.length > 0) {
+        const saved = JSON.parse(raw) as Partial<OperationPrefs>;
+        this.showRemoteCursor = saved.showRemoteCursor === true;
+        this.invertScroll = saved.invertScroll === true;
+        this.swapCtrlCmd = saved.swapCtrlCmd === true;
+        this.autoHdEnabled = saved.autoHdEnabled !== false;
+      }
+      const rawStream = this.loadStringPref(STREAM_PREFS_KEY);
+      if (rawStream.length > 0) {
+        const saved = JSON.parse(rawStream) as Partial<StreamQualityPreset>;
+        if (typeof saved.id === 'string' && typeof saved.width === 'number'
+          && typeof saved.fps === 'number' && typeof saved.quality === 'number') {
+          this.streamMode = saved.id;
+          this.streamWidth = saved.width;
+          this.streamFps = saved.fps;
+          this.streamQuality = saved.quality;
+        }
+      }
+    } catch (_e) {
+      hilog.warn(0x0001, 'Index', 'Ignoring malformed operation preferences');
+    }
+    this.hudCustomKeys = normalizeHudCustomKeys(this.loadStringPref(HUD_CUSTOM_KEYS_KEY));
+    this.operationPrefsLoaded = true;
+  }
+
+  private updateHudCustomKey(slot: number, actionId: string): void {
+    this.hudCustomKeys = this.hudCustomKeys.map((id: string, index: number) => index === slot ? actionId : id);
+    this.savePref(HUD_CUSTOM_KEYS_KEY, this.hudCustomKeys.join(','));
+  }
+
+  private createPadVoice(): PadVoiceController {
+    const host: PadVoiceHost = {
+      prepareStart: (): boolean => {
+        if (!this.isConnected) {
+          this.showToast('请先连接 Mac mini');
+          return false;
+        }
+        if (this.remoteVoice?.isVoiceActive()) {
+          return false;
+        }
+        if (!this.audioBridge.hasMicPermission()) {
+          // The system dialog steals the touch, so only ask now and talk on the next press.
+          this.audioBridge.ensureMicPermission(this.getAbilityContext()).then((granted: boolean) => {
+            this.showToast(granted ? '麦克风已授权，再按一次开始说话' : '麦克风权限未授予');
+          });
+          return false;
+        }
+        return true;
+      },
+      setFn: (down: boolean): void => {
+        this.client?.sendKeyEvent('fn', down);
+      },
+      setMic: (on: boolean): void => {
+        this.pttPressed = on;
+        this.setMicActive(on).then(() => {
+          if (on && !this.pttPressed && this.padVoiceState !== 'idle') {
+            this.padVoice.abort();
+            this.showToast('麦克风启动失败');
+          }
+        });
+      },
+      onStateChange: (state: PadVoiceState): void => {
+        if (state === 'holding') {
+          this.padVoiceStartMs = Date.now();
+          this.padVoiceSeconds = 0;
+          this.padVoiceLevel = 0;
+        }
+        this.padVoiceState = state;
+      }
+    };
+    return new PadVoiceController(host);
+  }
+
+  showTouchCue(x: number, y: number): void {
+    this.touchCueX = x;
+    this.touchCueY = y;
+    this.touchCueVisible = true;
+  }
+
+  hideTouchCue(): void {
+    this.touchCueVisible = false;
+  }
+
   private saveUnlockPassword(password: string): void {
     this.unlockPassword = password;
     try {
@@ -1289,7 +1451,7 @@ struct Index {
     const pwd = this.unlockPassword;
     this.unlockingScreen = true;
     try {
-      this.input.releaseAllRemoteInputs();
+      this.releaseHeldInputs();
       // Tap Shift to wake a dimmed lock screen without entering any character
       this.client?.sendKey('shift', []);
       await this.delay(120);
@@ -1375,18 +1537,6 @@ struct Index {
     this.hasAppliedAutoDisplayProfileForSession = true;
     this.activeDisplayProfile = profile;
     this.beginDisplayTransition(true, 2500);
-    if (profile === 'remote_mirrored_720p'
-      || profile === 'remote_mirrored_720p_portrait'
-      || profile === 'remote_mirrored_1080p_portrait') {
-      const presetChanged = this.streamMode !== HD_STREAM_PRESET.id
-        || this.streamWidth !== HD_STREAM_PRESET.width
-        || this.streamFps !== HD_STREAM_PRESET.fps
-        || Math.abs(this.streamQuality - HD_STREAM_PRESET.quality) > 0.001;
-      this.applyStreamPresetState(HD_STREAM_PRESET);
-      if (presetChanged) {
-        this.syncStreamConfig();
-      }
-    }
     this.client?.sendApplyDisplayProfile(profile);
   }
 
@@ -1434,12 +1584,13 @@ struct Index {
       this.statusText = '请先连接 Mac mini';
       return;
     }
-    this.input.releaseAllRemoteInputs();
+    this.releaseHeldInputs();
     this.client?.sendLockScreen();
     this.client?.sendKey('q', ['ctrl', 'cmd']);
   }
 
   private stopAllAudio(): void {
+    this.padVoice.abort();
     this.micLockedOn = false;
     this.pttPressed = false;
     this.downlinkAudioOn = false;
@@ -1858,6 +2009,18 @@ struct Index {
             h264Decoder.detachSurface(ROI_SLOT_B);
           })
 
+        if (this.touchCueVisible) {
+          Circle({ width: TOUCH_CUE_SIZE, height: TOUCH_CUE_SIZE })
+            .fill('#3338BDF8')
+            .stroke('#38BDF8')
+            .strokeWidth(2)
+            .position({ x: this.touchCueX - TOUCH_CUE_SIZE / 2, y: this.touchCueY - TOUCH_CUE_SIZE / 2 })
+            .zIndex(3)
+            .hitTestBehavior(HitTestMode.None)
+            .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.5, y: 0.5 }))
+              .animation({ duration: 120, curve: Curve.EaseOut }))
+        }
+
         if (!this.h264HasFrame) {
           Column({ space: 8 }) {
             Text('正在等待 Mac mini H.264 硬件画面...')
@@ -2087,6 +2250,8 @@ struct Index {
             unlockPassword: this.unlockPassword,
             remoteConfig: this.remoteConfig,
             remoteLearnedDeviceId: this.remoteLearnedDeviceId,
+            hudCustomKeys: this.hudCustomKeys,
+            onUpdateHudKey: (slot: number, actionId: string) => this.updateHudCustomKey(slot, actionId),
             remoteVoiceEnabled: this.remoteVoiceEnabled,
             remoteVoiceGainDb: this.remoteVoiceGainDb,
             remoteVoiceStatus: this.remoteVoiceStatus,
@@ -2135,6 +2300,16 @@ struct Index {
     .shadow({ radius: 24, color: '#000000AA', offsetX: 0, offsetY: 8 })
   }
 
+  private voicePillTitle(): string {
+    if (!this.isConnected) {
+      return '语音 · 未连接 Mac';
+    }
+    if (this.remoteVoiceStatus.isSpeaking) {
+      return '遥控器语音 · 松开上屏';
+    }
+    return this.padVoiceState === 'latched' ? '正在听 · 再点一次结束' : '正在听 · 松开上屏';
+  }
+
   // ==================== Root Build ====================
 
   build() {
@@ -2156,7 +2331,8 @@ struct Index {
         screenViewHeight: this.screenViewHeight,
         portraitBlackBarSide: this.portraitCutoutSide,
         micLockedOn: this.micLockedOn,
-        pttPressed: this.pttPressed,
+        voiceState: this.padVoiceState,
+        customKeys: this.hudCustomKeys,
         downlinkAudioOn: this.downlinkAudioOn,
         privacyCurtainOn: this.privacyCurtainOn,
         activeDisplayProfile: this.activeDisplayProfile,
@@ -2164,6 +2340,13 @@ struct Index {
         unlockingScreen: this.unlockingScreen,
         getWindowRect: () => this.getWindowRect(),
         togglePopover: (name: string) => this.togglePopover(name),
+        voicePress: () => this.padVoice.press(),
+        voiceRelease: () => this.padVoice.release(),
+        voiceCancel: () => this.padVoice.cancel(),
+        runAction: (actionId: string) => this.remoteControl?.runAction(actionId),
+        loadPosition: (orientation: string) => this.loadStringPref(HUD_POSITION_KEY_PREFIX + orientation),
+        savePosition: (orientation: string, value: string) =>
+          this.savePref(HUD_POSITION_KEY_PREFIX + orientation, value),
         toggleMicLock: () => this.toggleMicLock(),
         toggleDownlinkAudio: () => this.toggleDownlinkAudio(),
         togglePrivacyCurtain: () => this.togglePrivacyCurtain(),
@@ -2173,42 +2356,17 @@ struct Index {
         sendKey: (code: string, modifiers: string[]) => this.client?.sendKey(code, modifiers)
       })
 
-      // Remote voice push-to-talk HUD pill (non-blocking, visible while holding G9N9N voice key)
-      if (this.remoteVoiceStatus.isSpeaking) {
+      // Voice session pill (non-blocking), shared by the on-screen voice key and the G9N9N remote
+      if (this.remoteVoiceStatus.isSpeaking || this.padVoiceState !== 'idle') {
         Stack({ alignContent: Alignment.Top }) {
-          Column({ space: 6 }) {
-            Row({ space: 8 }) {
-              Text(this.isConnected ? '🎙 遥控器语音 · 按住 Fn' : '🎙 遥控器语音 · 未连接 Mac')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.isConnected ? '#F8FAFC' : '#FBBF24')
-              Text(`${this.remoteVoiceStatus.durationSec.toFixed(1)}s`)
-                .fontSize(12)
-                .fontColor('#94A3B8')
-                .fontFamily('monospace')
-            }
-            Stack({ alignContent: Alignment.Start }) {
-              Row()
-                .width(180)
-                .height(6)
-                .backgroundColor('#1E293B')
-                .borderRadius(3)
-              Row()
-                .width(Math.max(8, Math.round(180 * Math.max(0, Math.min(100, this.remoteVoiceStatus.levelPercent)) / 100)))
-                .height(6)
-                .backgroundColor(this.remoteVoiceStatus.levelPercent > 75 ? '#EF4444' : '#22C55E')
-                .borderRadius(3)
-            }
-            .width(180)
-            .height(6)
-          }
-          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-          .backgroundColor('#E60F172A')
-          .border({ width: 1, color: this.isConnected ? '#EF4444' : '#F59E0B' })
-          .borderRadius(12)
-          .shadow({ radius: 16, color: '#00000099', offsetX: 0, offsetY: 4 })
+          VoicePill({
+            title: this.voicePillTitle(),
+            warning: !this.isConnected,
+            levelPercent: this.remoteVoiceStatus.isSpeaking ? this.remoteVoiceStatus.levelPercent : this.padVoiceLevel,
+            durationSec: this.remoteVoiceStatus.isSpeaking ? this.remoteVoiceStatus.durationSec : this.padVoiceSeconds
+          })
         }
-        .padding({ top: 18, left: 16, right: 16 })
+        .padding({ top: this.isPortraitViewport() ? 18 : 64, left: 16, right: 16 })
         .width('100%')
         .hitTestBehavior(HitTestMode.None)
       }

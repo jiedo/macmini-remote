@@ -29,6 +29,8 @@ export struct InputSettings {
   @Prop remoteVoiceEnabled: boolean = true;
   @Prop remoteVoiceGainDb: number = 6;
   @Prop remoteVoiceStatus: RemoteVoiceStatus = createInitialRemoteVoiceStatus();
+  @Prop hudCustomKeys: string[];
+  @Require onUpdateHudKey: (slot: number, actionId: string) => void = () => {};
   @Require syncStreamConfig: () => void = () => {};
   @Require closeOverlays: () => void = () => {};
   @Require dismissKeyboard: () => void = () => {};
@@ -42,6 +44,7 @@ export struct InputSettings {
   @State private unlockPasswordDraft: string = '';
   @State private showMappingEditor: boolean = false;
   @State private editingButtonId: string = '';
+  @State private editingHudSlot: number = -1;
 
   aboutToAppear(): void {
     this.unlockPasswordDraft = this.unlockPassword;
@@ -140,8 +143,63 @@ export struct InputSettings {
     return '#94A3B8';
   }
 
+  @Builder
+  HudKeyEditor() {
+    Row() {
+      Text('浮窗自定义键')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#F8FAFC')
+      Blank()
+      Text(this.editingHudSlot >= 0 ? '选择动作' : '点按修改')
+        .fontSize(11)
+        .fontColor('#94A3B8')
+    }
+    .width('100%')
+
+    Row({ space: 8 }) {
+      ForEach(this.hudCustomKeys, (actionId: string, index: number) => {
+        Button(getRemoteActionById(actionId).shortLabel, { type: ButtonType.Normal })
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(14)
+          .backgroundColor(this.editingHudSlot === index ? '#0284C7' : '#1E293B')
+          .fontColor('#F8FAFC')
+          .borderRadius(8)
+          .onClick(() => {
+            this.editingHudSlot = this.editingHudSlot === index ? -1 : index;
+          })
+      }, (actionId: string, index: number) => `${index}_${actionId}`)
+    }
+    .width('100%')
+
+    if (this.editingHudSlot >= 0) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(REMOTE_ACTION_CATALOG, (act: RemoteActionSpec) => {
+          Text(act.label)
+            .fontSize(12)
+            .fontColor(this.hudCustomKeys[this.editingHudSlot] === act.id ? '#FFFFFF' : '#CBD5E1')
+            .padding({ left: 10, right: 10, top: 9, bottom: 9 })
+            .margin({ right: 6, bottom: 6 })
+            .backgroundColor(this.hudCustomKeys[this.editingHudSlot] === act.id ? '#2563EB' : '#1E293B')
+            .borderRadius(8)
+            .onClick(() => {
+              const slot = this.editingHudSlot;
+              this.editingHudSlot = -1;
+              this.onUpdateHudKey(slot, act.id);
+            })
+        }, (act: RemoteActionSpec) => `hud_${act.id}`)
+      }
+      .width('100%')
+    }
+
+    Divider().color('#1E293B')
+  }
+
   build() {
     Column({ space: 10 }) {
+      this.HudKeyEditor()
+
       Text('鼠标与键盘')
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
@@ -454,7 +512,7 @@ export struct InputSettings {
       }
       .width('100%')
 
-      Text('点击浮窗 🔓 按钮时，自动输入已保存的密码并回车解锁')
+      Text('点击浮窗「更多 → 解锁」时，自动输入已保存的密码并回车解锁')
         .fontSize(11)
         .fontColor('#94A3B8')
         .width('100%')
