@@ -75,6 +75,9 @@ struct StreamSettings: Equatable, Codable {
     var fps: Int = 5
     var quality: Double = 0.25
     var showsCursor: Bool = true
+    /// Lets the server raise the frame rate above `fps` while input is arriving.
+    /// Optional so settings saved before this field existed still decode.
+    var adaptiveFps: Bool?
 }
 
 struct H264VideoPacket {

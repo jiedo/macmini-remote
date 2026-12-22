@@ -117,7 +117,8 @@ final class RemoteClient {
             "width": settings.width,
             "fps": settings.fps,
             "quality": settings.quality,
-            "showsCursor": settings.showsCursor
+            "showsCursor": settings.showsCursor,
+            "adaptiveFps": settings.adaptiveFps ?? false
         ])
     }
 

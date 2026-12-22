@@ -18,7 +18,7 @@ final class H264SampleBufferBuilder {
     private var sps: Data?
     private var pps: Data?
     private var formatDescription: CMVideoFormatDescription?
-    private var needsKeyFrame: Bool = true
+    private(set) var needsKeyFrame: Bool = true
     private var frameIndex: Int64 = 0
 
     func reset() {
@@ -243,9 +243,11 @@ private final class H264HardwareDecoder {
 
     func decode(annexBData: Data, isKeyFrame: Bool) -> (pixelBuffer: CVPixelBuffer?, needsKeyFrame: Bool) {
         guard let sample = builder.buildSample(from: annexBData, isKeyFrame: isKeyFrame) else {
-            return (nil, false)
+            // Delta frames are unusable until the next IDR: keep asking instead of stalling silently.
+            return (nil, builder.needsKeyFrame)
         }
         guard let activeSession = ensureSession(formatDescription: sample.formatDescription) else {
+            reset()
             return (nil, true)
         }
 
@@ -308,6 +310,71 @@ private final class H264HardwareDecoder {
             session = nil
         }
     }
+}
+
+/// Rate-limits keyframe requests for one display. A request inside the quiet period is deferred, not dropped:
+/// on a static screen no later frame would arrive to trigger it again. The period doubles while requests go
+/// unanswered so a decoder that keeps failing cannot flood the link with IDR frames. Main thread only.
+final class KeyFrameRequester {
+    private static let minInterval: TimeInterval = 0.5
+    private static let maxInterval: TimeInterval = 4.0
+
+    private let send: () -> Void
+    private var lastSentAt: TimeInterval?
+    private var interval = KeyFrameRequester.minInterval
+    private var pending: DispatchWorkItem?
+
+    init(send: @escaping () -> Void) {
+        self.send = send
+    }
+
+    func request() {
+        guard pending == nil else { return }
+        let wait = lastSentAt.map { $0 + interval - Self.now } ?? 0
+        guard wait > 0 else {
+            sendNow()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.pending = nil
+            self?.sendNow()
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    /// A keyframe was decoded: the pending request, if any, is satisfied.
+    func satisfied() {
+        cancelPending()
+        // Keep the backoff if decoding breaks again right after this keyframe; relax it once it has held.
+        if let last = lastSentAt, Self.now - last > Self.maxInterval {
+            interval = Self.minInterval
+        }
+    }
+
+    func reset() {
+        cancelPending()
+        lastSentAt = nil
+        interval = Self.minInterval
+    }
+
+    private func sendNow() {
+        let now = Self.now
+        if let last = lastSentAt, now - last <= Self.maxInterval * 2 {
+            interval = min(interval * 2, Self.maxInterval)
+        } else {
+            interval = Self.minInterval
+        }
+        lastSentAt = now
+        send()
+    }
+
+    private func cancelPending() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 }
 
 /// Shared Metal device, command queue, and BT.709 NV12 -> sRGB render pipeline.
@@ -417,7 +484,13 @@ final class DisplayVideoLayerController {
     private var currentClippedRect: CGRect = .zero
     private var backingScale: CGFloat = 2.0
 
+    /// Already rate-limited; safe to forward straight to the server.
     var onRequestKeyFrame: (() -> Void)?
+    private lazy var keyFrameRequester = KeyFrameRequester { [weak self] in
+        self?.onRequestKeyFrame?()
+    }
+
+    var hasFrame: Bool { fullPixelBuffer != nil }
 
     init() {
         containerLayer = CALayer()
@@ -496,8 +569,7 @@ final class DisplayVideoLayerController {
         roiVisible = false
         activeRoiRect = .zero
         pendingRoiRect = .zero
-        fullDecoder.reset()
-        roiDecoder.reset()
+        resetDecoders()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
@@ -507,16 +579,28 @@ final class DisplayVideoLayerController {
         CATransaction.commit()
     }
 
+    /// Drops decoder state but keeps the last picture on screen (link lost, waiting to reconnect).
+    func resetDecoders() {
+        fullDecoder.reset()
+        roiDecoder.reset()
+        keyFrameRequester.reset()
+    }
+
     private func enqueueFull(_ packet: H264VideoPacket) {
         let result = fullDecoder.decode(annexBData: packet.annexBData, isKeyFrame: packet.isKeyFrame)
         if result.needsKeyFrame {
-            onRequestKeyFrame?()
+            keyFrameRequester.request()
             return
         }
         guard let pixelBuffer = result.pixelBuffer else {
             return
         }
+        if packet.isKeyFrame {
+            keyFrameRequester.satisfied()
+        }
         fullPixelBuffer = pixelBuffer
+        // The server streams either the full screen or one ROI per display, so a full frame outdates the ROI.
+        roiVisible = false
         render()
     }
 
@@ -530,11 +614,14 @@ final class DisplayVideoLayerController {
 
         let result = roiDecoder.decode(annexBData: packet.annexBData, isKeyFrame: packet.isKeyFrame)
         if result.needsKeyFrame {
-            onRequestKeyFrame?()
+            keyFrameRequester.request()
             return
         }
         guard let pixelBuffer = result.pixelBuffer else {
             return
+        }
+        if packet.isKeyFrame {
+            keyFrameRequester.satisfied()
         }
 
         roiPixelBuffer = pixelBuffer
