@@ -283,7 +283,7 @@ private struct ConnectionSettingsPage: View {
     var body: some View {
         Form {
             Section {
-                Toggle("自动开启隐私幕布", isOn: $model.preferences.autoPrivacyCurtainOnConnect)
+                Toggle("SSH 连接时自动开启隐私幕布", isOn: $model.preferences.autoPrivacyCurtainOnConnect)
                 Toggle("自动切换 Mac 分辨率", isOn: $model.preferences.autoDisplayProfileOnConnect)
             } header: {
                 Text("连接时")

@@ -26,6 +26,9 @@ final class RemoteServer {
     let displayProfile = DisplayProfileController()
     private let displayWakeController = DisplayWakeController()
     private var wakeRecoveryWorkItem: DispatchWorkItem?
+    private var disconnectLockWorkItem: DispatchWorkItem?
+    private var curtainTeardownAfterLockWorkItem: DispatchWorkItem?
+    private static let disconnectLockDelaySeconds: TimeInterval = 10.0
     private var lastSentDisplaySignature: String = ""
     private var activeDisplayProfileTransitions: Int = 0
     private var pendingStreamConfigSync = false
@@ -50,12 +53,13 @@ final class RemoteServer {
     var onStateChange: ((_ running: Bool, _ clientConnected: Bool, _ statusText: String) -> Void)?
     var onUplinkActivity: (() -> Void)?
     var onStreamSettingsChange: ((_ width: Int, _ fps: Int, _ quality: Double) -> Void)?
-    var onPrivacyCurtainChange: ((Bool) -> Void)?
+    var onPrivacyCurtainChange: ((_ enabled: Bool, _ verified: Bool) -> Void)?
     var onAuthorizeKeyRequest: ((_ publicKey: String, _ device: String) -> Void)?
 
     private(set) var port: UInt16 = 8765
     private(set) var isRunning = false
     private(set) var isClientConnected = false
+    private(set) var isActiveClientSSH = false
     private(set) var activeDisplayIndex: Int = 0
     private(set) var connectedClientVersion: String? = nil
 
@@ -98,21 +102,90 @@ final class RemoteServer {
                 self.streamer.setExcludeSelfApp(excludeSelf, onApplied: onApplied)
             }
         }
-        privacyCurtain.onStateChange = { [weak self] enabled in
+        privacyCurtain.onStateChange = { [weak self] enabled, verified in
             guard let self else { return }
-            self.onPrivacyCurtainChange?(enabled)
+            self.onPrivacyCurtainChange?(enabled, verified)
             self.queue.async {
                 guard let conn = self.activeConnection, self.isClientConnected else { return }
                 self.sendJSON([
                     "type": "privacy_curtain_state",
-                    "enabled": enabled
+                    "enabled": enabled,
+                    "verified": verified
                 ], to: conn)
             }
         }
     }
 
     func setPrivacyCurtain(enabled: Bool) {
-        privacyCurtain.setEnabled(enabled)
+        privacyCurtain.setEnabled(enabled, forceRefresh: true)
+    }
+
+    /// SSH port-forwarding tunnels connect to this server via loopback (127.0.0.1 / ::1),
+    /// whereas direct office LAN clients connect from a non-loopback LAN IP.
+    private static func isLoopbackEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        switch endpoint {
+        case .hostPort(let host, _):
+            switch host {
+            case .ipv4(let addr):
+                let bytes = addr.rawValue
+                return bytes.count == 4 && bytes[0] == 127
+            case .ipv6(let addr):
+                let bytes = addr.rawValue
+                guard bytes.count == 16 else { return false }
+                let isIPv6Loopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isIPv4MappedLoopback = bytes.prefix(10).allSatisfy { $0 == 0 }
+                    && bytes[10] == 0xFF && bytes[11] == 0xFF
+                    && bytes[12] == 127
+                return isIPv6Loopback || isIPv4MappedLoopback
+            case .name(let name, _):
+                let lower = name.lowercased()
+                return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+            @unknown default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    private func cancelPendingDisconnectLock() -> Bool {
+        let hadPending = (disconnectLockWorkItem != nil || curtainTeardownAfterLockWorkItem != nil)
+        disconnectLockWorkItem?.cancel()
+        disconnectLockWorkItem = nil
+        curtainTeardownAfterLockWorkItem?.cancel()
+        curtainTeardownAfterLockWorkItem = nil
+        return hadPending
+    }
+
+    private func scheduleDisconnectLock(wasSSH: Bool) {
+        _ = cancelPendingDisconnectLock()
+        let delay = Self.disconnectLockDelaySeconds
+        ServerLogger.info("RemoteServer", "Client disconnected (ssh=\(wasSSH)); keeping privacy curtain and scheduling screen lock in \(Int(delay))s")
+        notifyState(status: "远端已断开，保持遮罩，\(Int(delay)) 秒后锁屏")
+
+        let lockItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.disconnectLockWorkItem = nil
+            guard !self.isClientConnected, self.activeConnection == nil else { return }
+
+            ServerLogger.info("RemoteServer", "Disconnect grace period (\(Int(delay))s) expired; locking screen before lifting curtain")
+            self.inputController.releaseAllInputs()
+            if !self.displayWakeController.lockScreen() {
+                self.inputController.pressKey(code: "q", modifiers: ["ctrl", "cmd"])
+            }
+
+            let teardownItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.curtainTeardownAfterLockWorkItem = nil
+                guard !self.isClientConnected, self.activeConnection == nil else { return }
+                self.privacyCurtain.setEnabled(false)
+                self.notifyState(status: "已自动锁屏，等待连接")
+            }
+            self.curtainTeardownAfterLockWorkItem = teardownItem
+            self.queue.asyncAfter(deadline: .now() + 0.5, execute: teardownItem)
+        }
+        disconnectLockWorkItem = lockItem
+        queue.asyncAfter(deadline: .now() + delay, execute: lockItem)
     }
 
     /// Reports the state of an offered SSH key to whichever client is connected; it ignores keys that are not its own.
@@ -252,6 +325,7 @@ final class RemoteServer {
         }
         wakeRecoveryWorkItem?.cancel()
         wakeRecoveryWorkItem = nil
+        _ = cancelPendingDisconnectLock()
         activeDisplayProfileTransitions = 0
         pendingStreamConfigSync = false
         streamer.setVideoPaused(false)
@@ -266,6 +340,7 @@ final class RemoteServer {
         listener = nil
         isRunning = false
         isClientConnected = false
+        isActiveClientSSH = false
         notifyState(status: "已停止")
     }
 
@@ -289,49 +364,70 @@ final class RemoteServer {
             guard let self else { return }
             switch state {
             case .ready:
+                let hadPendingDisconnectLock = self.cancelPendingDisconnectLock()
+                let isSSH = Self.isLoopbackEndpoint(conn.endpoint)
                 self.isClientConnected = true
+                self.isActiveClientSSH = isSSH
                 self.lastSentDisplaySignature = ""
                 self.displayWakeController.setPreventDisplaySleep(true)
                 self.displayWakeController.declareUserActivity(force: true)
-                ServerLogger.info("RemoteServer", "Client connected: \(conn.endpoint)")
-                self.notifyState(status: "MatePad 已连接")
+                if isSSH {
+                    // Server-enforced privacy curtain for SSH connections (and re-verify if reconnecting within grace window).
+                    self.privacyCurtain.setEnabled(true, forceRefresh: true)
+                    ServerLogger.info("RemoteServer", "SSH client connected: \(conn.endpoint) (curtain enforced, pendingLockCancelled=\(hadPendingDisconnectLock))")
+                    self.notifyState(status: "SSH 远端已连接（已开启遮罩）")
+                } else {
+                    // Direct office LAN connection: do not auto-enable curtain; clear any stale disconnect-grace curtain.
+                    if hadPendingDisconnectLock {
+                        self.privacyCurtain.setEnabled(false)
+                    }
+                    ServerLogger.info("RemoteServer", "LAN client connected: \(conn.endpoint)")
+                    self.notifyState(status: "内网客户端已连接")
+                }
                 self.sendHello(to: conn)
                 self.receiveLoop(on: conn)
             case .failed(let err):
                 ServerLogger.warn("RemoteServer", "Client connection failed (\(conn.endpoint)): \(err.localizedDescription)")
                 if self.activeConnection === conn {
-                    self.activeConnection = nil
-                    self.isClientConnected = false
-                    self.connectedClientVersion = nil
-                    self.wakeRecoveryWorkItem?.cancel()
-                    self.wakeRecoveryWorkItem = nil
-                    self.activeDisplayProfileTransitions = 0
-                    self.displayWakeController.release()
-                    self.resetClientSession()
-                    self.privacyCurtain.setEnabled(false)
-                    Task { await self.streamer.stop() }
-                    self.notifyState(status: "等待 MatePad 连接")
+                    self.handleActiveClientDisconnected()
                 }
             case .cancelled:
                 ServerLogger.info("RemoteServer", "Client disconnected (\(conn.endpoint))")
                 if self.activeConnection === conn {
-                    self.activeConnection = nil
-                    self.isClientConnected = false
-                    self.connectedClientVersion = nil
-                    self.wakeRecoveryWorkItem?.cancel()
-                    self.wakeRecoveryWorkItem = nil
-                    self.activeDisplayProfileTransitions = 0
-                    self.displayWakeController.release()
-                    self.resetClientSession()
-                    self.privacyCurtain.setEnabled(false)
-                    Task { await self.streamer.stop() }
-                    self.notifyState(status: "等待 MatePad 连接")
+                    self.handleActiveClientDisconnected()
                 }
             default:
                 break
             }
         }
         conn.start(queue: queue)
+    }
+
+    /// Handles teardown when the active client connection fails or closes. Runs on `queue`.
+    private func handleActiveClientDisconnected() {
+        let wasSSH = isActiveClientSSH
+        let shouldProtect = wasSSH || privacyCurtain.isEnabled
+        activeConnection = nil
+        isClientConnected = false
+        isActiveClientSSH = false
+        connectedClientVersion = nil
+        wakeRecoveryWorkItem?.cancel()
+        wakeRecoveryWorkItem = nil
+        activeDisplayProfileTransitions = 0
+        displayWakeController.release()
+        resetClientSession()
+        Task { await streamer.stop() }
+
+        if shouldProtect {
+            if wasSSH {
+                // Ensure the physical curtain remains active & verified during the 10s reconnect grace window.
+                privacyCurtain.setEnabled(true, forceRefresh: true)
+            }
+            scheduleDisconnectLock(wasSSH: wasSSH)
+        } else {
+            privacyCurtain.setEnabled(false)
+            notifyState(status: "等待连接")
+        }
     }
 
     /// Clears everything negotiated by or held for the current client. Runs on `queue`.
@@ -570,7 +666,7 @@ final class RemoteServer {
 
         case "set_privacy_curtain":
             let enabled = json["enabled"] as? Bool ?? false
-            privacyCurtain.setEnabled(enabled)
+            privacyCurtain.setEnabled(enabled, forceRefresh: true)
 
         case "apply_display_profile":
             let profile = json["profile"] as? String ?? "remote_mirrored_720p"
@@ -732,7 +828,9 @@ final class RemoteServer {
             "blackholeName": audioRouter.activeDevice?.name ?? "未检测到 BlackHole",
             "accessibilityGranted": InputController.isAccessibilityGranted(prompt: false),
             "screenRecordingGranted": ScreenAudioStreamer.hasScreenRecordingPermission(),
-            "privacyCurtain": privacyCurtain.isEnabled
+            "privacyCurtain": privacyCurtain.isEnabled,
+            "privacyCurtainVerified": privacyCurtain.isVerified,
+            "isSSHConnection": isActiveClientSSH
         ]
         sendJSON(payload, to: conn)
     }

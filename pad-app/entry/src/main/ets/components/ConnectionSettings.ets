@@ -448,7 +448,7 @@ export struct ConnectionSettings {
           .borderRadius(8)
       }
 
-      Button(this.autoPrivacyCurtainOnConnect ? '连接时自动开启遮罩: 开' : '连接时自动开启遮罩: 关')
+      Button(this.autoPrivacyCurtainOnConnect ? 'SSH 连接时自动开启遮罩: 开' : 'SSH 连接时自动开启遮罩: 关')
         .width('100%')
         .height(34)
         .fontSize(12)

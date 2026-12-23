@@ -49,7 +49,10 @@ export interface ServerHelloMessage {
   accessibilityGranted?: boolean;
   screenRecordingGranted?: boolean;
   privacyCurtain?: boolean;
+  privacyCurtainVerified?: boolean;
+  isSSHConnection?: boolean;
   enabled?: boolean;
+  verified?: boolean;
   ok?: boolean;
   profile?: string;
   message?: string;

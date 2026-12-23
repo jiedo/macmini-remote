@@ -165,8 +165,8 @@ final class AppViewModel: ObservableObject {
             DispatchQueue.main.async { self?.handleHello(hello) }
         }
 
-        client.onPrivacyCurtainState = { [weak self] enabled in
-            DispatchQueue.main.async { self?.privacyCurtainEnabled = enabled }
+        client.onPrivacyCurtainState = { [weak self] enabled, verified in
+            DispatchQueue.main.async { self?.privacyCurtainEnabled = enabled && verified }
         }
 
         client.onDisplayProfileState = { [weak self] ok, message in
@@ -300,24 +300,24 @@ final class AppViewModel: ObservableObject {
 
         let resume = sessionResume
         sessionResume = nil
+        let serverCurtainVerified = hello.privacyCurtain && hello.privacyCurtainVerified
+        let isSshSession = (activeProfile?.ssh != nil) || hello.isSSHConnection
+        privacyCurtainEnabled = serverCurtainVerified
         if let resume {
-            // The server lifts the curtain when a link drops; the session is the same, so put it back.
-            privacyCurtainEnabled = resume.privacyCurtain
-            if resume.privacyCurtain != hello.privacyCurtain {
-                client.sendPrivacyCurtain(enabled: resume.privacyCurtain)
+            if resume.privacyCurtain && !serverCurtainVerified {
+                client.sendPrivacyCurtain(enabled: true)
+            } else if !resume.privacyCurtain && !isSshSession && hello.privacyCurtain {
+                client.sendPrivacyCurtain(enabled: false)
             }
             if resume.downlinkAudio && !downlinkAudioEnabled {
                 downlinkAudioEnabled = true
                 audioEngine.startDownlinkPlayback()
             }
-        } else if preferences.autoPrivacyCurtainOnConnect && !hasAppliedAutoPrivacyCurtainForSession {
+        } else if isSshSession && preferences.autoPrivacyCurtainOnConnect && !hasAppliedAutoPrivacyCurtainForSession {
             hasAppliedAutoPrivacyCurtainForSession = true
-            privacyCurtainEnabled = true
-            if !hello.privacyCurtain {
+            if !serverCurtainVerified {
                 client.sendPrivacyCurtain(enabled: true)
             }
-        } else {
-            privacyCurtainEnabled = hello.privacyCurtain
         }
 
         var targetProfile: RemoteDisplayProfile?
@@ -866,7 +866,7 @@ final class AppViewModel: ObservableObject {
 
     func togglePrivacyCurtain() {
         let next = !privacyCurtainEnabled
-        privacyCurtainEnabled = next
+        // Wait for server-verified privacy_curtain_state instead of optimistically flipping local state.
         client.sendPrivacyCurtain(enabled: next)
     }
 

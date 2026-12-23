@@ -125,14 +125,13 @@ final class AppViewModel: ObservableObject {
                 self.serverInfo = hello
                 self.activeDisplayProfile = Self.inferDisplayProfile(from: hello)
 
-                if self.autoPrivacyCurtainOnConnect && !self.hasAppliedAutoPrivacyCurtainForSession {
+                let serverCurtainVerified = hello.privacyCurtain && hello.privacyCurtainVerified
+                self.privacyCurtainEnabled = serverCurtainVerified
+                if hello.isSSHConnection && self.autoPrivacyCurtainOnConnect && !self.hasAppliedAutoPrivacyCurtainForSession {
                     self.hasAppliedAutoPrivacyCurtainForSession = true
-                    self.privacyCurtainEnabled = true
-                    if !hello.privacyCurtain {
+                    if !serverCurtainVerified {
                         self.client.sendPrivacyCurtain(enabled: true)
                     }
-                } else {
-                    self.privacyCurtainEnabled = hello.privacyCurtain
                 }
 
                 if self.autoDisplayProfileOnConnect && !self.hasAppliedAutoDisplayProfileForSession {
@@ -172,9 +171,9 @@ final class AppViewModel: ObservableObject {
             }
         }
 
-        client.onPrivacyCurtainState = { [weak self] enabled in
+        client.onPrivacyCurtainState = { [weak self] enabled, verified in
             DispatchQueue.main.async {
-                self?.privacyCurtainEnabled = enabled
+                self?.privacyCurtainEnabled = enabled && verified
             }
         }
 
@@ -577,7 +576,6 @@ final class AppViewModel: ObservableObject {
 
     func togglePrivacyCurtain() {
         let next = !privacyCurtainEnabled
-        privacyCurtainEnabled = next
         client.sendPrivacyCurtain(enabled: next)
     }
 

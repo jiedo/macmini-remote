@@ -50,7 +50,7 @@ export interface RemoteClientCallbacks {
   onConnected: () => void;
   onDisconnected: (reason: string) => void;
   onHello: (info: ServerHelloMessage) => void;
-  onPrivacyCurtainChange?: (enabled: boolean) => void;
+  onPrivacyCurtainChange?: (enabled: boolean, verified: boolean) => void;
   onDisplayProfileState?: (ok: boolean, message: string) => void;
   onVersionMismatch?: (message: string) => void;
   /** Another client took over the server; reconnecting would only steal the session back. */
@@ -361,7 +361,7 @@ export class RemoteClient {
         this.callbacks.onHello(msg);
       } else if (msg.type === 'privacy_curtain_state') {
         if (this.callbacks.onPrivacyCurtainChange !== undefined) {
-          this.callbacks.onPrivacyCurtainChange(msg.enabled === true);
+          this.callbacks.onPrivacyCurtainChange(msg.enabled === true, msg.verified === true);
         }
       } else if (msg.type === 'display_profile_state') {
         if (this.callbacks.onDisplayProfileState !== undefined) {

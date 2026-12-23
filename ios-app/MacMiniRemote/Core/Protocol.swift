@@ -48,6 +48,8 @@ struct ServerHelloInfo {
     let accessibilityGranted: Bool
     let screenRecordingGranted: Bool
     let privacyCurtain: Bool
+    let privacyCurtainVerified: Bool
+    let isSSHConnection: Bool
 
     var desktopBounds: CGRect {
         CGRect(

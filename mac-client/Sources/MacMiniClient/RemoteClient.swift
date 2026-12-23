@@ -26,7 +26,7 @@ final class RemoteClient {
 
     var onStateChange: ((ConnectionState) -> Void)?
     var onHello: ((ServerHelloInfo) -> Void)?
-    var onPrivacyCurtainState: ((Bool) -> Void)?
+    var onPrivacyCurtainState: ((Bool, Bool) -> Void)?
     var onDisplayProfileState: ((Bool, String) -> Void)?
     var onVersionMismatch: ((String) -> Void)?
     /// Another client took over the server; reconnecting would only steal the session back.
@@ -340,13 +340,16 @@ final class RemoteClient {
                 blackholeName: json["blackholeName"] as? String ?? "未检测到 BlackHole",
                 accessibilityGranted: json["accessibilityGranted"] as? Bool ?? false,
                 screenRecordingGranted: json["screenRecordingGranted"] as? Bool ?? false,
-                privacyCurtain: json["privacyCurtain"] as? Bool ?? false
+                privacyCurtain: json["privacyCurtain"] as? Bool ?? false,
+                privacyCurtainVerified: json["privacyCurtainVerified"] as? Bool ?? false,
+                isSSHConnection: json["isSSHConnection"] as? Bool ?? false
             )
             onHello?(hello)
 
         case "privacy_curtain_state":
             let enabled = json["enabled"] as? Bool ?? false
-            onPrivacyCurtainState?(enabled)
+            let verified = json["verified"] as? Bool ?? false
+            onPrivacyCurtainState?(enabled, verified)
 
         case "display_profile_state":
             let ok = json["ok"] as? Bool ?? false

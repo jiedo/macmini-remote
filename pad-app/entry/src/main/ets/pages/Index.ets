@@ -475,8 +475,8 @@ struct Index {
       onDisconnected: (reason: string) => {
         this.handleLinkLost(reason, false);
       },
-      onPrivacyCurtainChange: (enabled: boolean) => {
-        this.privacyCurtainOn = enabled;
+      onPrivacyCurtainChange: (enabled: boolean, verified: boolean) => {
+        this.privacyCurtainOn = enabled && verified;
       },
       onDisplayProfileState: (ok: boolean, message: string) => {
         if (!ok) {
@@ -499,20 +499,18 @@ struct Index {
         this.hostName = info.host ?? 'Mac mini';
         const resume = this.sessionResume;
         this.sessionResume = null;
-        if (this.autoPrivacyCurtainOnConnect && !this.hasAppliedAutoPrivacyCurtainForSession) {
+        const serverCurtainVerified = info.privacyCurtain === true && info.privacyCurtainVerified === true;
+        const isSshSession = this.connectionMode === 'ssh' || info.isSSHConnection === true;
+        this.privacyCurtainOn = serverCurtainVerified;
+        if (isSshSession && this.autoPrivacyCurtainOnConnect && !this.hasAppliedAutoPrivacyCurtainForSession) {
           this.hasAppliedAutoPrivacyCurtainForSession = true;
-          this.privacyCurtainOn = true;
-          if (info.privacyCurtain !== true) {
+          if (!serverCurtainVerified) {
             this.client?.sendSetPrivacyCurtain(true);
           }
         } else if (resume !== null && resume.privacyCurtain) {
-          // The server lifts the curtain when a link drops; the session is the same, so put it back.
-          this.privacyCurtainOn = true;
-          if (info.privacyCurtain !== true) {
+          if (!serverCurtainVerified) {
             this.client?.sendSetPrivacyCurtain(true);
           }
-        } else {
-          this.privacyCurtainOn = info.privacyCurtain === true;
         }
         if (this.autoDisplayProfileOnConnect && !this.hasAppliedAutoDisplayProfileForSession) {
           this.hasAppliedAutoDisplayProfileForSession = true;
@@ -1778,7 +1776,7 @@ struct Index {
       return;
     }
     const next = !this.privacyCurtainOn;
-    this.privacyCurtainOn = next;
+    // Wait for server-verified privacy_curtain_state instead of optimistically claiming the display is masked.
     this.client?.sendSetPrivacyCurtain(next);
   }
 
