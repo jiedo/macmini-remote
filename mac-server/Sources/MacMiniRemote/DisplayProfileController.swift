@@ -114,7 +114,7 @@ final class DisplayProfileController {
                 ) else { return (false, "已取消") }
             }
             fitFocusedWindow(.leftHalf, on: dell.id)
-            print("[DisplayProfile] Already in remote 1280x720 HiDPI mirrored mode; skipping.")
+            ServerLogger.info("DisplayProfile", "Already in remote 1280x720 HiDPI mirrored mode; skipping.")
             return (true, "显示器已是远程 1280×720 镜像模式")
         }
 
@@ -177,7 +177,7 @@ final class DisplayProfileController {
         if let mode = targetMode {
             CGConfigureDisplayWithDisplayMode(config, dell.id, mode, nil)
         } else {
-            print("[DisplayProfile] Warning: 1280x720 HiDPI mode not found for display \(dell.id)")
+            ServerLogger.warn("DisplayProfile", "1280x720 HiDPI mode not found for display \(dell.id)")
         }
 
         let err = CGCompleteDisplayConfiguration(config, .permanently)
@@ -212,7 +212,7 @@ final class DisplayProfileController {
             generation: generation
         ) else { return (false, "已取消") }
         fitFocusedWindow(.leftHalf, on: dell.id)
-        print("[DisplayProfile] Applied remote mode: Dell(\(dell.name)) 0° 1280x720 HiDPI + \(others.count) mirrored.")
+        ServerLogger.info("DisplayProfile", "Applied remote mode: Dell(\(dell.name)) 0° 1280x720 HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 1280×720 横屏镜像")
     }
 
@@ -262,7 +262,7 @@ final class DisplayProfileController {
                 ) else { return (false, "已取消") }
             }
             fitFocusedWindow(.maximize, on: dell.id)
-            print("[DisplayProfile] Already in remote \(resolution.label) HiDPI portrait mirrored mode; skipping.")
+            ServerLogger.info("DisplayProfile", "Already in remote \(resolution.label) HiDPI portrait mirrored mode; skipping.")
             return (true, "显示器已是远程 \(resolution.label) 竖屏镜像")
         }
 
@@ -331,7 +331,7 @@ final class DisplayProfileController {
         if let mode = targetMode {
             CGConfigureDisplayWithDisplayMode(config, dell.id, mode, nil)
         } else {
-            print("[DisplayProfile] Warning: \(resolution.label) HiDPI portrait mode not found for display \(dell.id)")
+            ServerLogger.warn("DisplayProfile", "\(resolution.label) HiDPI portrait mode not found for display \(dell.id)")
         }
 
         let err = CGCompleteDisplayConfiguration(config, .permanently)
@@ -361,7 +361,7 @@ final class DisplayProfileController {
             generation: generation
         ) else { return (false, "已取消") }
         fitFocusedWindow(.maximize, on: dell.id)
-        print("[DisplayProfile] Applied remote portrait mode: Dell(\(dell.name)) 90° \(resolution.label) HiDPI + \(others.count) mirrored.")
+        ServerLogger.info("DisplayProfile", "Applied remote portrait mode: Dell(\(dell.name)) 90° \(resolution.label) HiDPI + \(others.count) mirrored.")
         return (true, "已切换为远程 \(resolution.label) 竖屏镜像")
     }
 
@@ -684,10 +684,10 @@ final class DisplayProfileController {
             let pinning = (getErr == 0 && currentPinning > 0) ? currentPinning : 2
             let setErr = setFn(target.rawValue, pinning)
             if setErr == 0 {
-                print("[DisplayProfile] Set Dock orientation -> \(target.defaultsValue)")
+                ServerLogger.info("DisplayProfile", "Set Dock orientation -> \(target.defaultsValue)")
                 return true
             }
-            print("[DisplayProfile] CoreDockSetOrientationAndPinning failed (OSStatus \(setErr)); falling back to defaults.")
+            ServerLogger.warn("DisplayProfile", "CoreDockSetOrientationAndPinning failed (OSStatus \(setErr)); falling back to defaults.")
         }
 
         // Fallback: update com.apple.dock preference and restart Dock
@@ -702,7 +702,7 @@ final class DisplayProfileController {
         killProc.arguments = ["Dock"]
         try? killProc.run()
         killProc.waitUntilExit()
-        print("[DisplayProfile] Set Dock orientation via defaults -> \(target.defaultsValue)")
+        ServerLogger.info("DisplayProfile", "Set Dock orientation via defaults -> \(target.defaultsValue)")
         return true
     }
 
@@ -715,7 +715,7 @@ final class DisplayProfileController {
 
     private func fitFocusedWindow(_ mode: WindowLayoutMode, on displayID: CGDirectDisplayID) {
         guard AXIsProcessTrusted() else {
-            print("[DisplayProfile] Accessibility not granted; skipping focused window fit.")
+            ServerLogger.warn("DisplayProfile", "Accessibility not granted; skipping focused window fit.")
             return
         }
 
@@ -774,7 +774,7 @@ final class DisplayProfileController {
         AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, posVal)
         AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeVal)
 
-        print("[DisplayProfile] Fitted focused window (\(app.localizedName ?? "unknown")) -> \(mode.rawValue) \(Int(targetRect.origin.x)),\(Int(targetRect.origin.y)) \(Int(targetRect.width))x\(Int(targetRect.height))")
+        ServerLogger.info("DisplayProfile", "Fitted focused window (\(app.localizedName ?? "unknown")) -> \(mode.rawValue) \(Int(targetRect.origin.x)),\(Int(targetRect.origin.y)) \(Int(targetRect.width))x\(Int(targetRect.height))")
     }
 
     private func resolveFocusedWindow(for appElement: AXUIElement) -> AXUIElement? {
@@ -840,7 +840,7 @@ final class DisplayProfileController {
             monitorPanelLoaded = true
             return true
         }
-        print("[DisplayProfile] Failed to load MonitorPanel.framework")
+        ServerLogger.warn("DisplayProfile", "Failed to load MonitorPanel.framework")
         return false
     }
 
@@ -880,7 +880,7 @@ final class DisplayProfileController {
     private func setOrientationIfNeeded(displayID: CGDirectDisplayID, degrees: Int32) -> Bool {
         guard let mgr = createMPDisplayMgr(),
               let disp = findMPDisplay(manager: mgr, displayID: displayID) else {
-            print("[DisplayProfile] MPDisplay not found for displayID \(displayID)")
+            ServerLogger.warn("DisplayProfile", "MPDisplay not found for displayID \(displayID)")
             return false
         }
 
@@ -899,7 +899,7 @@ final class DisplayProfileController {
             typealias CanFn = @convention(c) (AnyObject, Selector) -> Bool
             let canFn = unsafeBitCast(method_getImplementation(canMethod), to: CanFn.self)
             if !canFn(disp, canSel) {
-                print("[DisplayProfile] Display \(displayID) reports canChangeOrientation == false")
+                ServerLogger.warn("DisplayProfile", "Display \(displayID) reports canChangeOrientation == false")
                 return false
             }
         }
@@ -911,7 +911,7 @@ final class DisplayProfileController {
         typealias SetFn = @convention(c) (AnyObject, Selector, Int32) -> Void
         let setFn = unsafeBitCast(method_getImplementation(setMethod), to: SetFn.self)
         setFn(disp, setSel, degrees)
-        print("[DisplayProfile] Set display \(displayID) orientation -> \(degrees)°")
+        ServerLogger.info("DisplayProfile", "Set display \(displayID) orientation -> \(degrees)°")
         return true
     }
 

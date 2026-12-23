@@ -79,6 +79,7 @@ final class RemoteServer {
         }
         streamer.onError = { [weak self] message in
             guard let self else { return }
+            ServerLogger.error("RemoteServer", "Streamer error: \(message)")
             self.notifyState(status: message)
         }
         displayWakeController.onDisplayDidWake = { [weak self] in
@@ -150,6 +151,7 @@ final class RemoteServer {
                 let topologyChanged = (signature != self.lastSentDisplaySignature)
 
                 if topologyChanged || forceRecoverStream {
+                    ServerLogger.info("RemoteServer", "Display wake/topology recovery (force=\(forceRecoverStream), topologyChanged=\(topologyChanged), signature=\(signature))")
                     self.sendHello(to: conn)
                 }
 
@@ -217,12 +219,15 @@ final class RemoteServer {
                 switch state {
                 case .ready:
                     self.isRunning = true
+                    ServerLogger.info("RemoteServer", "Listener ready on \(NetworkUtils.primaryIP):\(port)")
                     self.notifyState(status: "监听中 \(NetworkUtils.primaryIP):\(port)")
                 case .failed(let err):
                     self.isRunning = false
+                    ServerLogger.error("RemoteServer", "Listener failed on port \(port): \(err.localizedDescription)")
                     self.notifyState(status: "监听失败: \(err.localizedDescription)")
                 case .cancelled:
                     self.isRunning = false
+                    ServerLogger.info("RemoteServer", "Listener cancelled on port \(port)")
                     self.notifyState(status: "已停止")
                 default:
                     break
@@ -236,11 +241,15 @@ final class RemoteServer {
             newListener.start(queue: queue)
             listener = newListener
         } catch {
+            ServerLogger.error("RemoteServer", "Failed to start listener on port \(port): \(error.localizedDescription)")
             notifyState(status: "启动失败: \(error.localizedDescription)")
         }
     }
 
     func stop() {
+        if isRunning || listener != nil || activeConnection != nil {
+            ServerLogger.info("RemoteServer", "Stopping server on port \(port)")
+        }
         wakeRecoveryWorkItem?.cancel()
         wakeRecoveryWorkItem = nil
         activeDisplayProfileTransitions = 0
@@ -263,6 +272,7 @@ final class RemoteServer {
     private func acceptConnection(_ conn: NWConnection) {
         // Single active MatePad controller at a time
         if let previous = activeConnection {
+            ServerLogger.info("RemoteServer", "Replacing previous client \(previous.endpoint) with \(conn.endpoint)")
             // Tell a live client it was taken over so it does not auto-reconnect and steal the session back.
             sendJSON(["type": "session_replaced", "message": "已被其他设备接管"], to: previous)
             queue.asyncAfter(deadline: .now() + 0.15) {
@@ -283,10 +293,27 @@ final class RemoteServer {
                 self.lastSentDisplaySignature = ""
                 self.displayWakeController.setPreventDisplaySleep(true)
                 self.displayWakeController.declareUserActivity(force: true)
+                ServerLogger.info("RemoteServer", "Client connected: \(conn.endpoint)")
                 self.notifyState(status: "MatePad 已连接")
                 self.sendHello(to: conn)
                 self.receiveLoop(on: conn)
-            case .failed, .cancelled:
+            case .failed(let err):
+                ServerLogger.warn("RemoteServer", "Client connection failed (\(conn.endpoint)): \(err.localizedDescription)")
+                if self.activeConnection === conn {
+                    self.activeConnection = nil
+                    self.isClientConnected = false
+                    self.connectedClientVersion = nil
+                    self.wakeRecoveryWorkItem?.cancel()
+                    self.wakeRecoveryWorkItem = nil
+                    self.activeDisplayProfileTransitions = 0
+                    self.displayWakeController.release()
+                    self.resetClientSession()
+                    self.privacyCurtain.setEnabled(false)
+                    Task { await self.streamer.stop() }
+                    self.notifyState(status: "等待 MatePad 连接")
+                }
+            case .cancelled:
+                ServerLogger.info("RemoteServer", "Client disconnected (\(conn.endpoint))")
                 if self.activeConnection === conn {
                     self.activeConnection = nil
                     self.isClientConnected = false
@@ -361,7 +388,7 @@ final class RemoteServer {
             // A replaced connection lingers briefly to flush its goodbye; it must no longer control the Mac.
             guard self.activeConnection === conn else { return }
             if let error {
-                print("[RemoteServer] receive error: \(error)")
+                ServerLogger.warn("RemoteServer", "Receive error: \(error.localizedDescription)")
                 conn.cancel()
                 return
             }

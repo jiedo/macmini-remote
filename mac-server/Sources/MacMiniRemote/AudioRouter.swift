@@ -120,7 +120,7 @@ final class AudioRouter {
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             guard status == noErr else {
-                print("[AudioRouter] Failed to bind output device \(target.name): OSStatus \(status)")
+                ServerLogger.warn("AudioRouter", "Failed to bind output device \(target.name): OSStatus \(status)")
                 activeDevice = nil
                 return false
             }
@@ -134,10 +134,10 @@ final class AudioRouter {
                 playerNode.play()
                 isStarted = true
                 activeDevice = target
-                print("[AudioRouter] Routing uplink audio -> \(target.name) (id=\(target.id))")
+                ServerLogger.info("AudioRouter", "Routing uplink audio -> \(target.name) (id=\(target.id))")
                 return true
             } catch {
-                print("[AudioRouter] Failed to start AVAudioEngine: \(error)")
+                ServerLogger.error("AudioRouter", "Failed to start AVAudioEngine: \(error)")
                 activeDevice = nil
                 return false
             }

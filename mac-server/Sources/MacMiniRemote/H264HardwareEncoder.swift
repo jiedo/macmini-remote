@@ -16,21 +16,14 @@ final class H264HardwareEncoder {
         let roiRect: CGRect
     }
 
-    private final class FrameMeta {
-        let isRoi: Bool
-        let roiRect: CGRect
-        let forcedKeyFrame: Bool
-
-        init(isRoi: Bool, roiRect: CGRect, forcedKeyFrame: Bool) {
-            self.isRoi = isRoi
-            self.roiRect = roiRect
-            self.forcedKeyFrame = forcedKeyFrame
-        }
-    }
-
     var onEncodedFrame: ((EncodedFrame) -> Void)?
 
-    private let lock = NSLock()
+    /// Serializes VTCompressionSession create/encode/invalidate so `VTCompressionSessionEncodeFrame`
+    /// and `VTCompressionSessionInvalidate` never race on the same session.
+    /// Callbacks (`outputHandler`) never acquire `sessionLock`, preventing deadlocks with invalidate.
+    private let sessionLock = NSLock()
+    /// Protects lightweight encoder state accessed from both caller threads and VideoToolbox callbacks.
+    private let stateLock = NSLock()
     private var session: VTCompressionSession?
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
@@ -44,7 +37,7 @@ final class H264HardwareEncoder {
 
     /// True until a frame carrying the requested IDR has been submitted.
     var hasPendingKeyFrameRequest: Bool {
-        lock.withLock { forceKeyFrameNext }
+        stateLock.withLock { forceKeyFrameNext }
     }
 
     deinit {
@@ -53,22 +46,27 @@ final class H264HardwareEncoder {
 
     /// Request that the next encoded frame be an IDR keyframe (with inline SPS/PPS).
     func requestKeyFrame() {
-        lock.withLock {
+        stateLock.withLock {
             forceKeyFrameNext = true
         }
     }
 
     /// Tear down the current compression session.
     func invalidate() {
-        lock.lock()
+        sessionLock.lock()
+        invalidateLocked()
+        sessionLock.unlock()
+    }
+
+    private func invalidateLocked() {
         let oldSession = session
         session = nil
         configuredWidth = 0
         configuredHeight = 0
         configuredBitrate = 0
-        forceKeyFrameNext = true
-        lock.unlock()
-
+        stateLock.withLock {
+            forceKeyFrameNext = true
+        }
         if let oldSession {
             VTCompressionSessionInvalidate(oldSession)
         }
@@ -105,11 +103,13 @@ final class H264HardwareEncoder {
         let evenH = max(64, (height / 2) * 2)
         let bitrate = Self.targetBitrate(width: evenW, height: evenH, fps: fps, quality: quality, isRoi: isRoi)
 
-        guard let activeSession = ensureSession(width: evenW, height: evenH, fps: fps, bitrate: bitrate) else {
+        sessionLock.lock()
+        guard let activeSession = ensureSessionLocked(width: evenW, height: evenH, fps: fps, bitrate: bitrate) else {
+            sessionLock.unlock()
             return
         }
 
-        let needKey: Bool = lock.withLock {
+        let needKey: Bool = stateLock.withLock {
             let v = forceKeyFrameNext
             forceKeyFrameNext = false
             return v
@@ -125,7 +125,7 @@ final class H264HardwareEncoder {
 
         // Re-encoded frames are stamped "now", so a captured frame delivered right after one can carry an older PTS.
         // Keep the encoder timeline strictly increasing regardless of the source.
-        let pts: CMTime = lock.withLock {
+        let pts: CMTime = stateLock.withLock {
             var next = presentationTimeStamp.isNumeric
                 ? presentationTimeStamp
                 : CMClockGetTime(CMClockGetHostTimeClock())
@@ -136,27 +136,51 @@ final class H264HardwareEncoder {
             return next
         }
 
-        let meta = FrameMeta(isRoi: isRoi, roiRect: roiRect, forcedKeyFrame: needKey)
-        let metaRef = Unmanaged.passRetained(meta).toOpaque()
+        // Use block-based outputHandler so ARC owns per-frame metadata (isRoi/roiRect/needKey)
+        // and never double-frees when VideoToolbox fails or invalidates concurrently.
         let status = VTCompressionSessionEncodeFrame(
             activeSession,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: frameProps,
-            sourceFrameRefcon: metaRef,
             infoFlagsOut: nil
-        )
+        ) { [weak self] callbackStatus, _, sampleBuffer in
+            guard let self else { return }
+            guard callbackStatus == noErr,
+                  let sampleBuffer,
+                  CMSampleBufferDataIsReady(sampleBuffer) else {
+                if callbackStatus != noErr {
+                    ServerLogger.warn("H264Encoder", "Output callback failed: OSStatus \(callbackStatus) (isRoi=\(isRoi))")
+                }
+                if needKey {
+                    self.requestKeyFrame()
+                }
+                self.onFrameLost?()
+                return
+            }
+            self.handleEncodedSampleBuffer(
+                sampleBuffer,
+                isRoi: isRoi,
+                roiRect: roiRect
+            )
+        }
+
+        var encodeFailed = false
         if status != noErr {
-            Unmanaged<FrameMeta>.fromOpaque(metaRef).release()
+            ServerLogger.warn("H264Encoder", "VTCompressionSessionEncodeFrame failed: OSStatus \(status) (\(evenW)x\(evenH), isRoi=\(isRoi))")
             // Recreate session on next frame if encoder errored (e.g. sleep/wake)
-            invalidate()
+            invalidateLocked()
+            encodeFailed = true
+        }
+        sessionLock.unlock()
+
+        if encodeFailed {
             onFrameLost?()
         }
     }
 
-    private func ensureSession(width: Int, height: Int, fps: Int, bitrate: Int) -> VTCompressionSession? {
-        lock.lock()
+    private func ensureSessionLocked(width: Int, height: Int, fps: Int, bitrate: Int) -> VTCompressionSession? {
         if let existing = session,
            configuredWidth == width,
            configuredHeight == height {
@@ -167,14 +191,11 @@ final class H264HardwareEncoder {
                 configuredFPS = fps
                 applyDynamicRateProperties(to: existing, bitrate: bitrate, fps: fps)
             }
-            lock.unlock()
             return existing
         }
-        let oldSession = session
-        session = nil
-        lock.unlock()
 
-        if let oldSession {
+        if let oldSession = session {
+            session = nil
             VTCompressionSessionInvalidate(oldSession)
         }
 
@@ -183,7 +204,6 @@ final class H264HardwareEncoder {
         ]
 
         var newSession: VTCompressionSession?
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(width),
@@ -192,12 +212,13 @@ final class H264HardwareEncoder {
             encoderSpecification: encoderSpec as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
-            outputCallback: Self.compressionOutputCallback,
-            refcon: refcon,
+            outputCallback: nil,
+            refcon: nil,
             compressionSessionOut: &newSession
         )
 
         guard status == noErr, let created = newSession else {
+            ServerLogger.error("H264Encoder", "VTCompressionSessionCreate failed: OSStatus \(status) (\(width)x\(height))")
             return nil
         }
 
@@ -216,14 +237,15 @@ final class H264HardwareEncoder {
 
         VTCompressionSessionPrepareToEncodeFrames(created)
 
-        lock.lock()
         session = created
         configuredWidth = width
         configuredHeight = height
         configuredBitrate = bitrate
         configuredFPS = fps
-        forceKeyFrameNext = true
-        lock.unlock()
+        stateLock.withLock {
+            forceKeyFrameNext = true
+        }
+        ServerLogger.info("H264Encoder", "Created session \(width)x\(height) @ \(fps)fps, bitrate=\(bitrate / 1000)kbps")
 
         return created
     }
@@ -236,28 +258,6 @@ final class H264HardwareEncoder {
         let maxBytesPerSec = max(bitrate / 8 * 3, 220_000)
         let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)]
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
-    }
-
-    private static let compressionOutputCallback: VTCompressionOutputCallback = { refcon, sourceFrameRefcon, status, _, sampleBuffer in
-        let frameMeta: FrameMeta? = sourceFrameRefcon.map {
-            Unmanaged<FrameMeta>.fromOpaque($0).takeRetainedValue()
-        }
-        guard let refcon else { return }
-        let encoder = Unmanaged<H264HardwareEncoder>.fromOpaque(refcon).takeUnretainedValue()
-        guard status == noErr,
-              let sampleBuffer,
-              CMSampleBufferDataIsReady(sampleBuffer) else {
-            if frameMeta?.forcedKeyFrame == true {
-                encoder.requestKeyFrame()
-            }
-            encoder.onFrameLost?()
-            return
-        }
-        encoder.handleEncodedSampleBuffer(
-            sampleBuffer,
-            isRoi: frameMeta?.isRoi ?? false,
-            roiRect: frameMeta?.roiRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        )
     }
 
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, isRoi: Bool, roiRect: CGRect) {

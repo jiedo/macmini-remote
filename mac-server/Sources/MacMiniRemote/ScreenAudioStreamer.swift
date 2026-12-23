@@ -300,6 +300,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                     isReconfiguring = false
                 }
             } catch {
+                ServerLogger.warn("ScreenStreamer", "Display \(displayIndex + 1) updateConfiguration failed, recreating SCStream: \(error.localizedDescription)")
                 // Existing SCStream can become invalid after display sleep/wake; tear it down and recreate below.
                 stateLock.withLock {
                     isReconfiguring = false
@@ -337,6 +338,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         appliedDisplayID = display.displayID
         appliedExcludeSelfApp = excludeSelfApp
         isRunning = true
+        ServerLogger.info("ScreenStreamer", "Display \(displayIndex + 1) SCStream started (id=\(display.displayID), \(scaledW)x\(scaledH) @ \(captureFPS)fps, roi=\(wantRoi), audio=\(captureAudio))")
     }
 
     func stop() async {
@@ -418,6 +420,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         isRunning = false
+        ServerLogger.error("ScreenStreamer", "Display \(displayIndex + 1) SCStream stopped with error: \(error.localizedDescription)")
         onError?("屏幕 \(displayIndex + 1) 采集已停止: \(error.localizedDescription)")
     }
 }
@@ -525,6 +528,7 @@ final class ScreenAudioStreamer {
             }
             return
         }
+        ServerLogger.info("ScreenStreamer", "Recovering after display wake (sessions=\(activeSessions.count), unpauseVideo=\(unpauseVideo))")
         for session in activeSessions {
             session.beginReconfigure()
             session.resetEncoderState()

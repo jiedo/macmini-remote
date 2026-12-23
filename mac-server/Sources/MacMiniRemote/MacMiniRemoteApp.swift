@@ -36,6 +36,20 @@ final class AppModel: ObservableObject {
 
     init() {
         self.port = Self.resolveInitialPort()
+        ServerLogger.shared.configure(port: self.port)
+        ServerLogger.info(
+            "App",
+            "Launching MacMiniRemote v\(RemoteServer.appVersion) (port=\(self.port), pid=\(ProcessInfo.processInfo.processIdentifier), bundle=\(Bundle.main.bundleURL.path))"
+        )
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ServerLogger.info("App", "Application will terminate")
+            ServerLogger.shared.flush()
+        }
 
         server.onStateChange = { [weak self] running, connected, text in
             Task { @MainActor in
@@ -80,6 +94,10 @@ final class AppModel: ObservableObject {
         }
 
         refreshEnvironment()
+        ServerLogger.info(
+            "App",
+            "Environment ready (ip=\(localIP), accessibility=\(accessibilityGranted), screenRecording=\(screenRecordingGranted))"
+        )
         cleanupStalePermissionsOnLaunch()
         applyStreamSettings()
         startServer()
@@ -168,7 +186,9 @@ final class AppModel: ObservableObject {
     }
 
     func restartApp() {
+        ServerLogger.info("App", "Restarting application (pid=\(ProcessInfo.processInfo.processIdentifier))")
         stopServer()
+        ServerLogger.shared.flush()
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let bundleURL = Bundle.main.bundleURL
@@ -239,6 +259,16 @@ final class AppModel: ObservableObject {
             }
         }
         return "8765"
+    }
+
+    func openLogFile() {
+        let url = ServerLogger.shared.logFileURL
+        ServerLogger.shared.flush()
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(ServerLogger.shared.logDirectoryURL)
+        }
     }
 
     func copyAddress() {
@@ -379,10 +409,13 @@ struct MacMiniRemoteApp: App {
                         Button("启动服务") { model.startServer() }
                     }
                     Button("刷新状态") { model.refreshEnvironment() }
+                    Button("日志") { model.openLogFile() }
                     Button("重启应用") { model.restartApp() }
                     Spacer()
                     Button("退出") {
+                        ServerLogger.info("App", "User clicked quit")
                         model.stopServer()
+                        ServerLogger.shared.flush()
                         NSApplication.shared.terminate(nil)
                     }
                 }
