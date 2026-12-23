@@ -70,8 +70,8 @@ export const REMOTE_ACTION_CATALOG: RemoteActionSpec[] = [
   // Terminal / IDE / Editing shortcuts
   { id: 'mac_ctrl_c', label: '中断命令 (Ctrl+C)', shortLabel: 'Ctrl+C', kind: 'key', keyCode: 'c', modifiers: ['ctrl'] },
   { id: 'mac_ctrl_d', label: '结束输入 (Ctrl+D)', shortLabel: '⌃D', kind: 'key', keyCode: 'd', modifiers: ['ctrl'] },
-  { id: 'key_f13', label: 'F13', shortLabel: 'F13', kind: 'key', keyCode: 'f13', modifiers: [] },
   { id: 'key_f14', label: 'F14', shortLabel: 'F14', kind: 'key', keyCode: 'f14', modifiers: [] },
+  { id: 'key_f15', label: 'F15', shortLabel: 'F15', kind: 'key', keyCode: 'f15', modifiers: [] },
   { id: 'mac_cmd_z', label: '撤销 (⌘Z)', shortLabel: '撤销', kind: 'key', keyCode: 'z', modifiers: ['cmd'] },
   { id: 'mac_cmd_c', label: '复制 (⌘C)', shortLabel: '复制', kind: 'key', keyCode: 'c', modifiers: ['cmd'] },
   { id: 'mac_cmd_v', label: '粘贴 (⌘V)', shortLabel: '粘贴', kind: 'key', keyCode: 'v', modifiers: ['cmd'] },
@@ -92,7 +92,7 @@ export const REMOTE_ACTION_CATALOG: RemoteActionSpec[] = [
   { id: 'none', label: '无动作', shortLabel: '无', kind: 'none' },
 ];
 
-export const HUD_CUSTOM_KEY_DEFAULTS: string[] = ['mac_ctrl_d', 'key_f13', 'key_f14'];
+export const HUD_CUSTOM_KEY_DEFAULTS: string[] = ['mac_ctrl_d', 'key_f15', 'key_f14'];
 
 /** Parse the comma separated HUD key list, falling back per slot for unknown actions. */
 export function normalizeHudCustomKeys(raw: string): string[] {
