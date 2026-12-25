@@ -69,6 +69,7 @@ final class AppViewModel: ObservableObject {
 
     private var hasAppliedAutoPrivacyCurtainForSession = false
     private var hasAppliedAutoDisplayProfileForSession = false
+    private var hasAppliedAutoDownlinkAudioForSession = false
     private var waitingForInitialDisplayProfile = false
     private var displayProfileFallbackWorkItem: DispatchWorkItem?
     private lazy var reconnect = ReconnectScheduler { [weak self] in self?.openLink() }
@@ -313,10 +314,19 @@ final class AppViewModel: ObservableObject {
                 downlinkAudioEnabled = true
                 audioEngine.startDownlinkPlayback()
             }
-        } else if isSshSession && preferences.autoPrivacyCurtainOnConnect && !hasAppliedAutoPrivacyCurtainForSession {
-            hasAppliedAutoPrivacyCurtainForSession = true
-            if !serverCurtainVerified {
-                client.sendPrivacyCurtain(enabled: true)
+        } else {
+            if isSshSession && preferences.autoPrivacyCurtainOnConnect && !hasAppliedAutoPrivacyCurtainForSession {
+                hasAppliedAutoPrivacyCurtainForSession = true
+                if !serverCurtainVerified {
+                    client.sendPrivacyCurtain(enabled: true)
+                }
+            }
+            if preferences.autoPlayMacAudioOnConnect && !hasAppliedAutoDownlinkAudioForSession {
+                hasAppliedAutoDownlinkAudioForSession = true
+                if !downlinkAudioEnabled {
+                    downlinkAudioEnabled = true
+                    audioEngine.startDownlinkPlayback()
+                }
             }
         }
 
@@ -393,6 +403,7 @@ final class AppViewModel: ObservableObject {
         hasConnectedThisSession = false
         hasAppliedAutoPrivacyCurtainForSession = false
         hasAppliedAutoDisplayProfileForSession = false
+        hasAppliedAutoDownlinkAudioForSession = false
         transformState.zoomScale = 1.0
         transformState.roiActive = false
         transformState.activeResolutionText = ""

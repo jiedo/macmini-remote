@@ -12,8 +12,8 @@ enum MicCaptureStartResult {
 /// - Uplink: iPhone mic -> VAD silence gate -> IMA-ADPCM (`0x05`) -> Mac `BlackHole 2ch`
 /// - Downlink: Mac system audio (`0x06`, IMA-ADPCM) -> Float32 PCM -> iPhone speaker / headphones
 ///
-/// Owns the shared `AVAudioSession` (`.playAndRecord`), and recovers from interruptions
-/// (calls, Siri) and route changes (AirPods connect/disconnect).
+/// Owns the shared `AVAudioSession` (`.playback` for AirPods A2DP when only listening, upgrading to
+/// `.playAndRecord` only while the microphone is active) and recovers from interruptions and route changes.
 final class AudioEngine {
     // Downlink playback
     private var playEngine = AVAudioEngine()
@@ -40,8 +40,10 @@ final class AudioEngine {
     private let vadHangoverDurationSamples = 6400 // 400ms @ 16kHz
 
     private var sessionActive = false
+    private var sessionNeedsCapture = false
     private let sessionLock = NSLock()
     private var observers: [NSObjectProtocol] = []
+    private var playEngineObserver: NSObjectProtocol?
 
     var onUplinkADPCM: ((Data) -> Void)?
     var onMicLevelChange: ((Bool) -> Void)?
@@ -57,35 +59,86 @@ final class AudioEngine {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        if let playEngineObserver {
+            NotificationCenter.default.removeObserver(playEngineObserver)
+        }
         stopAll()
     }
 
     // MARK: - Session
 
-    private func activateSessionIfNeeded() throws {
+    private func activateSessionIfNeeded(needsCapture: Bool) throws {
         sessionLock.lock()
-        defer { sessionLock.unlock() }
-        guard !sessionActive else { return }
+        let alreadyConfigured = sessionActive && (sessionNeedsCapture == needsCapture || (!needsCapture && sessionNeedsCapture))
+        if alreadyConfigured {
+            sessionLock.unlock()
+            return
+        }
+        let targetCapture = needsCapture || (sessionActive && sessionNeedsCapture)
         let session = AVAudioSession.sharedInstance()
-        // HFP lets AirPods-style headsets act as the mic; our 16kHz uplink fits HFP bandwidth.
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]
-        try session.setCategory(.playAndRecord, mode: .default, options: options)
-        try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.01)
-        try session.setActive(true)
-        sessionActive = true
+        do {
+            if targetCapture {
+                // HFP lets AirPods-style headsets act as the mic; our 16kHz uplink fits HFP bandwidth.
+                let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+            } else {
+                // Playback-only keeps AirPods in A2DP instead of switching them into HFP call mode.
+                try session.setCategory(.playback, mode: .default, options: [])
+            }
+            try? session.setPreferredSampleRate(48_000)
+            try? session.setPreferredIOBufferDuration(0.01)
+            try session.setActive(true)
+            sessionActive = true
+            sessionNeedsCapture = targetCapture
+            sessionLock.unlock()
+        } catch {
+            sessionLock.unlock()
+            throw error
+        }
     }
 
-    private func deactivateSessionIfIdle() {
+    private func downgradeOrDeactivateSessionIfIdle() {
         playLock.lock()
-        let playbackIdle = !wantsPlayback
+        let playbackWanted = wantsPlayback
         playLock.unlock()
-        guard playbackIdle, !wantsCaptureSnapshot() else { return }
+        let captureWanted = wantsCaptureSnapshot()
+
         sessionLock.lock()
-        defer { sessionLock.unlock() }
-        guard sessionActive else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        sessionActive = false
+        guard sessionActive else {
+            sessionLock.unlock()
+            return
+        }
+        if !playbackWanted && !captureWanted {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionActive = false
+            sessionNeedsCapture = false
+            sessionLock.unlock()
+            return
+        }
+        if playbackWanted && !captureWanted && sessionNeedsCapture {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [])
+            try? session.setActive(true)
+            sessionNeedsCapture = false
+            sessionLock.unlock()
+            ensurePlaybackRunningIfWanted()
+            return
+        }
+        sessionLock.unlock()
+    }
+
+    private func ensurePlaybackRunningIfWanted() {
+        let needsRestart: Bool = playLock.withLock {
+            guard wantsPlayback else { return false }
+            if !playEngine.isRunning {
+                isPlaying = false
+                return true
+            }
+            return false
+        }
+        if needsRestart {
+            startDownlinkPlayback()
+        }
     }
 
     private func wantsCaptureSnapshot() -> Bool {
@@ -110,7 +163,10 @@ final class AudioEngine {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
-            sessionLock.withLock { sessionActive = false }
+            sessionLock.withLock {
+                sessionActive = false
+                sessionNeedsCapture = false
+            }
             playLock.withLock {
                 isPlaying = false
                 pendingPlayBuffers = 0
@@ -133,7 +189,10 @@ final class AudioEngine {
     }
 
     private func handleMediaServicesReset() {
-        sessionLock.withLock { sessionActive = false }
+        sessionLock.withLock {
+            sessionActive = false
+            sessionNeedsCapture = false
+        }
         playLock.withLock {
             isPlaying = false
             pendingPlayBuffers = 0
@@ -175,12 +234,13 @@ final class AudioEngine {
         captureQueue.async { [weak self] in
             guard let self, self.wantsCapture else { return }
             do {
-                try self.activateSessionIfNeeded()
+                try self.activateSessionIfNeeded(needsCapture: true)
             } catch {
                 return
             }
             self.teardownCaptureEngine()
             _ = self.startCaptureLocked()
+            DispatchQueue.main.async { self.ensurePlaybackRunningIfWanted() }
         }
     }
 
@@ -189,6 +249,10 @@ final class AudioEngine {
     private func buildPlaybackGraph() {
         playLock.lock()
         defer { playLock.unlock() }
+        if let playEngineObserver {
+            NotificationCenter.default.removeObserver(playEngineObserver)
+            self.playEngineObserver = nil
+        }
         playerNode.stop()
         playEngine.stop()
         let engine = AVAudioEngine()
@@ -200,6 +264,13 @@ final class AudioEngine {
         playbackGraphBuilt = true
         isPlaying = false
         pendingPlayBuffers = 0
+        playEngineObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            self?.ensurePlaybackRunningIfWanted()
+        }
     }
 
     func startDownlinkPlayback() {
@@ -208,14 +279,14 @@ final class AudioEngine {
             buildPlaybackGraph()
         }
         do {
-            try activateSessionIfNeeded()
+            try activateSessionIfNeeded(needsCapture: false)
         } catch {
             print("[AudioEngine] Failed to activate session: \(error)")
             return
         }
         playLock.lock()
         defer { playLock.unlock() }
-        guard !isPlaying else { return }
+        guard !isPlaying || !playEngine.isRunning else { return }
         do {
             playEngine.prepare()
             try playEngine.start()
@@ -237,7 +308,7 @@ final class AudioEngine {
             pendingPlayBuffers = 0
         }
         playLock.unlock()
-        deactivateSessionIfIdle()
+        downgradeOrDeactivateSessionIfIdle()
     }
 
     func enqueueDownlinkADPCM(_ adpcmData: Data) {
@@ -298,13 +369,16 @@ final class AudioEngine {
                 self.wantsCapture = true
                 let result: MicCaptureStartResult
                 do {
-                    try self.activateSessionIfNeeded()
+                    try self.activateSessionIfNeeded(needsCapture: true)
                     result = self.startCaptureLocked()
                 } catch {
                     result = .engineError(error.localizedDescription)
                 }
-                if case .started = result {} else {
+                if case .started = result {
+                    DispatchQueue.main.async { self.ensurePlaybackRunningIfWanted() }
+                } else {
                     self.wantsCapture = false
+                    DispatchQueue.main.async { self.downgradeOrDeactivateSessionIfIdle() }
                 }
                 DispatchQueue.main.async { completion?(result) }
             }
@@ -316,7 +390,7 @@ final class AudioEngine {
             guard let self else { return }
             self.wantsCapture = false
             self.teardownCaptureEngine()
-            DispatchQueue.main.async { self.deactivateSessionIfIdle() }
+            DispatchQueue.main.async { self.downgradeOrDeactivateSessionIfIdle() }
         }
     }
 

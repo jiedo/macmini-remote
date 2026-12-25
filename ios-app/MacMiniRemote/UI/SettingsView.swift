@@ -249,6 +249,14 @@ private struct VoiceSettingsPage: View {
             }
 
             Section {
+                Toggle("连接时自动播放 Mac 声音", isOn: $model.preferences.autoPlayMacAudioOnConnect)
+            } header: {
+                Text("默认声音")
+            } footer: {
+                Text("使用 16kHz 单声道 IMA-ADPCM 压缩与静音门控：Mac 静音时 0 KB/s，有声音时约 8 KB/s，支持 AirPods 与后台播放。")
+            }
+
+            Section {
                 Toggle("播放 Mac 声音", isOn: Binding(
                     get: { model.downlinkAudioEnabled },
                     set: { _ in model.toggleDownlinkAudio() }

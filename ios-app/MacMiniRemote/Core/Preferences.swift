@@ -35,6 +35,7 @@ struct UserPreferences: Codable, Equatable {
     var showStatsOverlay: Bool = true
     var autoPrivacyCurtainOnConnect: Bool = true
     var autoDisplayProfileOnConnect: Bool = true
+    var autoPlayMacAudioOnConnect: Bool = true
     var autoReconnect: Bool = true
     var keepScreenAwake: Bool = true
     var pauseVideoInBackground: Bool = true
@@ -57,6 +58,7 @@ struct UserPreferences: Codable, Equatable {
         showStatsOverlay = (try? c.decode(Bool.self, forKey: .showStatsOverlay)) ?? d.showStatsOverlay
         autoPrivacyCurtainOnConnect = (try? c.decode(Bool.self, forKey: .autoPrivacyCurtainOnConnect)) ?? d.autoPrivacyCurtainOnConnect
         autoDisplayProfileOnConnect = (try? c.decode(Bool.self, forKey: .autoDisplayProfileOnConnect)) ?? d.autoDisplayProfileOnConnect
+        autoPlayMacAudioOnConnect = (try? c.decode(Bool.self, forKey: .autoPlayMacAudioOnConnect)) ?? d.autoPlayMacAudioOnConnect
         autoReconnect = (try? c.decode(Bool.self, forKey: .autoReconnect)) ?? d.autoReconnect
         keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? d.keepScreenAwake
         pauseVideoInBackground = (try? c.decode(Bool.self, forKey: .pauseVideoInBackground)) ?? d.pauseVideoInBackground

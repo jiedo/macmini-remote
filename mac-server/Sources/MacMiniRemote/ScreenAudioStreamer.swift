@@ -25,6 +25,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
     private var videoPaused = false
     private var isRunning = false
     private var isReconfiguring = false
+    private var hasAudioOutput = false
     private var lastFrameTime: CFTimeInterval = 0
     private var minInterval: CFTimeInterval = 1.0 / 15.0
     private var captureInterval: CFTimeInterval = 1.0 / 15.0
@@ -289,6 +290,10 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                     appliedDisplayID = display.displayID
                     appliedExcludeSelfApp = excludeSelfApp
                 }
+                if captureAudio && !hasAudioOutput {
+                    try existing.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+                    hasAudioOutput = true
+                }
                 try await existing.updateConfiguration(config)
                 h264Encoder.requestKeyFrame()
                 stateLock.withLock {
@@ -308,6 +313,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
                 stream = nil
                 appliedDisplayID = 0
                 appliedExcludeSelfApp = false
+                hasAudioOutput = false
                 isRunning = false
                 h264Encoder.invalidate()
                 try? await existing.stopCapture()
@@ -337,6 +343,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         stream = newStream
         appliedDisplayID = display.displayID
         appliedExcludeSelfApp = excludeSelfApp
+        hasAudioOutput = captureAudio
         isRunning = true
         ServerLogger.info("ScreenStreamer", "Display \(displayIndex + 1) SCStream started (id=\(display.displayID), \(scaledW)x\(scaledH) @ \(captureFPS)fps, roi=\(wantRoi), audio=\(captureAudio))")
     }
@@ -351,6 +358,7 @@ private final class DisplayCaptureSession: NSObject, SCStreamOutput, SCStreamDel
         stream = nil
         appliedDisplayID = 0
         appliedExcludeSelfApp = false
+        hasAudioOutput = false
         isRunning = false
         stateLock.withLock {
             isReconfiguring = false

@@ -35,6 +35,8 @@ final class RemoteServer {
 
     private var videoInFlightCount = 0
     private let maxVideoInFlight = 4
+    private var audioInFlightCount = 0
+    private let maxAudioInFlight = 6
     private var waitingForH264KeyFrame: [Int: Bool] = [:]
     /// Displays that lost a frame to backpressure and need an IDR once the socket drains.
     private var congestedDisplays: Set<Int> = []
@@ -79,7 +81,7 @@ final class RemoteServer {
             self?.sendH264RoiFrame(displayIndex: displayIndex, rect: rect, annexBData: h264Data, isKeyFrame: isKeyFrame, width: width, height: height)
         }
         streamer.onAudioADPCM = { [weak self] adpcmData in
-            self?.sendBinary(tag: .downlinkAudioAdpcm, payload: adpcmData)
+            self?.sendDownlinkAudio(adpcmData)
         }
         streamer.onError = { [weak self] message in
             guard let self else { return }
@@ -442,6 +444,7 @@ final class RemoteServer {
         sendLock.withLock {
             sendEpoch += 1
             videoInFlightCount = 0
+            audioInFlightCount = 0
             waitingForH264KeyFrame.removeAll()
             congestedDisplays.removeAll()
         }
@@ -938,6 +941,31 @@ final class RemoteServer {
         let context = NWConnection.ContentContext(identifier: "video_h264_roi", metadata: [meta])
         conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.videoSendCompleted(epoch: epoch)
+        })
+    }
+
+    private func sendDownlinkAudio(_ payload: Data) {
+        guard let conn = activeConnection, isClientConnected else { return }
+        let epoch: Int? = sendLock.withLock {
+            guard audioInFlightCount < maxAudioInFlight else { return nil }
+            audioInFlightCount += 1
+            return sendEpoch
+        }
+        guard let epoch else { return }
+
+        var packet = Data(capacity: payload.count + 1)
+        packet.append(BinaryPacketTag.downlinkAudioAdpcm.rawValue)
+        packet.append(payload)
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let context = NWConnection.ContentContext(identifier: "downlink_audio", metadata: [meta])
+        conn.send(content: packet, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.sendLock.withLock {
+                if epoch == self.sendEpoch {
+                    self.audioInFlightCount = max(0, self.audioInFlightCount - 1)
+                }
+            }
         })
     }
 
