@@ -26,8 +26,10 @@ final class AudioEngine {
     // Uplink microphone capture engine
     private let captureQueue = DispatchQueue(label: "com.macminiclient.mic", qos: .userInteractive)
     private var captureEngine: AVAudioEngine?
+    private var captureConfigObserver: NSObjectProtocol?
     private var converter: AVAudioConverter?
     private let targetCaptureFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+    private var wantsCapture = false
     private var isCapturing = false
     private var adpcmStepIndex: Int = 0
     private var preRollSamples: [Int16]? = nil
@@ -196,7 +198,13 @@ final class AudioEngine {
                 return
             }
             self.captureQueue.async {
+                self.wantsCapture = true
                 let result = self.startCaptureLocked()
+                if case .started = result {
+                    // keep wantsCapture = true
+                } else {
+                    self.wantsCapture = false
+                }
                 DispatchQueue.main.async {
                     completion?(result)
                 }
@@ -206,7 +214,9 @@ final class AudioEngine {
 
     func stopUplinkCapture() {
         captureQueue.async { [weak self] in
-            self?.stopCaptureLocked()
+            guard let self else { return }
+            self.wantsCapture = false
+            self.stopCaptureLocked()
         }
     }
 
@@ -239,7 +249,10 @@ final class AudioEngine {
 
         let tapBufferFrames: AVAudioFrameCount = max(512, AVAudioFrameCount(inputFormat.sampleRate * 0.02)) // ~20ms
         inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: inputFormat) { [weak self] buffer, _ in
-            self?.processCapturedBuffer(buffer)
+            guard let self else { return }
+            self.captureQueue.async {
+                self.processCapturedBuffer(buffer)
+            }
         }
 
         do {
@@ -247,6 +260,19 @@ final class AudioEngine {
             try engine.start()
             captureEngine = engine
             isCapturing = true
+            captureConfigObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.captureQueue.async {
+                    guard self.captureEngine === engine, self.wantsCapture else { return }
+                    print("[AudioEngine] Mic engine configuration changed; restarting capture")
+                    self.stopCaptureLocked()
+                    _ = self.startCaptureLocked()
+                }
+            }
             return .started
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -257,7 +283,11 @@ final class AudioEngine {
     }
 
     private func stopCaptureLocked() {
-        guard isCapturing else { return }
+        if let observer = captureConfigObserver {
+            NotificationCenter.default.removeObserver(observer)
+            captureConfigObserver = nil
+        }
+        guard isCapturing || captureEngine != nil else { return }
         captureEngine?.inputNode.removeTap(onBus: 0)
         captureEngine?.stop()
         captureEngine = nil
@@ -270,7 +300,7 @@ final class AudioEngine {
     }
 
     private func processCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard let conv = converter else { return }
+        guard isCapturing, let conv = converter else { return }
         let ratio = targetCaptureFormat.sampleRate / inputBuffer.format.sampleRate
         let estimatedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetCaptureFormat, frameCapacity: max(estimatedFrames, 64)) else {
