@@ -205,8 +205,16 @@ final class AudioRouter {
             }
             if now - self.lastUplinkLogAt > 30.0 {
                 self.lastUplinkLogAt = now
+                if let dev = self.activeDevice {
+                    Self.ensureBlackHoleUnityGainIfNeeded(dev)
+                }
+                var peak: Float = 0
+                for i in 0..<written {
+                    let v = abs(floatChannel[i])
+                    if v > peak { peak = v }
+                }
                 let devName = self.activeDevice?.name ?? "unknown"
-                ServerLogger.info("AudioRouter", "Receiving uplink audio -> \(devName) (samples=\(written))")
+                ServerLogger.info("AudioRouter", String(format: "Receiving uplink audio -> %@ (samples=%d, peak=%.3f)", devName, written, peak))
             }
 
             let generation = self.engineGeneration
@@ -249,6 +257,7 @@ final class AudioRouter {
 
     private func startWithDeviceLocked(_ target: AudioOutputDevice) -> Bool {
         rebuildEngineLocked()
+        Self.ensureBlackHoleUnityGainIfNeeded(target)
         var deviceID = target.id
         guard let audioUnit = engine.outputNode.audioUnit else {
             activeDevice = nil
@@ -286,6 +295,57 @@ final class AudioRouter {
             ServerLogger.error("AudioRouter", "Failed to start AVAudioEngine for \(target.name): \(error)")
             activeDevice = nil
             return false
+        }
+    }
+
+    /// BlackHole is a pure virtual loopback device that applies both its Output and Input scalar
+    /// volumes (logarithmic dB curve). If macOS volume keys turn BlackHole down (e.g. to 32%),
+    /// the double attenuation (-22dB + -22dB = -44dB) makes relayed mic speech inaudible.
+    /// Restoring unity gain (1.0, unmuted) on BlackHole only affects the virtual loopback path.
+    private static func ensureBlackHoleUnityGainIfNeeded(_ device: AudioOutputDevice) {
+        guard device.name.localizedCaseInsensitiveContains("BlackHole") else { return }
+        var adjusted = false
+        for scope in [kAudioDevicePropertyScopeOutput, kAudioDevicePropertyScopeInput] {
+            for elem: UInt32 in [0, 1, 2] {
+                var volAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: scope,
+                    mElement: elem
+                )
+                var settable: DarwinBoolean = false
+                if AudioObjectIsPropertySettable(device.id, &volAddr, &settable) == noErr && settable.boolValue {
+                    var currentVol: Float32 = 1.0
+                    var size = UInt32(MemoryLayout<Float32>.size)
+                    if AudioObjectGetPropertyData(device.id, &volAddr, 0, nil, &size, &currentVol) == noErr,
+                       currentVol < 0.99 {
+                        var unity: Float32 = 1.0
+                        if AudioObjectSetPropertyData(device.id, &volAddr, 0, nil, size, &unity) == noErr {
+                            adjusted = true
+                        }
+                    }
+                }
+
+                var muteAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: scope,
+                    mElement: elem
+                )
+                settable = false
+                if AudioObjectIsPropertySettable(device.id, &muteAddr, &settable) == noErr && settable.boolValue {
+                    var currentMute: UInt32 = 0
+                    var size = UInt32(MemoryLayout<UInt32>.size)
+                    if AudioObjectGetPropertyData(device.id, &muteAddr, 0, nil, &size, &currentMute) == noErr,
+                       currentMute != 0 {
+                        var unmute: UInt32 = 0
+                        if AudioObjectSetPropertyData(device.id, &muteAddr, 0, nil, size, &unmute) == noErr {
+                            adjusted = true
+                        }
+                    }
+                }
+            }
+        }
+        if adjusted {
+            ServerLogger.info("AudioRouter", "Restored unity gain (100%, unmuted) on virtual device \(device.name)")
         }
     }
 }
