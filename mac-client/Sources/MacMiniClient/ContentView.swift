@@ -26,8 +26,13 @@ struct ContentView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.08, green: 0.08, blue: 0.10).opacity(0.86))
+                        )
                         .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                        .environment(\.colorScheme, .dark)
                         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                         .padding(.bottom, viewModel.connectionState.isConnected ? 74 : 22)
                 }

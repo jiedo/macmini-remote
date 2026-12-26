@@ -63,7 +63,7 @@ struct FloatingHudView: View {
             HStack(spacing: 5) {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.45))
+                    .foregroundColor(.white.opacity(0.55))
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -72,14 +72,14 @@ struct FloatingHudView: View {
                             .frame(width: 6, height: 6)
                         Text("\(viewModel.currentFPS)f·\(compactRateText)")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.88))
+                            .foregroundColor(.white.opacity(0.92))
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     }
                     HStack(spacing: 4) {
                         Text(viewModel.rttMs.map { "\($0)ms" } ?? "--ms")
                             .font(.system(size: 9, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(viewModel.rttMs != nil ? 0.65 : 0.42))
+                            .foregroundColor(.white.opacity(viewModel.rttMs != nil ? 0.72 : 0.50))
                             .lineLimit(1)
                         if transformState.roiActive {
                             Text("HD")
@@ -158,7 +158,7 @@ struct FloatingHudView: View {
             hudTile(
                 icon: transformState.roiActive ? "viewfinder.circle.fill" : "arrow.uturn.backward",
                 label: transformState.zoomScale > 1.03 ? String(format: "%.1fx", transformState.zoomScale) : "1.0x",
-                tint: transformState.roiActive ? .green : .secondary,
+                tint: transformState.roiActive ? .green : Color(white: 0.42),
                 active: transformState.zoomScale > 1.03
             ) {
                 viewModel.resetZoom()
@@ -224,9 +224,9 @@ struct FloatingHudView: View {
                     Text("更多")
                         .font(.system(size: 9, weight: .medium))
                 }
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(.white.opacity(0.92))
                 .frame(width: tileWidth, height: tileHeight)
-                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -242,12 +242,16 @@ struct FloatingHudView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(width: panelWidth, height: panelHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.08, green: 0.08, blue: 0.10).opacity(0.84))
+        )
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.20), lineWidth: 1)
+                .stroke(Color.white.opacity(0.22), lineWidth: 1)
         )
+        .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
         .gesture(hudDragGesture(posX: posX, posY: posY, maxX: maxX, maxY: maxY))
     }
@@ -314,10 +318,10 @@ struct FloatingHudView: View {
                     .font(.system(size: 9, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundColor(active ? .white : .white.opacity(0.82))
+            .foregroundColor(active ? .white : .white.opacity(0.88))
             .frame(width: tileWidth, height: tileHeight)
             .background(
-                active ? tint.opacity(0.75) : Color.white.opacity(0.10),
+                active ? tint.opacity(0.82) : Color.white.opacity(0.12),
                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
         }
@@ -330,10 +334,10 @@ struct FloatingHudView: View {
         } label: {
             Text(label)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(.white.opacity(0.92))
                 .frame(width: tileWidth, height: tileHeight)
                 .background(
-                    Color.white.opacity(0.10),
+                    Color.white.opacity(0.12),
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                 )
         }
@@ -448,15 +452,26 @@ struct FloatingHudView: View {
         .frame(width: 280)
     }
 
+    @ViewBuilder
     private func displayProfileButton(_ title: String, profile: String) -> some View {
         let isActive = viewModel.activeDisplayProfile == profile
-        return Button(title) {
-            viewModel.applyDisplayProfile(profile)
+        if isActive {
+            Button(title) {
+                viewModel.applyDisplayProfile(profile)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .frame(maxWidth: .infinity)
+            .buttonStyle(.borderedProminent)
+            .tint(.accentColor)
+            .controlSize(.small)
+        } else {
+            Button(title) {
+                viewModel.applyDisplayProfile(profile)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .frame(maxWidth: .infinity)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
-        .font(.system(size: 11, weight: .medium))
-        .frame(maxWidth: .infinity)
-        .buttonStyle(.borderedProminent)
-        .tint(isActive ? .accentColor : Color.secondary.opacity(0.35))
-        .controlSize(.small)
     }
 }
